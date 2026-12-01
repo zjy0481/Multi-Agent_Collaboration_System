@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
+from time import monotonic
 from uuid import uuid4
 
 from .collaboration import CollaborationInvalid
@@ -13,7 +14,7 @@ from .context_window import bounded_messages, size
 from .delegation_tools import TOOLS as DELEGATION_TOOLS
 from .experience import ExperienceTools
 from .journal import ExecutionJournal, GOAL_CONFIRMATION_PHASE
-from .local_auth import OPERATOR_ID
+from .local_auth import OPERATOR_ID, Principal
 from .model import ModelError, ModelPaused, ModelUnavailable, complete_model, model_request_context
 from .sandbox import SandboxError
 from .teams import TeamNotFound
@@ -24,6 +25,7 @@ DEFAULT_MAX_STEPS = 20
 MAX_TOOL_CALLS_PER_DECISION = 8
 OWNER_DELIVERIES = ("task.assigned", "task.updated", "task.ready", "task.returned")
 READY_TO_SUBMIT = {"assigned", "ready", "returned"}
+RESEARCH_DRAFT_HINT_AFTER = 6
 CANDIDATE_DELIVERY = "task.delivery_requested"
 CANDIDATE_STEPS = 4
 CANDIDATE_TOOLS = {"get_task", "read_file", "read_artifact", "list_artifacts",
@@ -394,6 +396,15 @@ class Runtime:
             return state
         service = self.collaboration.delegation
         current = service.compact_snapshot(team_id, actor, goal_id=goal_id, limit=16)
+        proposals = []
+        for item in current["proposals"]:
+            if item["status"] != "open":
+                continue
+            if size([*proposals, item]) > self.context_chars // 12:
+                break
+            proposals.append(item)
+        if proposals:
+            state["open_proposals"] = proposals
         tasks = []
         for row in current["tasks"]:
             item = dict(row)
@@ -501,6 +512,8 @@ class Runtime:
             return bool(context.get("review_request"))
         if purpose == "task.approved":
             return bool(context.get("goal_close_ready"))
+        if purpose == "task.returned" and not context.get("current_return"):
+            return False
         task = context.get("task")
         if not task or task["terms"]["owner_id"] != actor.id:
             return False
@@ -563,6 +576,7 @@ class Runtime:
             "published_versions": versions,
             "required_fields": ["request_id", "evidence"],
             "guidance": "If the required files are ready and the representative check passed, call submit_result now. "
+                        "When the requester asks to see a draft, use preview_version_ids for the files intended for them. "
                         "Use only the relevant version_ids. Add a request_id and one or more actual check results "
                         "as evidence. Include remaining gaps in open_issues.",
         }}
@@ -701,6 +715,7 @@ class Runtime:
                         result, pause = await self._apply_tool(
                             role, turn, step, position, call, workspace_id, scheduled=scheduled, pause=pause,
                             candidate=candidate, candidate_submitted=submitted,
+                            owner_delivery=bool(delivery_task and member and delivery_task["terms"]["owner_id"] == member.id),
                         )
                         name = call["function"]["name"]
                         submitted |= bool(candidate and name == "submit_result" and result.get("ok"))
@@ -870,11 +885,19 @@ class Runtime:
                     self._event(turn.id, "model.paused", generation=turn.generation, error=str(exc))
                     self._write_finish(turn.id, "recoverable" if scheduled or is_fork else "failed", error=str(exc))
         except ModelError as exc:
+            failed_now = False
             with self.db:
                 if self.journal.current(turn.id, turn.generation):
                     self._event(turn.id, "model.failed", generation=turn.generation, error=str(exc),
                                 transient=isinstance(exc, ModelUnavailable))
                     self._write_finish(turn.id, "failed", error=str(exc))
+                    failed_now = True
+            if failed_now and isinstance(exc, ModelUnavailable):
+                try:
+                    with self.db:
+                        self._notify_failed_formal_delivery(turn.id, role)
+                except (TeamNotFound, CollaborationInvalid):
+                    pass
         except (WorkspaceNotFound, CollaborationInvalid, TeamNotFound) as exc:
             if self.journal.current(turn.id, turn.generation):
                 error = str(exc) if candidate else "Execution workspace is no longer available"
@@ -890,6 +913,66 @@ class Runtime:
         finally:
             if self.active.get(role) is turn:
                 self.active.pop(role)
+
+    def _notify_failed_formal_delivery(self, turn_id, role):
+        """Tell the people who can act when transient failures strand current work."""
+        if self.collaboration is None or self.db.execute(
+            "SELECT 1 FROM events WHERE turn_id=? AND type='model.delivery_notified'", (turn_id,),
+        ).fetchone():
+            return
+        delivery = self.db.execute("""
+            SELECT d.purpose, d.message_id FROM scheduled_turns s JOIN message_deliveries d
+            USING(event_id, session_id, purpose)
+            JOIN turns t ON t.id=s.turn_id WHERE s.turn_id=? AND t.status='failed'
+        """, (turn_id,)).fetchone()
+        if not delivery or delivery["purpose"] not in (*OWNER_DELIVERIES, "task.submitted"):
+            return
+        actor = self.collaboration.auth.member(role)
+        if actor is None:
+            return
+        delegation = self.collaboration.delegation
+        context = delegation.execution_context(delivery["message_id"], actor) or {}
+        if not context.get("task"):
+            return
+        if delivery["purpose"] == "task.returned" and not context.get("current_return"):
+            return
+        snapshot = context["task"]
+        task = delegation._visible_task(actor.team_id, actor, snapshot["id"])
+        if (task["revision"] != snapshot["revision"]
+                or not self.collaboration.goal_lifecycle.scope_is_open(task["goal_id"])):
+            return
+        state = delegation.results.status(task)
+        if delivery["purpose"] == "task.submitted":
+            if not context.get("review_request"):
+                return
+            activity = "正式审查"
+        else:
+            if task["terms"]["owner_id"] != actor.id or state not in READY_TO_SUBMIT:
+                return
+            activity = "正式任务"
+        event_type = "task.model_unavailable"
+        event_id = delegation.results._event(task, state, event_type)
+        team = self.collaboration.teams.get(actor.team_id)
+        text = (f"平台执行通知：{activity}的模型请求重试已耗尽。已保存检查点。"
+                "请协调操作者续跑，或按现有委托流程调整安排。")
+        recipients = {team["lead_member_id"], task["dispatcher_id"]} - {actor.id}
+        for row in team["members"]:
+            recipient = Principal(row["member_id"], actor.team_id, row["session_id"])
+            if recipient.id in recipients and delegation._can_read(actor.team_id, recipient, task):
+                delegation._notify(actor.team_id, actor, event_id, recipient=recipient.id,
+                                   targets=[recipient.session_id], text=text, mentions=[], purpose=event_type)
+        operator = Principal(OPERATOR_ID)
+        try:
+            self.collaboration._message_for(actor.team_id, operator, task["source_message_id"])
+        except TeamNotFound:
+            pass
+        else:
+            delegation._notify(
+                actor.team_id, actor, event_id, recipient=OPERATOR_ID, targets=[],
+                text=f"{text} 续跑接口：POST /v1/sessions/{role}/turns/{turn_id}/retry",
+                mentions=[], purpose=event_type,
+            )
+        self._event(turn_id, "model.delivery_notified", task_id=task["id"], purpose=delivery["purpose"])
 
     def _candidate_tool_error(self, turn_id, candidate, role, name, arguments, *, replaying=False):
         if name not in CANDIDATE_TOOLS:
@@ -957,7 +1040,7 @@ class Runtime:
         return None
 
     async def _apply_tool(self, role, turn, step, position, call, workspace_id, *, scheduled, pause,
-                          candidate=None, candidate_submitted=False):
+                          candidate=None, candidate_submitted=False, owner_delivery=False):
         self._check_generation(turn)
         name = call["function"]["name"]
         call_id = call["id"]
@@ -990,6 +1073,7 @@ class Runtime:
                 result = {"ok": False, "error": skip_reason}
                 self._complete_tool(turn, step, position, name, call_id, result, "tool.skipped")
                 return result, pause
+        started = monotonic()
         try:
             close_call = CloseGoalCall(turn, step, position, call_id) if name == "close_goal" else None
             result = await self._execute_tool(role, turn, call_id, name, arguments, workspace_id, scheduled,
@@ -1002,7 +1086,19 @@ class Runtime:
             raise
         if close_call is None or not self.journal.confirming_goal(turn.id):
             with self.db:
-                self._complete_tool(turn, step, position, name, call_id, result, "tool.completed")
+                if owner_delivery and name == "search_web" and result.get("ok"):
+                    searches = self.db.execute("""
+                        SELECT count(*) FROM execution_receipts WHERE turn_id=? AND name='search_web'
+                        AND state='completed' AND json_extract(result,'$.ok')=1
+                    """, (turn.id,)).fetchone()[0]
+                    if searches == RESEARCH_DRAFT_HINT_AFTER - 1:
+                        result = {**result, "draft_checkpoint": (
+                            "If the evidence supports a useful draft, write and publish the shortest reviewable "
+                            "main result now. Use available evidence, label specific gaps and continue only "
+                            "targeted checks. Share a requester preview when asked."
+                        )}
+                self._complete_tool(turn, step, position, name, call_id, result, "tool.completed",
+                                    duration_ms=round((monotonic() - started) * 1000, 2))
         return result, self._tool_pause(name, result, scheduled)
 
     def record_goal_close(self, call: CloseGoalCall, receipt: dict):
@@ -1056,10 +1152,12 @@ class Runtime:
             self._event(turn.id, "model.completed", step=step + 1, generation=turn.generation, tool_count=0)
             self._write_finish(turn.id, "completed", reply=text, history=[*history, response])
 
-    def _complete_tool(self, turn, step, position, name, call_id, result, outcome):
+    def _complete_tool(self, turn, step, position, name, call_id, result, outcome, *, duration_ms=None):
         if not self.journal.complete_tool(turn.id, turn.generation, step, position, result):
             raise StaleTurn
-        self._event(turn.id, outcome, name=name, tool_call_id=call_id, generation=turn.generation, result=result)
+        timing = {"duration_ms": duration_ms} if duration_ms is not None else {}
+        self._event(turn.id, outcome, name=name, tool_call_id=call_id, generation=turn.generation, result=result,
+                    **timing)
 
     def _tool_pause(self, name, result, scheduled):
         if name == "ask_human" and result["ok"]:

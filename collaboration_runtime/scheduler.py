@@ -27,6 +27,11 @@ def _delivery_guidance(payload, actor_id=None):
     if purpose == 'message.correction':
         return {'correction': ('Apply the verified change to the referenced work, then yield for the pending task. '
                                'Use the existing candidate and record any effect on its review.')}
+    if purpose == 'task.model_unavailable':
+        return {'recovery': ('A formal delivery exhausted transient model retries. Check the current task once. '
+                             'Coordinate an operator retry from the saved checkpoint if the work is still needed, '
+                             'or use the normal task revision process to agree on a different owner or reviewer. '
+                             'Keep the published versions and prior tool receipts.')}
     if purpose == 'task.submitted':
         request = payload.get('review_request')
         if not request:
@@ -82,10 +87,13 @@ def _delivery_guidance(payload, actor_id=None):
                                  'If outside data is forbidden, use provided inputs only and do not retrieve sources. '
                                  'When external research is allowed, draft from available evidence. Include the '
                                  'source URL, publication or retrieval date and relevant excerpts in a reviewable '
-                                 'evidence note for claims that need verification. Search only for specific gaps. '
+                                 'evidence note for claims that need verification. Start the main draft after a few '
+                                 'focused searches. Mark unsourced claims as gaps and continue targeted checks. '
                                  'When the representative check passes, '
                                  'publish the exact result and evidence to the required readers and call submit_result '
                                  'for this task and revision before running optional checks or polishing. '
+                                 'When the requester asked for a visible draft, use share_with_operator when publishing '
+                                 'or preview_version_ids when submitting. Choose only the files intended for the requester. '
                                  'Disclose any remaining acceptance gaps and yield to the reviewer.')}
     if purpose == 'task.approved' and payload.get('goal_close_ready'):
         return {'closure': ('Use get_goal.close_preview; if still ready, call close_goal with its confirmation. '
@@ -173,7 +181,9 @@ class DeliveryScheduler:
                         turn_id = delivery['turn_id']
                     else:
                         payload = self.collaboration.execution_input(delivery, principal)
-                        if delivery['purpose'] == 'task.submitted' and not payload.get('review_request'):
+                        review_notice = delivery['purpose'] == 'task.submitted' and not payload.get('review_request')
+                        stale_return = delivery['purpose'] == 'task.returned' and not payload.get('current_return')
+                        if review_notice or stale_return:
                             # Preserve the visible message but consume FYI and stale updates
                             # without launching a model turn.
                             self.db.execute("""UPDATE message_deliveries SET status = 'completed'
