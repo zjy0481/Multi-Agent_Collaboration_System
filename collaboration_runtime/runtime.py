@@ -1,6 +1,7 @@
 """Persisted execution sessions and the model/tool loop."""
 
 import asyncio
+from datetime import datetime, timezone
 from dataclasses import dataclass
 import json
 import logging
@@ -214,6 +215,13 @@ class Runtime:
             "INSERT INTO events(turn_id, type, payload) VALUES (?, ?, ?)",
             (turn_id, event_type, json.dumps(payload, ensure_ascii=False)),
         )
+
+    def _timing_event(self, turn_id, event_type, **payload):
+        try:
+            with self.db:
+                self._event(turn_id, event_type, occurred_at=datetime.now(timezone.utc).isoformat(), **payload)
+        except sqlite3.Error:
+            logger.warning("Unable to record %s for turn %s", event_type, turn_id)
 
     def _write_finish(self, turn_id: str, status: str, *, reply=None, error=None, history=None):
         self.db.execute(
@@ -435,10 +443,29 @@ class Runtime:
 
     async def _complete_model(self, role, turn_id, goal_id, messages, tools):
         token = model_request_context.set({"turn_id": turn_id, "goal_id": goal_id})
+        started = monotonic()
+        outcome = "error"
         try:
-            return await complete_model(self.model, messages, tools, session_id=f"{self._model_session_scope}:{role}")
+            result = await complete_model(self.model, messages, tools, session_id=f"{self._model_session_scope}:{role}")
+            outcome = "success"
+            return result
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except ModelPaused:
+            outcome = "paused"
+            raise
+        except ModelUnavailable as exc:
+            outcome = ("decision_timeout" if "model decision timed out" in str(exc) else
+                       "request_timeout" if "request timed out" in str(exc) else "transient_failure")
+            raise
+        except ModelError:
+            outcome = "model_error"
+            raise
         finally:
             model_request_context.reset(token)
+            self._timing_event(turn_id, "model.timing", outcome=outcome,
+                               duration_ms=round((monotonic() - started) * 1000, 2))
 
     def _check_generation(self, turn):
         if not self.journal.current(turn.id, turn.generation):
@@ -593,6 +620,7 @@ class Runtime:
         is_fork = self.forks is not None and self.forks.exists(role)
         fork_message_id = None
         candidate = None
+        self._timing_event(turn.id, "turn.execution_started", generation=turn.generation)
 
         def check_scope():
             if is_fork:
@@ -1074,16 +1102,24 @@ class Runtime:
                 self._complete_tool(turn, step, position, name, call_id, result, "tool.skipped")
                 return result, pause
         started = monotonic()
+        outcome = "error"
         try:
             close_call = CloseGoalCall(turn, step, position, call_id) if name == "close_goal" else None
             result = await self._execute_tool(role, turn, call_id, name, arguments, workspace_id, scheduled,
                                               close_call=close_call)
-        except (WorkspaceNotFound, asyncio.CancelledError):
+            outcome = "success" if result.get("ok") else "error"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except WorkspaceNotFound:
             raise
         except Exception as exc:
             if name not in REPLAYABLE_TOOLS:
                 raise UnknownToolOutcome(f"Check the outcome of {name} ({call_id}) before retrying this work") from exc
             raise
+        finally:
+            self._timing_event(turn.id, "tool.timing", name=name, outcome=outcome,
+                               duration_ms=round((monotonic() - started) * 1000, 2))
         if close_call is None or not self.journal.confirming_goal(turn.id):
             with self.db:
                 if owner_delivery and name == "search_web" and result.get("ok"):

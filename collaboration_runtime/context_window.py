@@ -18,7 +18,7 @@ def _exchanges(messages):
     return groups
 
 
-def _compact_delivery(message):
+def _compact_delivery(message, *, packet_budget=None):
     payload = json.loads(message["content"])
     keep = {key: payload[key]
             for key in ("message", "goal_id", "source_message", "fork_message", "next_goal_activation",
@@ -42,6 +42,8 @@ def _compact_delivery(message):
             **{key: submission[key] for key in ("id", "task_id", "task_revision")},
             "versions": [{"version_id": version["version_id"]} for version in submission.get("versions", [])],
         }}
+        if "packet" in request and (packet_budget is None or size(request["packet"]) <= packet_budget):
+            keep["review_request"]["packet"] = request["packet"]
     keep["history_note"] = "Retrieve the full authorized task/proposal or message by ID."
     return {"role": "user", "content": json.dumps(keep, ensure_ascii=False)}
 
@@ -95,7 +97,7 @@ def bounded_messages(system, history, current, budget, state):
         return full
     first = current[0]
     if size([system, first]) > budget // 2:
-        first = _compact_delivery(first)
+        first = _compact_delivery(first, packet_budget=budget // 6)
     prefix = [system]
     if state:
         prefix.append({"role": "user", "content": json.dumps(state, ensure_ascii=False)})

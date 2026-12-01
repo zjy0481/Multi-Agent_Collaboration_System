@@ -42,12 +42,12 @@ def _delivery_guidance(payload, actor_id=None):
             'tool': 'review_result',
             'arguments': {'task_id': submission['task_id'], 'expected_revision': submission['task_revision'],
                           'submission_id': submission['id']},
-            'guidance': ('Review the exact versions and check each numbered criterion once. Reuse cited evidence '
-                         'and any check receipts for those versions. Independently reconcile computed claims with '
-                         'their source figures and assumptions. If a required claim still lacks evidence after a '
-                         'targeted check, record the gap and return it for correction instead of repeating searches. '
-                         'Record one evidence-backed finding per criterion. Approve when all pass. For a return, '
-                         'give the specific gap, expected correction and recheck items. Decide before optional work.'),
+            'guidance': ('Start with review_request.packet when present and the submitted versions. Check each numbered criterion once. '
+                         'Verify submitter claims. Reuse evidence only for the same inputs and versions. On resubmission, '
+                         'start with the listed rechecks and check any other criterion affected by changed files. '
+                         'Independently reconcile computed claims with their source figures and assumptions. If evidence '
+                         'is still missing after a targeted check, record the gap, expected correction and recheck items. '
+                         'Call review_result with one evidenced finding per criterion before optional work.'),
         }}
     if purpose == 'message' and payload.get('message', {}).get('kind') == 'assignment':
         return {'assignment': ('Register the goal and propose the smallest complete outcome a reviewer can check. '

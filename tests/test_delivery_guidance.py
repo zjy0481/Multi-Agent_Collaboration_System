@@ -44,6 +44,8 @@ def test_stage_guidance_is_scoped():
     assert 'evidence' in review['guidance']
     assert 'Independently reconcile computed claims with their source figures' in review['guidance']
     assert 'after a targeted check' in review['guidance']
+    assert 'review_request.packet' in review['guidance']
+    assert 'Verify submitter claims' in review['guidance']
     assert review['arguments'] == {'task_id': 't', 'expected_revision': 1, 'submission_id': 's'}
     assert _delivery_guidance(payload('task.approved'), 'lead') is None
     assert 'close_goal' in _delivery_guidance(payload('task.approved', goal_close_ready=True), 'lead')['closure']

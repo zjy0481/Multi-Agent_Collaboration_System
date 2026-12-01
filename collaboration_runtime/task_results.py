@@ -98,6 +98,57 @@ class TaskResults:
         """, (task_id, revision)).fetchone()
         return self._record(row) if row else None
 
+    def review_packet(self, actor, task, submission):
+        """Build a bounded navigation aid; every statement remains subject to review."""
+        def excerpt(value, limit=160):
+            return value if len(value) <= limit else value[:limit] + "… [truncated; consult full task]"
+
+        packet = {
+            "criteria": [{"number": i, "requirement": excerpt(value)}
+                         for i, value in enumerate(task["terms"]["acceptance_criteria"], 1)],
+            "versions": [{key: version[key] for key in ("version_id", "artifact_id", "version")}
+                         for version in submission["versions"]],
+            "submitter_claims": [excerpt(value) for value in submission["evidence"][:8]],
+            "claims_omitted": max(0, len(submission["evidence"]) - 8),
+            "note": "Submitter claims are not verified; read the exact versions and assess every criterion.",
+        }
+        previous_id = submission.get("previous_return_id")
+        if not previous_id:
+            return packet
+        rows = self.db.execute("""SELECT s.data AS submission, r.data AS review FROM task_submissions s
+            JOIN task_reviews r ON r.submission_id = s.id WHERE s.task_id = ? ORDER BY s.rowid DESC""",
+            (task["id"],))
+        for row in rows:
+            previous = self._record(row)
+            if previous["review"]["id"] != previous_id:
+                continue
+            basis = self.delegation._task(task["team_id"], task["id"], previous["task_revision"])
+            if not (self.delegation._can_read(task["team_id"], actor, basis)
+                    and self._can_read_versions(task["team_id"], actor, previous)):
+                break
+            review = previous["review"]
+            old = {v["artifact_id"]: v for v in previous["versions"]}
+            new = {v["artifact_id"]: v for v in submission["versions"]}
+            changes = [{"artifact_id": aid,
+                        "previous_version_id": old.get(aid, {}).get("version_id"),
+                        "current_version_id": new.get(aid, {}).get("version_id")}
+                       for aid in sorted(old.keys() | new.keys())
+                       if old.get(aid, {}).get("version_id") != new.get(aid, {}).get("version_id")]
+            unmet = [f for f in review["findings"] if not f["met"]]
+            packet["previous_return"] = {
+                "review_id": review["id"], "submission_id": previous["id"],
+                "expected": excerpt(review["expected"] or ""),
+                "recheck_items": [excerpt(v) for v in review["recheck_items"][:8]],
+                "recheck_items_omitted": max(0, len(review["recheck_items"]) - 8),
+                "unmet_findings": [{"criterion": f["criterion"], "evidence": excerpt(f["evidence"])}
+                                   for f in unmet[:8]],
+                "unmet_findings_omitted": max(0, len(unmet) - 8),
+                "version_changes": changes[:16],
+                "version_changes_omitted": max(0, len(changes) - 16),
+            }
+            break
+        return packet
+
     def _stale_inputs(self, task):
         pinned = set(task["terms"]["input_version_ids"])
         if not pinned:

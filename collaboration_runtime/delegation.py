@@ -399,6 +399,7 @@ class DelegationService:
                 if submission is not None and submission["id"] == reference["submission_id"] and submission["review"] is None:
                     context["review_request"] = {
                         "submission": submission,
+                        "packet": self.results.review_packet(actor, record, submission),
                         "instruction": "Read the submitted versions and review every acceptance criterion. "
                                        "Call review_result with the task ID, submission ID, task revision, "
                                        "and one evidence-backed finding per criterion.",

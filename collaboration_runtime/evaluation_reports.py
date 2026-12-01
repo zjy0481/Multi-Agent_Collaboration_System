@@ -5,6 +5,7 @@ from datetime import datetime
 from .local_auth import OPERATOR_ID
 from .report_references import project_report_references
 from .report_waits import project_human_waits
+from .report_latency import project_latency
 from .teams import TeamNotFound
 
 
@@ -121,6 +122,7 @@ class EvaluationReports:
             "acceptance_revision": terminal["frozen"].get("acceptance_revision") if terminal is not None else None,
             "elapsed_seconds": elapsed,
             "human_waits": human_waits,
+            "latency": project_latency(self.collaboration, team, actor, assignment, goal, ended_at),
             "counts": {"registered_tasks": registered_count, "accepted_tasks": accepted_count},
             "counts_scope": "goal" if report_all_tasks else "visible_tasks",
             "task_ids": visible_tasks,
