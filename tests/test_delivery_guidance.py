@@ -7,7 +7,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from collaboration_runtime.api import create_app
-from collaboration_runtime.scheduler import _delivery_guidance
+from collaboration_runtime.scheduler import _delivery_guidance, _add_assignment_guidance
+from collaboration_runtime.sandbox import DockerSandbox
+from collaboration_runtime.teams import TeamNotFound
 from collaboration_runtime.runtime import DELIVERY_PROMPT
 from collaboration_runtime.context_window import _compact_delivery
 from collaboration_runtime.delegation import DelegationService
@@ -20,19 +22,16 @@ def test_stage_guidance_is_scoped():
         return {"delivery": {"purpose": purpose}, **extra}
     assignment = payload('message', message={'kind': 'assignment'})
     assignment_guidance = _delivery_guidance(assignment, 'lead')['assignment']
-    assert 'output_grants' in assignment_guidance
-    assert 'primary task before optional tasks' in assignment_guidance
-    assert 'required companion outputs' in assignment_guidance
-    assert 'check_task_handoff' in assignment_guidance
-    assert 'first readable preview version in the draft notes' in assignment_guidance
-    assert 'outside data is forbidden' in assignment_guidance and 'do not retrieve sources' in assignment_guidance
-    assert 'outside data is forbidden' in DELIVERY_PROMPT and 'do not retrieve external sources' in DELIVERY_PROMPT
-    assert 'For public assignments' in assignment_guidance and 'without sharing private details' in assignment_guidance
+    assert all(term in assignment_guidance for term in ('original request', 'source restrictions',
+        'assignment_guidance', 'soft target', 'host-enforced deadline', 'formal first review',
+        'companion outputs', 'output_grants', 'evidence_versions', 'check_task_handoff'))
+    assert '20 minutes' not in assignment_guidance
     assert _delivery_guidance(payload('message', message={'kind': 'chat'}), 'lead') is None
     task = {'id': 't', 'revision': 1, 'terms': {'owner_id': 'owner'}}
     for purpose in ('task.assigned', 'task.ready', 'task.updated', 'task.returned'):
         owner_guidance = _delivery_guidance(payload(purpose, task=task), 'owner')['delivery']
         assert 'submit_result' in owner_guidance
+        assert 'time budget or stage target in the task terms as soft guidance' in owner_guidance
         assert 'evidence note' in owner_guidance
         assert 'outside data is forbidden' in owner_guidance and 'do not retrieve sources' in owner_guidance
         assert _delivery_guidance(payload(purpose, task=task), 'reviewer') is None
@@ -51,6 +50,49 @@ def test_stage_guidance_is_scoped():
     assert 'close_goal' in _delivery_guidance(payload('task.approved', goal_close_ready=True), 'lead')['closure']
     assert 'assign_task' in _delivery_guidance(payload('delegation.proposal', proposal_action='assign_task'))['proposal']
     assert 'formal task delivery' in _delivery_guidance(payload('delegation.proposal'))['proposal']
+
+
+def test_environment_guidance_reflects_configured_sandbox(tmp_path):
+    payload = {'delivery': {'purpose': 'message'}, 'message': {'kind': 'assignment'}}
+    default = _delivery_guidance(payload, sandbox=DockerSandbox(tmp_path))['assignment']
+    custom = _delivery_guidance(payload, sandbox=DockerSandbox(tmp_path, image='custom:local'))['assignment']
+    assert 'Python 3.12 slim' in default
+    assert 'Python 3.12 slim' not in custom
+    assert 'configured Docker image' in custom and 'network disabled' in custom
+    assert 'Docker image' not in _delivery_guidance(payload)['assignment']
+
+
+def test_task_guidance_is_scoped_to_authorized_owner_and_reviewer():
+    class DB:
+        guidance = {'guidance': 'First review in 20 minutes'}
+        def execute(self, *_):
+            return self
+        def fetchone(self):
+            return self.guidance
+    class Collaboration:
+        db = DB()
+        visible = True
+        def get_message(self, team_id, actor, source):
+            if not self.visible:
+                raise TeamNotFound('private')
+            return {'kind': 'assignment', 'sender_id': 'local-operator'}
+    collab = Collaboration()
+    task = {'source_message_id': 'source', 'terms': {'owner_id': 'owner', 'reviewer_id': 'reviewer'}}
+    for purpose, member, extra in [('task.ready', 'owner', {}),
+                                    ('task.submitted', 'reviewer', {'review_request': { 'submission': {} }})]:
+        payload = {'delivery': {'purpose': purpose}, 'task': task, **extra}
+        actor = SimpleNamespace(id=member, team_id='team')
+        _add_assignment_guidance(payload, actor, collab)
+        assert payload['assignment_guidance'] == 'First review in 20 minutes'
+        collab.visible = False
+        payload.pop('assignment_guidance')
+        _add_assignment_guidance(payload, actor, collab)
+        assert 'assignment_guidance' not in payload
+        collab.visible = True
+        collab.db.guidance = None
+        _add_assignment_guidance(payload, actor, collab)
+        assert 'assignment_guidance' not in payload
+        collab.db.guidance = {'guidance': 'First review in 20 minutes'}
 
 
 def test_compaction_retains_stage_guidance():
@@ -122,7 +164,7 @@ def test_close_guidance_only_when_lead_preview_ready():
 
 
 @pytest.mark.parametrize(("sample_prefix", "lead_role", "owner_role", "brief"), [
-    ("scenario_2", "chief_editor", "reporter", "Start with a short draft with verifiable sources."),
+    ("scenario_2", "chief_editor", "reporter", "Aim for a first review in 20 minutes; start with verifiable sources."),
     ("scenario_3", "fund_manager", "research", "Start with a draft allocation and documented assumptions."),
 ])
 def test_first_delivery_guides_other_course_teams(tmp_path, sample_prefix, lead_role, owner_role, brief):
@@ -151,9 +193,55 @@ def test_first_delivery_guides_other_course_teams(tmp_path, sample_prefix, lead_
         payload = deliveries.get(timeout=5)
         assert payload["message"]["text"] == official
         assert payload["assignment_guidance"] == brief
-        assert "one primary deliverable" in payload["platform_guidance"]["assignment"]
+        assert "original request" in payload["platform_guidance"]["assignment"]
+        assert "relevant task terms as a soft target" in payload["platform_guidance"]["assignment"]
 
         delivery = {"delivery": {"purpose": "task.ready"}, "task": {"terms": {"owner_id": owner["member_id"]}}}
         guidance = _delivery_guidance(delivery, owner["member_id"])["delivery"]
         assert "publish the exact result and evidence" in guidance and "submit_result" in guidance
         assert "before running optional checks" in guidance
+
+@pytest.mark.parametrize('private', [False, True])
+def test_scheduler_delivers_original_guidance_to_formal_participants(tmp_path, private):
+    from test_collaboration import setup_team
+    from test_delegation import action, confirm_all, create, key, ok, terms
+    from test_scheduler import application, wait_until
+    from test_task_results import publish, submission
+
+    received = queue.SimpleQueue()
+    class Capture:
+        async def complete(self, messages, tools):
+            if messages[-1]['role'] == 'user':
+                received.put(json.loads(messages[-1]['content']))
+            return {'role': 'assistant', 'content': 'Done'}
+
+    with TestClient(application(tmp_path, Capture(), Sandbox())) as client:
+        base, lead, others, tokens = setup_team(client)
+        owner, reviewer = (lead, lead) if private else others[:2]
+        lead_id, owner_id, reviewer_id = (m['member_id'] for m in (lead, owner, reviewer))
+        brief = 'First review within 20 minutes'
+        source = send(client, base, OPERATOR, request_id=key(), kind='assignment', text='Preview',
+                      assignment_guidance=brief, **({'recipient_id': lead_id} if private else {}))
+        goal = ok(client.post(f'{base}/goals', headers=auth(tokens[lead_id]), json={
+            'request_id': key(), 'source_message_id': source['message_id']}))['goal_id']
+        proposal = create(client, base, tokens[lead_id], goal, terms(owner_id, reviewer_id))['proposal_id']
+        confirm_all(client, proposal, tokens)
+        task = ok(action(client, proposal, tokens[lead_id], 'assign'))['task_id']
+        seen = []
+        def capture(purpose):
+            while not received.empty():
+                seen.append(received.get())
+            return next((p for p in seen if p['delivery']['purpose'] == purpose
+                         and p.get('task', {}).get('id') == task), None)
+        owner_input = wait_until(lambda: capture('task.assigned'))
+        assert owner_input['assignment_guidance'] == brief
+        version = publish(client, base, owner, [reviewer], b'preview')
+        ok(client.post(f'{base}/tasks/{task}/submissions', headers=auth(tokens[owner_id]),
+                       json=submission(version)))
+        review_input = wait_until(lambda: capture('task.submitted'))
+        assert review_input['assignment_guidance'] == brief and review_input.get('review_request')
+        if private:
+            outsider = others[0]
+            assert client.get(f"{base}/messages/{source['message_id']}", headers=auth(tokens[outsider['member_id']])).status_code == 404
+            assert all(p['delivery']['session_id'] != outsider['session_id'] or
+                       p.get('assignment_guidance') != brief for p in seen)

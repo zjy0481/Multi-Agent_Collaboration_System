@@ -274,12 +274,12 @@ class CollaborationService:
         """, (message_id, team_id, seq, actor.id, recipient, text, kind, json.dumps(mentions), reply_to, _now()))
         return {"message_id": message_id, "seq": seq, "event_id": seq}
 
-    def _deliver(self, message, sessions, purpose):
+    def _deliver(self, message, sessions, purpose, *, status="pending"):
         self.db.executemany("""
-            INSERT INTO message_deliveries(event_id, message_id, session_id, purpose) VALUES (?, ?, ?, ?)
-        """, [(message["event_id"], message["message_id"], session, purpose) for session in sessions])
+            INSERT INTO message_deliveries(event_id, message_id, session_id, purpose, status) VALUES (?, ?, ?, ?, ?)
+        """, [(message["event_id"], message["message_id"], session, purpose, status) for session in sessions])
 
-    def ask_human(self, team_id, actor, body: QuestionInput):
+    def ask_human(self, team_id, actor, body: QuestionInput, *, work_message_id=None):
         if actor.session_id is None:
             raise CollaborationForbidden("Only a formal member can request a clarification")
         key = (team_id, actor.id, "ask_human", body.request_id)

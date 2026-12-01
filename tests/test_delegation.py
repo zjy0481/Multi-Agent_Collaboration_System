@@ -148,7 +148,7 @@ def test_registration_replay_concurrency_and_notifications(tmp_path):
         observed = events(client, base, tokens[lead_id], after=cursor)
         assert any(kind == 'task.assigned' and data['task']['id'] == receipt['task_id'] for kind, data, _ in observed)
         assert any(kind == 'message.created' and data['message']['id'] == receipt['notification_message_id'] for kind, data, _ in observed)
-        assert any(item['message_id'] == receipt['notification_message_id'] for item in ok(client.get(f'{base}/deliveries', headers=auth(tokens[lead_id]))))
+        assert not any(item['message_id'] == receipt['notification_message_id'] for item in ok(client.get(f'{base}/deliveries', headers=auth(tokens[lead_id]))))
 
 
 def test_duplicate_scope_conflict_reports_only_visible_current_proposal(tmp_path):
@@ -325,8 +325,8 @@ def test_new_member_creates_and_updates_granted_task(tmp_path):
                    for kind, data, _ in observed), observed
         assert any(kind == 'message.created' and data['message']['id'] == result['notification_message_id']
                    for kind, data, _ in observed)
-        assert any(item['message_id'] == result['notification_message_id']
-                   for item in ok(client.get(f'{base}/deliveries', headers=auth(tokens[leader]))))
+        assert not any(item['message_id'] == result['notification_message_id']
+                       for item in ok(client.get(f'{base}/deliveries', headers=auth(tokens[leader]))))
 
 
 def test_private_goal_and_artifact_references_keep_their_audiences(tmp_path):

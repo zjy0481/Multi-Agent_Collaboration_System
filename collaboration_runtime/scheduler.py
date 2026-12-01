@@ -13,12 +13,14 @@ import sqlite3
 from .collaboration import CollaborationForbidden, CollaborationInvalid
 from .teams import TeamNotFound
 from .workspace import WorkspaceNotFound
+from .sandbox import DockerSandbox
+from .local_auth import OPERATOR_ID
 
 
 logger = logging.getLogger(__name__)
 
 
-def _delivery_guidance(payload, actor_id=None):
+def _delivery_guidance(payload, actor_id=None, sandbox=None):
     """Give short, event-specific suggestions without making acceptance decisions."""
     purpose = payload['delivery']['purpose']
     if purpose == 'goal.terminal':
@@ -28,7 +30,7 @@ def _delivery_guidance(payload, actor_id=None):
         return {'correction': ('Apply the verified change to the referenced work, then yield for the pending task. '
                                'Use the existing candidate and record any effect on its review.')}
     if purpose == 'task.model_unavailable':
-        return {'recovery': ('A formal delivery exhausted transient model retries. Check the current task once. '
+        return {'recovery': ('Check the failure reason in the notice and the current task status. '
                              'Coordinate an operator retry from the saved checkpoint if the work is still needed, '
                              'or use the normal task revision process to agree on a different owner or reviewer. '
                              'Keep the published versions and prior tool receipts.')}
@@ -50,25 +52,20 @@ def _delivery_guidance(payload, actor_id=None):
                          'Call review_result with one evidenced finding per criterion before optional work.'),
         }}
     if purpose == 'message' and payload.get('message', {}).get('kind') == 'assignment':
-        return {'assignment': ('Register the goal and propose the smallest complete outcome a reviewer can check. '
-                               'Carry source restrictions into task terms. If outside data is forbidden, use provided '
-                               'inputs only and do not retrieve sources. '
-                               'Clarify blockers and start independent work before expanding the plan. '
-                               'Name one primary deliverable and any required companion outputs, with owners, '
-                               'reviewers and readers. Register the primary task before optional tasks. '
-                               'Start independent preparation of required companion outputs while the primary '
-                               'task runs. Include companion readers in the producing task output_grants. '
-                               'For preparation, keep the first readable preview version in the draft notes '
-                               'so the companion can update its references after upstream review. '
-                               'Use check_task_handoff before linking tasks or handing off draft files. '
-                               'For final submission, recheck the companion against the approved output and record '
-                               'that version in evidence_versions. '
-                               'For public assignments, share brief milestones in the '
-                               'group chat; use mentions to reach specific members without sharing private details. '
-                               'Pin exact input_version_ids for tasks specifically reviewing a draft edition. For work that needs an '
-                               'approved output, use dependency_ids and set output_grants on the producing task. '
-                               'If ownership must change, register the change before work shifts. '
-                               'End this turn when waiting for confirmations.')}
+        environment = ''
+        if isinstance(sandbox, DockerSandbox):
+            if sandbox.image == 'collaboration-sandbox:local':
+                environment = ('The supplied Dockerfile for the default image uses Python 3.12 slim; '
+                               'Docker execution has network disabled. Verify needed tools in the actual image. ')
+            else:
+                environment = ('The configured Docker image may have different tools; verify their availability. '
+                               'Docker execution has network disabled. ')
+        return {'assignment': ('Register the goal and map the original request, required deliverables and source '
+                               'restrictions into task terms. If a time budget or stage target is supplied in the '
+                               'request or assignment_guidance, carry it into relevant task terms as a soft target, '
+                               'not a host-enforced deadline, and prioritize formal first review. Register the main '
+                               'task and prepare required companion outputs alongside it; align dependencies, '
+                               'output_grants and evidence_versions using check_task_handoff. ' + environment)}
     if purpose == 'delegation.proposal':
         if action := payload.get('proposal_action'):
             return {'proposal': (f'All parties confirmed the current open version. Call {action} '
@@ -80,6 +77,8 @@ def _delivery_guidance(payload, actor_id=None):
         task = payload.get('task', {})
         if actor_id is not None and task.get('terms', {}).get('owner_id') == actor_id:
             return {'delivery': ('Choose a representative acceptance check for the smallest reviewable version. '
+                                 'Use any time budget or stage target in the task terms as soft guidance; prioritize '
+                                 'formal first review and coordinate required companion work and dependencies. '
                                  'Report a missing input to its dispatcher once and continue independent work. '
                                  'For a companion output, draft early and use check_task_handoff to confirm '
                                  'approved evidence_versions before submitting. Reuse existing QA receipts for '
@@ -99,6 +98,29 @@ def _delivery_guidance(payload, actor_id=None):
         return {'closure': ('Use get_goal.close_preview; if still ready, call close_goal with its confirmation. '
                             'Yield the turn while waiting on others.')}
     return None
+
+
+def _add_assignment_guidance(payload, actor, collaboration):
+    """Attach original operator guidance only to authorized task participants."""
+    task = payload.get('task') or {}
+    terms = task.get('terms') or {}
+    purpose = payload['delivery']['purpose']
+    eligible = (purpose in ('task.assigned', 'task.ready', 'task.updated', 'task.returned')
+                and actor.id == terms.get('owner_id')) or (
+                    purpose == 'task.submitted' and payload.get('review_request')
+                    and actor.id == terms.get('reviewer_id'))
+    source = task.get('source_message_id')
+    if not eligible or not source or 'assignment_guidance' in payload:
+        return
+    try:
+        message = collaboration.get_message(actor.team_id, actor, source)
+    except (TeamNotFound, CollaborationForbidden):
+        return
+    if message['kind'] != 'assignment' or message['sender_id'] != OPERATOR_ID:
+        return
+    row = collaboration.db.execute('SELECT guidance FROM assignment_guidance WHERE message_id = ?', (source,)).fetchone()
+    if row is not None:
+        payload['assignment_guidance'] = row['guidance']
 
 
 class DeliveryScheduler:
@@ -183,7 +205,18 @@ class DeliveryScheduler:
                         payload = self.collaboration.execution_input(delivery, principal)
                         review_notice = delivery['purpose'] == 'task.submitted' and not payload.get('review_request')
                         stale_return = delivery['purpose'] == 'task.returned' and not payload.get('current_return')
-                        if review_notice or stale_return:
+                        stale_assignment = False
+                        if delivery['purpose'] in ('task.assigned', 'task.updated', 'task.ready'):
+                            row = self.db.execute(
+                                'SELECT event_id FROM delegation_notifications WHERE message_id = ?',
+                                (delivery['message_id'],)).fetchone()
+                            if row is not None:
+                                _, recorded = self.collaboration.delegation._event_record(delivery['team_id'], row['event_id'])
+                                if recorded is not None:
+                                    current = self.collaboration.delegation._task(delivery['team_id'], recorded['id'])
+                                    stale_assignment = (recorded['revision'] != current['revision']
+                                                        or principal.id != current['terms']['owner_id'])
+                        if review_notice or stale_return or stale_assignment:
                             # Preserve the visible message but consume FYI and stale updates
                             # without launching a model turn.
                             self.db.execute("""UPDATE message_deliveries SET status = 'completed'
@@ -201,7 +234,8 @@ class DeliveryScheduler:
                             payload['next_goal_activation'] = activation
                         if version_ids is not None:
                             self.runtime.fork_messages.add_delivery_versions(payload, fork_message_id, version_ids)
-                        guidance = _delivery_guidance(payload, principal.id)
+                        _add_assignment_guidance(payload, principal, self.collaboration)
+                        guidance = _delivery_guidance(payload, principal.id, self.runtime.sandbox)
                         if guidance is not None:
                             payload['platform_guidance'] = guidance
                         text = json.dumps(payload, ensure_ascii=False)

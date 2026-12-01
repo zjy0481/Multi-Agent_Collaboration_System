@@ -419,11 +419,15 @@ class DelegationService:
         self.db.execute("INSERT INTO delegation_events VALUES (?, ?)", (seq, json.dumps(record)))
         return seq
 
-    def _notify(self, team_id, actor, event_id, *, recipient, targets, text, mentions, purpose):
+    def _notify(self, team_id, actor, event_id, *, recipient, targets, text, mentions, purpose, completed_targets=()):
         message = self.collaboration._create_message(
             team_id, actor, recipient=recipient, text=text, kind="progress", mentions=mentions, reply_to=None,
         )
-        self.collaboration._deliver(message, targets, purpose)
+        targets = tuple(targets)
+        completed = set(completed_targets)
+        self.collaboration._deliver(message, (target for target in targets if target not in completed), purpose)
+        self.collaboration._deliver(message, (target for target in targets if target in completed), purpose,
+                                    status="completed")
         self.db.execute("INSERT INTO delegation_notifications VALUES (?, ?)", (message["message_id"], event_id))
         return message["message_id"]
 
@@ -688,12 +692,14 @@ class DelegationService:
 
     def _notify_task(self, team_id, actor, lead, members, task, source, event_id, event_type):
         title = "任务已登记" if event_type == "task.assigned" else "任务修订已登记"
+        # Lead retains a visible receipt for awareness; only the owner has work to do.
         target_ids = list(dict.fromkeys([lead, task["terms"]["owner_id"]]))
         targets = [members[item] for item in target_ids if self._can_read(team_id, members[item], task)]
+        completed = {members[lead].session_id} if lead != task["terms"]["owner_id"] else set()
         if task["terms"]["input_version_ids"]:
             message_ids = [self._notify(
                 team_id, actor, event_id, recipient=target.id, targets=[target.session_id], text=title,
-                mentions=[lead] if target.id == lead else [], purpose=event_type,
+                mentions=[lead] if target.id == lead else [], purpose=event_type, completed_targets=completed,
             ) for target in targets]
             return message_ids[0]
         recipient = None
@@ -701,7 +707,7 @@ class DelegationService:
             recipient = source["recipient_id"] if source["sender_id"] == actor.id else source["sender_id"]
         return self._notify(team_id, actor, event_id, recipient=recipient,
                             targets=[target.session_id for target in targets], text=title, mentions=[lead],
-                            purpose=event_type)
+                            purpose=event_type, completed_targets=completed)
 
     def _register(self, team_id, actor, lead, members, record, source, operation):
         initial = record["task_id"] is None
