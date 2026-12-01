@@ -114,8 +114,93 @@ def test_private_question_and_answer_do_not_leak(tmp_path):
             state = snapshot(client, base, token)
             assert {qid, answer["message_id"]} <= {m["id"] for m in state["messages"]}
             assert any(q["question_id"] == qid and q["answer_message_id"] == answer["message_id"] for q in state["questions"])
+        correction = send(client, base, OPERATOR, request_id="private-correction", text="Updated answer", reply_to=answer["message_id"])
+        resumed = next(d for d in inbox(client, base, asker_token) if d["purpose"] == "clarification.resume")
+        assert resumed["answer_message_ids"] == [correction["message_id"]]
         outside = snapshot(client, base, outsider_token)
-        assert not ({work["message_id"], qid, answer["message_id"]} & {m["id"] for m in outside["messages"]})
+        assert not ({work["message_id"], qid, answer["message_id"], correction["message_id"]} & {m["id"] for m in outside["messages"]})
         assert all(q["question_id"] != qid for q in outside["questions"])
         replay = events(client, base, outsider_token, after=cursor)
-        assert all(qid not in json.dumps(data) and answer["message_id"] not in json.dumps(data) for _, data, _ in replay)
+        assert all(qid not in json.dumps(data) and answer["message_id"] not in json.dumps(data)
+                   and correction["message_id"] not in json.dumps(data) for _, data, _ in replay)
+
+
+def test_resume_uses_latest_decision_per_question_after_restart(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, _, others, tokens = setup_team(client)
+        member = others[0]
+        token = tokens[member["member_id"]]
+        work = send(client, base, OPERATOR, request_id="work", text="Work", mentions=[member["member_id"]])
+        q1 = ask(client, member, "q1", work["message_id"], "Rule?")["question"]["question_id"]
+        q2 = ask(client, member, "q2", work["message_id"], "Format?")["question"]["question_id"]
+        a1 = send(client, base, OPERATOR, request_id="a1", text="Rule A", reply_to=q1)
+        c1 = send(client, base, OPERATOR, request_id="c1", text="Rule B", reply_to=a1["message_id"])
+        # A later correction may explicitly branch from an older decision.
+        c2 = send(client, base, OPERATOR, request_id="c2", text="Rule C", reply_to=a1["message_id"])
+        invalid = client.post(f"{base}/messages", headers=auth(OPERATOR), json={
+            "request_id": "invalid", "text": "Invalid", "reply_to": c2["message_id"], "kind": "progress",
+        })
+        assert invalid.status_code == 422
+        a2 = send(client, base, OPERATOR, request_id="a2", text="PDF", reply_to=q2)
+
+    with TestClient(app(tmp_path)) as client:
+        resumed = [d for d in inbox(client, base, token) if d["purpose"] == "clarification.resume"]
+        assert len(resumed) == 1
+        assert resumed[0]["source_message_id"] == work["message_id"]
+        assert resumed[0]["message_id"] == a2["message_id"]
+        assert resumed[0]["answer_message_ids"] == [c2["message_id"], a2["message_id"]]
+        service = client.app.state.collaboration
+        actor = client.portal.call(service.auth.resolve, token)
+        payload = client.portal.call(service.execution_input, resumed[0], actor)
+        assert [m["id"] for m in payload["answers"]] == [c2["message_id"], a2["message_id"]]
+        assert payload["answers"][0]["reply_to"] == a1["message_id"]
+        assert c1["message_id"] not in resumed[0]["answer_message_ids"]
+
+
+def test_consecutive_corrections_notify_all_previous_decision_readers(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, _, others, tokens = setup_team(client)
+        asker, adopter, other = others[:3]
+        work = send(client, base, OPERATOR, request_id="work", text="Work", mentions=[asker["member_id"]])
+        q = ask(client, asker, "q", work["message_id"], "Rule?")["question"]["question_id"]
+        a = send(client, base, OPERATOR, request_id="a", text="Rule A", reply_to=q)
+        c1 = send(client, base, OPERATOR, request_id="c1", text="Rule B", reply_to=a["message_id"])
+        send(client, base, tokens[adopter["member_id"]], request_id="adopt", text="Using B", reply_to=c1["message_id"])
+        c2_payload = {"request_id": "c2", "text": "Rule C", "reply_to": c1["message_id"]}
+        c2 = send(client, base, OPERATOR, **c2_payload)
+        assert send(client, base, OPERATOR, **c2_payload) == c2
+        c3 = send(client, base, OPERATOR, request_id="c3", text="Rule D", reply_to=c2["message_id"])
+        for member in (asker, adopter):
+            deliveries = inbox(client, base, tokens[member["member_id"]])
+            for correction in (c2, c3):
+                assert sum(d["message_id"] == correction["message_id"] and
+                           d["purpose"] == "clarification.correction" for d in deliveries) == 1
+        assert not any(d["message_id"] in {c2["message_id"], c3["message_id"]}
+                       for d in inbox(client, base, tokens[other["member_id"]]))
+
+
+def test_correction_while_work_is_blocked_waits_for_other_answers(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, _, others, tokens = setup_team(client)
+        asker, adopter = others[:2]
+        asker_token, adopter_token = tokens[asker["member_id"]], tokens[adopter["member_id"]]
+        work = send(client, base, OPERATOR, request_id="work", text="Work", mentions=[asker["member_id"]])
+        q1 = ask(client, asker, "q1", work["message_id"], "Rule?")["question"]["question_id"]
+        q2 = ask(client, asker, "q2", work["message_id"], "Format?")["question"]["question_id"]
+        a1 = send(client, base, OPERATOR, request_id="a1", text="Rule A", reply_to=q1)
+        for member_token, key in ((asker_token, "asker-adopt"), (adopter_token, "adopt")):
+            send(client, base, member_token, request_id=key, text="Using A", reply_to=a1["message_id"])
+        payload = {"request_id": "c1", "text": "Rule B", "reply_to": a1["message_id"]}
+        c1 = send(client, base, OPERATOR, **payload)
+        assert send(client, base, OPERATOR, **payload) == c1
+        assert not any(d["message_id"] == c1["message_id"] for d in inbox(client, base, asker_token))
+        assert sum(d["message_id"] == c1["message_id"] and d["purpose"] == "clarification.correction"
+                   for d in inbox(client, base, adopter_token)) == 1
+        assert c1["message_id"] in {m["id"] for m in snapshot(client, base, asker_token)["messages"]}
+        a2 = send(client, base, OPERATOR, request_id="a2", text="PDF", reply_to=q2)
+        resumed = [d for d in inbox(client, base, asker_token) if d["purpose"] == "clarification.resume"]
+        assert len(resumed) == 1
+        assert resumed[0]["answer_message_ids"] == [c1["message_id"], a2["message_id"]]
+        c2 = send(client, base, OPERATOR, request_id="c2", text="Rule C", reply_to=c1["message_id"])
+        assert sum(d["message_id"] == c2["message_id"] and d["purpose"] == "clarification.correction"
+                   for d in inbox(client, base, asker_token)) == 1

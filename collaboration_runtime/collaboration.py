@@ -363,11 +363,22 @@ class CollaborationService:
             return
         readers = self.db.execute("""
             SELECT DISTINCT sender_id FROM team_messages
-            WHERE team_id = ? AND reply_to IN (?, ?)
-        """, (source["team_id"], source["id"], question["answer_message_id"]))
+            WHERE team_id = ? AND (reply_to = ? OR reply_to IN (
+                SELECT message_id FROM clarification_corrections WHERE question_id = ?
+            ))
+        """, (source["team_id"], question["answer_message_id"], question["question_id"]))
         targets = {question["asker_id"]}
         if source["recipient_id"] is None:
             targets.update(row["sender_id"] for row in readers)
+        still_blocked = self.db.execute("""
+            SELECT 1 FROM human_questions q JOIN message_deliveries work
+                ON work.event_id = q.work_event_id AND work.session_id = q.session_id
+                AND work.purpose = q.work_purpose
+            WHERE q.work_event_id = ? AND q.session_id = ? AND q.work_purpose = ?
+                AND q.answer_message_id IS NULL AND work.status = 'blocked'
+        """, (question["work_event_id"], question["session_id"], question["work_purpose"])).fetchone()
+        if still_blocked is not None:
+            targets.discard(question["asker_id"])
         self._deliver(correction, (members[target] for target in targets if target in members),
                       "clarification.correction")
 
@@ -527,7 +538,11 @@ class CollaborationService:
         if delivery["purpose"] != "clarification.resume":
             return
         answers = self.db.execute("""
-            SELECT q.source_message_id, q.answer_message_id
+            SELECT q.source_message_id, COALESCE((
+                SELECT c.message_id FROM clarification_corrections c
+                JOIN team_messages cm ON cm.id = c.message_id
+                WHERE c.question_id = q.question_id ORDER BY cm.seq DESC LIMIT 1
+            ), q.answer_message_id) AS answer_message_id
             FROM human_questions q JOIN human_questions last
                 ON q.work_event_id = last.work_event_id AND q.session_id = last.session_id
                 AND q.work_purpose = last.work_purpose
