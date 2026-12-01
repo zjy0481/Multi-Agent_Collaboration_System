@@ -28,6 +28,8 @@ class SubmitResultInput(Command):
     expected_revision: Positive
     version_ids: Annotated[list[ObjectId], Field(min_length=1, max_length=100)]
     evidence: Evidence
+    preview_version_ids: Annotated[list[ObjectId], Field(max_length=100)] = Field(
+        default_factory=list, description="Optional subset of version_ids authored by you to share with the requester as previews for this task’s active goal. Omit private evidence and versions that should remain internal.")
     open_issues: Notes = Field(default_factory=list)
     evidence_versions: dict[ObjectId, Annotated[list[ObjectId], Field(min_length=1, max_length=100)]] = Field(
         default_factory=dict, max_length=100,
@@ -392,6 +394,17 @@ class TaskResults:
                 raise TeamConflict("Evidence version mismatch: " + "; ".join(conflicts) +
                                    ". Keep the draft and use check_task_handoff to get current approved outputs "
                                    "before submitting again.")
+        preview_ids = sorted(set(body.preview_version_ids))
+        if not set(preview_ids) <= new_ids:
+            raise CollaborationInvalid("preview_version_ids must be a subset of version_ids")
+        if preview_ids:
+            try:
+                publish_preview, _ = self.collaboration.goal_lifecycle.operator_preview_publisher(
+                    task["team_id"], actor.session_id, task["source_message_id"])
+                for version_id in preview_ids:
+                    publish_preview(version_id)
+            except ArtifactError as exc:
+                raise CollaborationInvalid(str(exc)) from exc
         event_id = self._event(task, "pending_review", kind, submission_id=submission_id)
         record["event_id"] = event_id
         self.db.execute("INSERT INTO task_submissions VALUES (?, ?, ?, ?)",
@@ -402,7 +415,8 @@ class TaskResults:
         notifications = self._notify(task, actor, members, (reviewer_id, lead, task["dispatcher_id"]),
                                      event_id, kind, "任务结果已提交")
         self._invalidate(task, previous_ids - new_ids)
-        receipt = {"submission_id": record["id"], "event_id": event_id, "notification_message_ids": notifications}
+        receipt = {"submission_id": record["id"], "event_id": event_id, "notification_message_ids": notifications,
+                   "preview_version_ids": preview_ids}
         agreement = self.collaboration.goal_lifecycle._acceptance(task["goal_id"])
         if agreement and any(item["task_id"] == task["id"] for item in agreement["required_deliveries"]):
             receipt["handoff"] = "ready" if self._can_read_versions(task["team_id"], members[lead], record) else "lead_access_required"
@@ -468,6 +482,8 @@ class TaskResults:
         operation = "review_result" if reviewing else "submit_result"
         key = (team_id, actor.id, operation, body.request_id)
         payload = body.model_dump(exclude={"request_id"})
+        if not payload.get("preview_version_ids"):
+            payload.pop("preview_version_ids", None)
         if not payload.get("evidence_versions"):
             payload.pop("evidence_versions", None)
         digest = self.collaboration._digest({"task_id": task_id, "submission_id": submission_id, "body": payload})
