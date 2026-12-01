@@ -260,7 +260,8 @@ def test_registered_members_file_tools_and_version_handoff(sandbox, tmp_path, mo
             ok(dev, "create_file", path=path, content=old)
             ok(dev, "create_file", path="private.txt", content="private")
             assert ok(dev, "read_file", path=path)["content"] == old
-            assert not tool(dev, "create_file", path=path, content="overwrite")["ok"]
+            conflict = tool(dev, "create_file", path=path, content="overwrite")
+            assert not conflict["ok"] and "update_file" in conflict["next_action"]
             assert not tool(dev, "read_file", path="../private.txt")["ok"]
             version1 = ok(dev, "publish_artifact", path=path, reader_session_ids=[tester])
             ok(dev, "update_file", path=path, content=new)

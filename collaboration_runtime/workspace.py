@@ -90,7 +90,8 @@ class SearchResultArgs(ToolArgs):
     search_id: Identifier
 
 
-class SourceArgs(SearchResultArgs, TextWindowArgs):
+class SourceArgs(TextWindowArgs):
+    search_id: Identifier | None = None
     url: Text | None = None
     result_id: int | None = Field(default=None, ge=1, strict=True)
 
@@ -102,7 +103,8 @@ class SourceRecordArgs(TextWindowArgs):
 TOOLS = {
     "read_file": (PathArgs, "Read a UTF-8 file from your private workspace using a workspace-relative POSIX path "
                    "without the /workspace/ prefix."),
-    "create_file": (WriteArgs, "Create a UTF-8 file in your private workspace."),
+    "create_file": (WriteArgs, "Create a new UTF-8 file in your private workspace. It fails if the path exists. "
+                    "Use an existing draft when restarting or revising; use read_file and update_file to continue it."),
     "update_file": (WriteArgs, "Replace an existing UTF-8 file in your private workspace."),
     "delete_file": (PathArgs, "Delete a regular file in your private workspace."),
     "run_command": (CommandArgs, "Run a command or tests in your workspace. Pass exact artifact version IDs to import them read-only. "
@@ -118,7 +120,7 @@ TOOLS = {
                       "Use max_chars and start_char for an excerpt."),
     "search_web": (SearchArgs, "Search the web and save URLs and excerpts. Check the provider and any fallback reason."),
     "get_search_result": (SearchResultArgs, "Retrieve a search record made by this execution session."),
-    "read_source": (SourceArgs, "Record evidence from a search result by result_id (1-based) or exact URL. "
+    "read_source": (SourceArgs, "Record evidence from your own search result using its full search_id and either result_id (1-based) or exact URL. An exact URL alone can match your latest search containing it. "
                     "Supports accessible HTML, text and text-based PDFs. If a site rejects access, use a different "
                     "public result. Search excerpts are leads. max_chars limits the returned excerpt."),
     "get_source": (SourceRecordArgs, "Retrieve your recorded source text and provenance. To share citation evidence, write the relevant source text and provenance into a file, publish_artifact to named reviewer sessions, and send them its version_id. Use max_chars and start_char for an excerpt."),
@@ -318,7 +320,7 @@ class WorkspaceService:
             return {"ok": True, "result": result}
         except ValidationError as exc:
             if name == "read_source":
-                error = "Invalid read_source arguments: provide search_id and a positive integer result_id or exact URL"
+                error = "Invalid read_source arguments: copy the full 32-character search_id from your own search, and provide a positive integer result_id or exact URL; an exact URL can also be used alone"
             else:
                 error = "Invalid tool arguments"
             return {"ok": False, "error": error, "errors": validation_feedback(exc, TOOLS[name][0])}
@@ -343,7 +345,11 @@ class WorkspaceService:
         except SourceReadError as exc:
             return {"ok": False, "error": str(exc), "code": exc.code, "next_action": exc.next_action}
         except (WorkspaceNotFound, ArtifactError, SearchError, SandboxError) as exc:
-            return {"ok": False, "error": str(exc)}
+            result = {"ok": False, "error": str(exc)}
+            if name == "create_file" and isinstance(exc, SandboxError) and str(exc) == "workspace file already exists":
+                result["next_action"] = ("Reuse the existing draft. Call read_file if needed and use update_file "
+                                         "for a replacement only if changes are required. Keep published versions pinned.")
+            return result
 
     async def _execute(self, actor: Actor, name: str, args, *, work_message_id=None):
         workspace = actor.workspace_id
@@ -417,12 +423,21 @@ class WorkspaceService:
         if name == "get_search_result":
             return self._search_record(actor, args.search_id)
         if name == "read_source":
-            search = self._search_record(actor, args.search_id)
             if (args.url is None) == (args.result_id is None):
                 raise SourceReadError(
                     'source_selector_required', 'Provide exactly one of result_id or url',
                     'Use the result_id returned by get_search_result for this search_id. Omit url when using result_id.',
                 )
+            if args.search_id is None:
+                if args.url is None:
+                    raise SourceReadError(
+                        'source_selector_required', 'A result_id requires search_id',
+                        'Copy the full search_id from your own search_web result, or use an exact URL alone.',
+                    )
+                search_id = self._search_id_for_url(actor, args.url)
+            else:
+                search_id = args.search_id
+            search = self._search_record(actor, search_id)
             if args.result_id is not None:
                 if args.result_id > len(search['results']):
                     raise SourceReadError(
@@ -454,7 +469,7 @@ class WorkspaceService:
                     ) from None
             result.setdefault('content_provider', 'direct')
             self.actor(actor.session_id)
-            result.update(source_id=uuid4().hex, search_id=args.search_id,
+            result.update(source_id=uuid4().hex, search_id=search_id,
                           evidence_kind='source_text',
                           retrieved_at=datetime.now(timezone.utc).isoformat())
             with self.db:
@@ -494,7 +509,18 @@ class WorkspaceService:
                 "upstream_status": upstream_status, "provider": provider, "fallback_reason": fallback_reason,
                 "evidence_kind": "search_excerpt"}
 
-    def _search_record(self, actor: Actor, search_id: str):
+    def _search_id_for_url(self, actor: Actor, url: str):
+        row = self.db.execute(
+            """SELECT s.search_id FROM workspace_searches AS s
+               WHERE s.team_id = ? AND s.session_id = ? AND s.scope_id IS ?
+                 AND EXISTS (SELECT 1 FROM json_each(s.results) AS item
+                             WHERE json_extract(item.value, '$.url') = ?)
+               ORDER BY s.rowid DESC LIMIT 1""",
+            (actor.team_id, actor.session_id, actor.scope_id, url),
+        ).fetchone()
+        return row['search_id'] if row is not None else None
+
+    def _search_record(self, actor: Actor, search_id: str | None):
         row = self.db.execute(
             """SELECT query, results, upstream_status, provider, fallback_reason FROM workspace_searches
                WHERE search_id = ? AND team_id = ? AND session_id = ? AND scope_id IS ?""",

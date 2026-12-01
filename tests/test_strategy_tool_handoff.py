@@ -75,7 +75,11 @@ def exercise_strategy_handoff(state_dir, *, run_docker=False, check_with_model=N
         assert input_check["missing_link_access"] == []
         assert input_check["missing_input_access"] == {writer: [limited_preview["version_id"]]}
         assert invoke(downstream, "read_artifact", workspace=True, version_id=limited_preview["version_id"])["ok"] is False
-        assert invoke(downstream, "check_task_handoff", upstream_task_id=upstream, member_ids=[risk])["status"] == 404
+        denied = invoke(downstream, "check_task_handoff", upstream_task_id=upstream, member_ids=[risk])
+        absent = invoke(downstream, "check_task_handoff", upstream_task_id=key(), member_ids=[risk])
+        assert denied == absent and denied["status"] == 404 and denied["error"] == "Task not found"
+        assert "omit member_ids" in denied["next_action"] and "dispatcher" in denied["next_action"]
+        assert use(downstream, "check_task_handoff", upstream_task_id=upstream)["state"] == "waiting_approval"
 
         v1 = publish(author, path, [lead, reviewer, downstream], artifact_id=limited_preview["artifact_id"])
         handoff = use(lead, "check_task_handoff", upstream_task_id=upstream, member_ids=[writer],
