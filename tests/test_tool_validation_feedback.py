@@ -44,6 +44,9 @@ def test_compact_inference_preserves_legacy_and_explicit_modes():
     assert tool.execute("session", "list_delegation", "{}")['result'] == {"legacy": True, "active_goals": []}
     assert tool.execute("session", "list_delegation", '{"compact": true, "limit": 3}')['result']['limit'] == 3
     assert tool.execute("session", "list_delegation", '{"limit": 3}')['result'] == {"goal_id": None, "limit": 3}
+    assert tool.execute("session", "list_delegation", '{"compact": null, "limit": 3}')['result'] == {
+        "goal_id": None, "limit": 3,
+    }
     assert tool.execute("session", "list_delegation", '{"goal_id": "goal"}')['result'] == {"goal_id": "goal", "limit": 50}
     assert tool.execute("session", "list_delegation", '{"goal_id": null}')['result'] == {"goal_id": None, "limit": 50}
     assert tool.execute("session", "list_delegation", '{"compact": false}')['result'] == {"legacy": True, "active_goals": []}
@@ -69,6 +72,7 @@ def test_get_task_not_found_has_uniform_recovery_guidance():
     assert conflict["status"] == 422 and "compact=true or omit compact" in conflict["error"]
     schema = next(item["function"] for item in tool.tools_for("session") if item["function"]["name"] == "list_delegation")
     assert "omit compact" in schema["parameters"]["properties"]["compact"]["description"]
+    assert schema["parameters"]["properties"]["compact"]["default"] is None
 
 
 def test_output_grants_guidance_is_member_to_relative_paths_and_value_free():

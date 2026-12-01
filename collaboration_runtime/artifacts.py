@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import uuid
+from typing import Callable
 
 from .atomic_move import move_artifact_directory
 
@@ -66,7 +67,10 @@ class ArtifactStore:
 
     def publish(self, *, team_id: str, author_session_id: str, source_path: str,
                 content: bytes, reader_session_ids: list[str], artifact_id: str | None = None,
-                scope_id: str | None = None) -> dict:
+                scope_id: str | None = None,
+                on_published: Callable[[str], None] | None = None,
+                reuse_unchanged: bool = False,
+                can_reuse: Callable[[str], bool] | None = None) -> dict:
         team_id = self._text(team_id, "team_id")
         author_session_id = self._text(author_session_id, "author_session_id")
         source_path = self._text(source_path, "source_path")
@@ -88,6 +92,26 @@ class ArtifactStore:
         created_stage = created_final = False
         savepoint = "artifact_" + version_id
         try:
+            self.db.execute(f"SAVEPOINT {savepoint}")
+            if is_revision and reuse_unchanged:
+                row = self.db.execute(
+                    "SELECT * FROM artifact_versions WHERE artifact_id = ? AND team_id = ? "
+                    "AND author_session_id = ? ORDER BY version DESC LIMIT 1",
+                    (artifact_id, team_id, author_session_id),
+                ).fetchone()
+                if row is not None:
+                    latest = self._metadata(row)
+                    if (latest["scope_id"] == scope_id and latest["source_path"] == source_path
+                            and latest["sha256"] == digest and latest["size"] == len(content)
+                            and set(latest["reader_session_ids"]) == set(readers)
+                            and (can_reuse is None or can_reuse(latest["version_id"]))):
+                        # Reuse only an intact snapshot, and let the caller perform any
+                        # transactional publication side effects for this version.
+                        self._resolve_row(team_id, author_session_id, row)
+                        if on_published is not None:
+                            on_published(latest["version_id"])
+                        self.db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                        return latest
             stage.mkdir()
             created_stage = True
             with (stage / "artifact").open("xb") as handle:
@@ -98,7 +122,6 @@ class ArtifactStore:
                 raise ArtifactError("version storage already exists")
             move_artifact_directory(stage, final)
             created_stage, created_final = False, True
-            self.db.execute(f"SAVEPOINT {savepoint}")
             existing = self.db.execute(
                 "SELECT MAX(version) FROM artifact_versions "
                 "WHERE artifact_id = ? AND team_id = ? AND author_session_id = ?",
@@ -112,8 +135,10 @@ class ArtifactStore:
                 (version_id, artifact_id, team_id, author_session_id, source_path, version,
                  json.dumps(readers, ensure_ascii=False), len(content), digest, scope_id),
             )
+            if on_published is not None:
+                on_published(version_id)
             self.db.execute(f"RELEASE SAVEPOINT {savepoint}")
-        except (OSError, sqlite3.Error, ArtifactError) as exc:
+        except Exception as exc:
             try:
                 self.db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 self.db.execute(f"RELEASE SAVEPOINT {savepoint}")

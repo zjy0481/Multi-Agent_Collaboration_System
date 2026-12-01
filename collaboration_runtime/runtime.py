@@ -108,15 +108,19 @@ DELIVERY_PROMPT = (
     "in the assigned or ready delivery. Avoid echoing confirmations or status messages. "
     "On a task you own, once one representative acceptance check passes for a reviewable candidate, "
     "publish the exact result and evidence to the required readers and call submit_result before optional checks. "
-    "For research, run a few focused searches, then draft from the primary evidence already read. "
+    "If the user asks for an early visible draft, publish the first useful main draft with "
+    "share_with_operator=true. This makes the draft visible before formal submission or approval. "
+    "Honor explicit source restrictions: if outside data is forbidden, use only provided inputs and do not retrieve external sources. "
+    "When external research is allowed, run a few focused searches, then draft from the primary evidence already read. "
     "Search again only for a named gap that changes a claim or an acceptance check. "
     "Use durable source IDs or cite the actual source and passage you read. Search titles and snippets alone "
     "are leads. Mark claims awaiting evidence, and change approach or report a blocker if further searches "
     "produce no useful evidence or the provider reports degradation. "
     "When review_request is present, use the exact submitted versions. Give a review_result decision "
     "as soon as you can evaluate the criteria. Return specific gaps and recheck items promptly. "
-    "The Lead records the required task deliveries in the goal acceptance and uses close_goal with the "
-    "accepted versions when the goal is complete. For earlier assignments, use explicitly shared "
+    "The Lead records the required task deliveries in goal acceptance. When ready to close, use "
+    "get_goal.close_preview.confirmation with close_goal and omit final_version_ids. If using "
+    "final_version_ids instead, omit confirmation. For earlier assignments, use explicitly shared "
     "artifacts or recorded experience. A final reply stays in this session. Use send_message for "
     "a team-visible update when another member or the user needs to act."
 )
@@ -396,9 +400,12 @@ class Runtime:
             submission = service.results._latest(row["id"], row["revision"])
             if submission and service.results._can_read_versions(team_id, actor, submission):
                 item["submission_id"] = submission["id"]
+                versions = [v["version_id"] for v in submission["versions"]]
                 if row["status"] == "accepted":
                     item["review_id"] = submission["review"]["id"]
-                    item["approved_versions"] = [v["version_id"] for v in submission["versions"]]
+                    item["approved_versions"] = versions
+                else:
+                    item["submitted_versions"] = versions
             if size([*tasks, item]) > self.context_chars // 6:
                 state["more_tasks"] = True
                 break
@@ -475,8 +482,10 @@ class Runtime:
             if not applicable:
                 continue
             self.db.execute("UPDATE turns SET status = 'yielded' WHERE id = ? AND status = 'running'", (turn.id,))
+            handoff = ({"task_id": active_task["id"], "task_revision": active_task["revision"]}
+                       if active_task and item["purpose"] == CANDIDATE_DELIVERY else {})
             self._event(turn.id, "turn.delivery_yielded", event_id=item["event_id"], purpose=item["purpose"],
-                        queued_through=pending[-1]["event_id"], generation=turn.generation)
+                        queued_through=pending[-1]["event_id"], generation=turn.generation, **handoff)
             return True
         return False
 
@@ -628,21 +637,26 @@ class Runtime:
                     self._finish(turn.id, "completed", reply="The requested review turn submitted this draft.",
                                  history=checkpoint["history"])
                     return
-            if assignment_owner_yield and self.db.execute(
+            if can_yield and self.db.execute(
                 "SELECT 1 FROM events WHERE turn_id = ? AND type = 'turn.delivery_yielded'", (turn.id,),
             ).fetchone():
-                instructions += ("\n\nYou resumed after your own formal task or a candidate delivery turn. "
-                                 "Check its current state and results before continuing; do not repeat "
-                                 "delegation or rebuild an existing candidate.")
+                handoff = ("your own formal task or a candidate delivery turn"
+                           if assignment_owner_yield else "a higher-priority delivery")
+                instructions += (f"\n\nYou resumed after {handoff}. Check current task status and listed artifacts "
+                                 "before repeating work. If a relevant version is already published or submitted, "
+                                 "reuse it and continue only with any unfinished action.")
             if candidate:
                 instructions += (
                     "\n\nHandle the candidate_delivery request in the current input. Read the existing draft and check "
                     "only the evidence needed to decide if it can be reviewed. Use the specified workspace-relative "
-                    "paths when provided. Publish the current files to reviewer_session_id. Include the Lead if the "
-                    "goal requires access and the Lead is not the publisher. Then call submit_result "
+                    "paths when provided. Use earlier check receipts if they still apply to the current draft. "
+                    "Disclose any remaining gaps and avoid looking for evidence files that were not provided. "
+                    "Publish the current files with reader_session_ids containing reviewer_session_id. "
+                    "Include lead_session_id if the goal needs it and the Lead is not the publisher. "
+                    "Use only those readers in this request. Then call submit_result "
                     "for task_id and revision, using the successful publication receipts and actual checks. "
-                    "Report unmet criteria in open_issues. If a draft or required evidence is missing, finish with "
-                    "the specific blocker. Keep the reply short and omit private file contents."
+                    "Report unmet criteria in open_issues. If the draft is missing, finish with the specific "
+                    "blocker. Keep the reply short and omit private file contents."
                 )
             version_ids = check_scope()
             trimmed_history = False
@@ -695,7 +709,10 @@ class Runtime:
                             return
                         if name == "publish_artifact":
                             assignment_goal = goal_id if scheduled and message["kind"] == "assignment" else None
-                            result = self._publication_followup(turn.id, member, delivery_task, assignment_goal, result)
+                            followup_task = delivery_task if not candidate else {
+                                "id": candidate["task_id"], "revision": candidate["revision"],
+                            }
+                            result = self._publication_followup(turn.id, member, followup_task, assignment_goal, result)
                         current.append({"role": "tool", "tool_call_id": call["id"],
                                         "content": json.dumps(result, ensure_ascii=False)})
                         proposal_confirmed |= _confirmation_yields(proposal, name, result)
@@ -901,10 +918,15 @@ class Runtime:
                 return "Publish one of the requested workspace paths."
             readers = args.get("reader_session_ids")
             reviewer = candidate["reviewer_session_id"]
-            allowed_readers = {reviewer, candidate.get("lead_session_id")}
+            lead = candidate.get("lead_session_id")
+            suggested_readers = [reviewer]
+            if lead and lead not in (role, reviewer):
+                suggested_readers.append(lead)
             if (not isinstance(readers, list) or any(not isinstance(reader, str) for reader in readers)
-                    or reviewer not in readers or not set(readers) <= allowed_readers):
-                return "Publish to the designated reviewer and optionally the Lead."
+                    or reviewer not in readers or not set(readers) <= set(suggested_readers)):
+                return (f"Use reader_session_ids: {json.dumps(suggested_readers)} for this delivery request. "
+                        "The first ID is the required reviewer; a second ID is the optional Lead. "
+                        "Omit all other readers and your own session.")
             if isinstance(args.get("path"), str):
                 previous = self.db.execute("""SELECT json_extract(result, '$.result.version_id') AS version_id
                     FROM execution_receipts WHERE turn_id=? AND name='publish_artifact' AND state='completed'
@@ -1057,16 +1079,16 @@ class Runtime:
             return await self.git_approvals.execute(role, turn.id, turn.generation, call_id, name, arguments)
         if workspace_id is not None and self.experience_tools is not None and self.experience_tools.handles(name):
             return self.experience_tools.execute(role, name, arguments)
+        work = None
+        if workspace_id is not None and scheduled and name in {"ask_human", "send_message", "publish_artifact"}:
+            work = self.db.execute("""
+                SELECT d.message_id FROM scheduled_turns s JOIN message_deliveries d
+                    USING (event_id, session_id, purpose) WHERE s.turn_id = ?
+            """, (turn.id,)).fetchone()["message_id"]
         if workspace_id is not None and self.collaboration is not None and self.collaboration.handles(name):
-            work = None
-            if scheduled and name in {"ask_human", "send_message"}:
-                work = self.db.execute("""
-                    SELECT d.message_id FROM scheduled_turns s JOIN message_deliveries d
-                        USING (event_id, session_id, purpose) WHERE s.turn_id = ?
-                """, (turn.id,)).fetchone()["message_id"]
             return self.collaboration.execute_tool(role, name, arguments, work_message_id=work, close_call=close_call)
         if workspace_id is not None:
-            return await self.workspace_tools.execute(role, name, arguments)
+            return await self.workspace_tools.execute(role, name, arguments, work_message_id=work)
         return await asyncio.to_thread(self._dispatch, role, name, arguments)
 
     def _dispatch(self, role: str, name: str, raw_arguments: str) -> dict:

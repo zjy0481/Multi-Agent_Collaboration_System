@@ -15,6 +15,12 @@ from .teams import TeamConflict, TeamNotFound
 Positive = Annotated[int, Field(ge=1, strict=True)]
 Evidence = Annotated[list[Text], Field(min_length=1, max_length=32)]
 Notes = Annotated[list[Text], Field(max_length=32)]
+EVIDENCE_SOURCE_UNAVAILABLE = (
+    "Evidence source unavailable. In evidence_versions, use other task IDs in this goal as keys "
+    "and their exact output version IDs readable by both owner and reviewer as values. "
+    "Put this task's result versions in version_ids and describe local checks or earlier-goal inputs in evidence. "
+    "Omit evidence_versions if there is no qualifying source."
+)
 
 
 class SubmitResultInput(Command):
@@ -24,7 +30,9 @@ class SubmitResultInput(Command):
     evidence: Evidence
     open_issues: Notes = Field(default_factory=list)
     evidence_versions: dict[ObjectId, Annotated[list[ObjectId], Field(min_length=1, max_length=100)]] = Field(
-        default_factory=dict, max_length=100, description="Source tasks and exact output versions cited as evidence.")
+        default_factory=dict, max_length=100,
+        description="Optional mapping of other task IDs in the same goal to exact output version IDs "
+                    "readable by the owner and reviewer. Omit for your own output, local checks, and earlier goals.")
 
 
 class ReviewFinding(Command):
@@ -104,6 +112,11 @@ class TaskResults:
         return [v for v in versions if (full or v["source_path"] in grants)
                 and actor.session_id in self.artifacts.reference_readers(source["team_id"], v["version_id"])]
 
+    @staticmethod
+    def complete_handoff(granted_paths, versions, visible):
+        return (len(visible) == len(versions) if granted_paths is None
+                else set(granted_paths) <= {version["source_path"] for version in visible})
+
     def dependency_handoff(self, task, actor):
         outputs, blockers, guidance = {}, {}, {}
         for dependency in task["terms"]["dependency_ids"]:
@@ -115,8 +128,7 @@ class TaskResults:
             fact = self.current_acceptance_fact(task["team_id"], task["goal_id"], dependency)
             if fact:
                 visible = self.visible_outputs(source, actor, fact["versions"])
-                complete = (len(visible) == len(fact["versions"]) if paths is None
-                            else set(paths) <= {v["source_path"] for v in visible})
+                complete = self.complete_handoff(paths, fact["versions"], visible)
                 outputs[dependency] = sorted(v["version_id"] for v in visible
                                              if paths is None or v["source_path"] in paths)
                 if not complete:
@@ -360,9 +372,8 @@ class TaskResults:
         versions = self._versions(task["team_id"], actor, members[reviewer_id], body.version_ids)
         kind = "task.submitted"
         submission_id = uuid4().hex
-        event_id = self._event(task, "pending_review", kind, submission_id=submission_id)
         record = {"id": submission_id, "task_id": task["id"], "task_revision": task["revision"],
-                  "owner_id": actor.id, "created_at": _now(), "versions": versions, "event_id": event_id,
+                  "owner_id": actor.id, "created_at": _now(), "versions": versions,
                   "evidence": body.evidence, "open_issues": body.open_issues,
                   "previous_return_id": review["id"] if review and review["decision"] == "returned" else None}
         if body.evidence_versions:
@@ -370,12 +381,19 @@ class TaskResults:
                 try:
                     source = self.delegation._task(task["team_id"], source_id)
                 except TeamNotFound:
-                    raise TeamNotFound("Evidence source unavailable") from None
+                    raise TeamNotFound(EVIDENCE_SOURCE_UNAVAILABLE) from None
                 if source_id == task["id"] or source["goal_id"] != task["goal_id"]:
-                    raise TeamNotFound("Evidence source unavailable")
+                    raise TeamNotFound(EVIDENCE_SOURCE_UNAVAILABLE)
             record["evidence_versions"] = body.evidence_versions
             if not all(self._can_read_versions(task["team_id"], reader, record) for reader in (actor, members[reviewer_id])):
-                raise TeamNotFound("Evidence source unavailable")
+                raise TeamNotFound(EVIDENCE_SOURCE_UNAVAILABLE)
+            conflicts = self.evidence_conflicts(task, record, actor)
+            if conflicts:
+                raise TeamConflict("Evidence version mismatch: " + "; ".join(conflicts) +
+                                   ". Keep the draft and use check_task_handoff to get current approved outputs "
+                                   "before submitting again.")
+        event_id = self._event(task, "pending_review", kind, submission_id=submission_id)
+        record["event_id"] = event_id
         self.db.execute("INSERT INTO task_submissions VALUES (?, ?, ?, ?)",
                         (record["id"], task["id"], task["revision"], json.dumps(record)))
         if task["terms"]["dependency_ids"]:

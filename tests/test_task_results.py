@@ -4,7 +4,8 @@ from functools import partial
 
 from fastapi.testclient import TestClient
 
-from test_collaboration import app, auth, events, snapshot
+from collaboration_runtime.scheduler import DeliveryScheduler
+from test_collaboration import app, auth, events, send, snapshot
 from test_delegation import action, confirm_all, context, create, key, ok, terms
 
 
@@ -76,6 +77,12 @@ def test_return_resubmit_and_invalidate_only_pinned_input(tmp_path):
         assert submit(client, task, tokens[owner_id], submission(v1, 2)).status_code == 409
         private = publish(client, base, owner, [], b'not shared with reviewer')
         assert submit(client, task, tokens[owner_id], submission(private)).status_code == 403
+        for incorrect_source in (upstream, v1['version_id']):
+            rejected = submit(client, task, tokens[owner_id], {
+                **body, 'evidence_versions': {incorrect_source: [v1['version_id']]},
+            })
+            assert rejected.status_code == 404
+            assert "Put this task's result versions in version_ids" in rejected.json()['detail']
         first = ok(submit(client, task, tokens[owner_id], body))
         assert ok(submit(client, task, tokens[owner_id], body)) == first
         assert len(first['notification_message_ids']) == 2
@@ -237,3 +244,61 @@ def test_old_revision_submission_does_not_request_review_after_revision(tmp_path
         register(client, base, lead_id, tokens, goal, terms(owner_id, reviewer_id),
                  task_id=task_id, base_revision=1)
         assert all('review_request' not in (item or {}) for item in client.portal.call(review_contexts))
+
+        def claim_submission():
+            db = state.runtime.db
+            with db:
+                db.execute("UPDATE message_deliveries SET status='completed' WHERE purpose <> 'task.submitted'")
+            return DeliveryScheduler(state.runtime, state.collaboration, state.workspace)._claim_one()
+
+        # Old review requests and FYI notifications are consumed without a turn.
+        assert client.portal.call(claim_submission) is None
+        def old_states():
+            db = state.runtime.db
+            return [tuple(row) for row in db.execute("""SELECT d.status, s.turn_id FROM message_deliveries d
+                LEFT JOIN scheduled_turns s USING (event_id, session_id, purpose)
+                WHERE d.message_id IN ({})""".format(','.join('?' for _ in result['notification_message_ids'])),
+                result['notification_message_ids'])]
+        assert client.portal.call(old_states) == [('completed', None), ('completed', None)]
+
+        updated = client.portal.call(partial(state.collaboration.delegation_tools.execute, owner['session_id'],
+                                             'submit_result', json.dumps({
+                                                 **submission(version, 2), 'task_id': task_id,
+                                             })))
+        assert updated['ok'], updated
+        claimed = client.portal.call(claim_submission)
+        assert claimed[0] == reviewer['session_id']
+        assert client.portal.call(claim_submission) is None
+        def delivery_states():
+            return [tuple(row) for row in state.runtime.db.execute(
+                "SELECT session_id, status FROM message_deliveries WHERE message_id IN ({}) ORDER BY session_id".format(
+                    ','.join('?' for _ in updated['result']['notification_message_ids'])),
+                updated['result']['notification_message_ids'])]
+        assert dict(client.portal.call(delivery_states)) == {
+            lead['session_id']: 'completed', reviewer['session_id']: 'running',
+        }
+
+        # A normal explicit message can still wake the lead despite pending FYIs.
+        send(client, base, tokens[reviewer_id], request_id=key(), text='Please coordinate',
+             goal_id=goal, mentions=[lead_id])
+        def claim_message():
+            return DeliveryScheduler(state.runtime, state.collaboration, state.workspace)._claim_one()
+        assert client.portal.call(claim_message)[0] == lead['session_id']
+
+
+def test_lead_as_reviewer_is_woken_once_for_submission(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, lead, others, tokens, goal = context(client)
+        owner = others[0]
+        lead_id, owner_id = lead['member_id'], owner['member_id']
+        task_id = register(client, base, lead_id, tokens, goal, terms(owner_id, lead_id))
+        version = publish(client, base, owner, [lead], b'review evidence')
+        result = ok(submit(client, f'{base}/tasks/{task_id}', tokens[owner_id], submission(version)))
+        assert len(result['notification_message_ids']) == 1
+        state = client.app.state
+        def claim():
+            with state.runtime.db:
+                state.runtime.db.execute("UPDATE message_deliveries SET status='completed' WHERE purpose <> 'task.submitted'")
+            return DeliveryScheduler(state.runtime, state.collaboration, state.workspace)._claim_one()
+        assert client.portal.call(claim)[0] == lead['session_id']
+        assert client.portal.call(claim) is None

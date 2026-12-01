@@ -74,7 +74,7 @@ class TerminalInput(Command):
         if self.outcome == "completed" and not (self.final_version_ids or self.confirmation):
             raise PydanticCustomError("close_evidence_required", "Completion requires confirmation or final versions")
         if self.outcome == "failed" and (self.reason is None or not self.evidence):
-            raise ValueError("A failed goal requires a reason and evidence")
+            raise PydanticCustomError("failed_goal_evidence_required", "A failed goal requires a reason and evidence")
         return self
 
 
@@ -184,6 +184,12 @@ class GoalLifecycle:
                 PRIMARY KEY (terminal_id, version_id)
             );
             CREATE INDEX IF NOT EXISTS goal_final_versions_version ON goal_final_versions(version_id);
+            CREATE TABLE IF NOT EXISTS goal_candidate_previews (
+                goal_id TEXT NOT NULL REFERENCES team_goals(id),
+                version_id TEXT NOT NULL REFERENCES artifact_versions(version_id),
+                PRIMARY KEY (goal_id, version_id)
+            );
+            CREATE INDEX IF NOT EXISTS goal_candidate_previews_version ON goal_candidate_previews(version_id);
         """)
         terminal_columns = {
             row["name"] for row in self.db.execute("PRAGMA table_info(goal_terminal_facts)")
@@ -373,13 +379,24 @@ class GoalLifecycle:
         acceptance = self._acceptance(goal["id"])
         terminal = self._terminal(goal_id=goal["id"])
         team = self.collaboration.teams.get(team_id)
-        return {
+        result = {
             **goal,
             "acceptance": self._visible_agreement(team_id, actor, acceptance),
             "prerequisites": self._prerequisites(goal["id"]),
             "deadline_at": self._deadline(goal["id"]),
             "terminal": self._terminal_view(team, actor, terminal),
         }
+        if actor.is_operator:
+            rows = self.db.execute("""SELECT a.* FROM goal_candidate_previews p
+                JOIN artifact_versions a ON a.version_id = p.version_id
+                WHERE p.goal_id = ? AND a.team_id = ?
+                  AND p.rowid = (SELECT MAX(p2.rowid) FROM goal_candidate_previews p2
+                      JOIN artifact_versions a2 ON a2.version_id = p2.version_id
+                      WHERE p2.goal_id = p.goal_id AND a2.artifact_id = a.artifact_id)
+                ORDER BY p.rowid DESC LIMIT 100""", (goal["id"], team_id)).fetchall()
+            result["candidate_previews"] = [self.delegation.results._version_view(
+                self.delegation.artifacts._metadata(row)) for row in rows]
+        return result
 
     def _visible_agreement(self, team_id, actor, agreement):
         if agreement is None:
@@ -1150,6 +1167,53 @@ class GoalLifecycle:
             WHERE f.version_id = ? AND t.outcome = 'completed'
         """, (version_id,)).fetchone() is not None
 
+    def operator_can_read_preview(self, version_id):
+        return self.db.execute("SELECT 1 FROM goal_candidate_previews WHERE version_id = ?",
+                               (version_id,)).fetchone() is not None
+
+    def operator_preview_publisher(self, team_id, session_id, work_message_id):
+        """Authorize an explicit publication in the member's current goal scope."""
+        def validate():
+            actor = self.collaboration.auth.member(session_id)
+            if actor is None or actor.team_id != team_id or not work_message_id:
+                raise ArtifactError("A current formal member goal scope is required to share a preview")
+            try:
+                self.collaboration.team(team_id, actor)
+                self.collaboration._message_for(team_id, actor, work_message_id)
+                goal_id = self.collaboration.goal_for_message(team_id, work_message_id)
+                row = self.db.execute("""SELECT g.id FROM team_goals g
+                    JOIN team_messages m ON m.id = g.source_message_id
+                    WHERE g.id = ? AND g.team_id = ? AND g.status = 'active'
+                      AND m.sender_id = ? AND m.kind = 'assignment'""",
+                    (goal_id, team_id, OPERATOR_ID)).fetchone()
+                if row is None or not self.scope_is_open(goal_id):
+                    raise ArtifactError("An active user-authored goal is required to share a preview")
+                return goal_id
+            except (TeamNotFound, CollaborationForbidden, CollaborationInvalid) as exc:
+                raise ArtifactError("The current goal scope cannot be used to share a preview") from exc
+
+        goal_id = validate()
+
+        def published(version_id):
+            if validate() != goal_id:
+                raise ArtifactError("The goal scope changed before publication")
+            version = self.delegation.artifacts.reference(team_id, version_id)
+            if version["author_session_id"] != session_id:
+                raise ArtifactError("Only the author may share this preview")
+            inserted = self.db.execute(
+                "INSERT OR IGNORE INTO goal_candidate_previews VALUES (?, ?)", (goal_id, version_id)
+            )
+            if inserted.rowcount:
+                self.collaboration._event(team_id, "goal.preview_published", goal_id)
+
+        def already_shared(version_id):
+            return self.db.execute(
+                "SELECT 1 FROM goal_candidate_previews WHERE goal_id = ? AND version_id = ?",
+                (goal_id, version_id),
+            ).fetchone() is not None
+
+        return published, already_shared
+
     def tools_for(self, session_id):
         if self.collaboration.auth.member(session_id) is None:
             return []
@@ -1197,6 +1261,9 @@ class GoalLifecycle:
                 return {"ok": False, "status": 422, "error":
                         "For completion provide either get_goal.close_preview.confirmation or final_version_ids; "
                         "prefer the current preview confirmation"}
+            if any(item["code"] == "failed_goal_evidence_required" for item in errors):
+                return {"ok": False, "status": 422, "errors": errors, "error":
+                        "For a failed goal provide a reason and at least one evidence item"}
             return {"ok": False, "error": "Invalid goal tool arguments", "status": 422}
         except (TeamNotFound, TeamConflict, CollaborationForbidden, CollaborationInvalid) as exc:
             status = {TeamNotFound: 404, TeamConflict: 409,

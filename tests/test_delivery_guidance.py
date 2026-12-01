@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from collaboration_runtime.api import create_app
 from collaboration_runtime.scheduler import _delivery_guidance
+from collaboration_runtime.runtime import DELIVERY_PROMPT
 from collaboration_runtime.context_window import _compact_delivery
 from collaboration_runtime.delegation import DelegationService
 from collaboration_runtime.teams import LeadDecision
@@ -18,11 +19,22 @@ def test_stage_guidance_is_scoped():
     def payload(purpose, **extra):
         return {"delivery": {"purpose": purpose}, **extra}
     assignment = payload('message', message={'kind': 'assignment'})
-    assert 'output_grants' in _delivery_guidance(assignment, 'lead')['assignment']
+    assignment_guidance = _delivery_guidance(assignment, 'lead')['assignment']
+    assert 'output_grants' in assignment_guidance
+    assert 'primary task before optional tasks' in assignment_guidance
+    assert 'required companion outputs' in assignment_guidance
+    assert 'check_task_handoff' in assignment_guidance
+    assert 'first readable preview version in the draft notes' in assignment_guidance
+    assert 'outside data is forbidden' in assignment_guidance and 'do not retrieve sources' in assignment_guidance
+    assert 'outside data is forbidden' in DELIVERY_PROMPT and 'do not retrieve external sources' in DELIVERY_PROMPT
+    assert 'For public assignments' in assignment_guidance and 'without sharing private details' in assignment_guidance
     assert _delivery_guidance(payload('message', message={'kind': 'chat'}), 'lead') is None
     task = {'id': 't', 'revision': 1, 'terms': {'owner_id': 'owner'}}
     for purpose in ('task.assigned', 'task.ready', 'task.updated', 'task.returned'):
-        assert 'submit_result' in _delivery_guidance(payload(purpose, task=task), 'owner')['delivery']
+        owner_guidance = _delivery_guidance(payload(purpose, task=task), 'owner')['delivery']
+        assert 'submit_result' in owner_guidance
+        assert 'evidence note' in owner_guidance
+        assert 'outside data is forbidden' in owner_guidance and 'do not retrieve sources' in owner_guidance
         assert _delivery_guidance(payload(purpose, task=task), 'reviewer') is None
     assert 'notice' in _delivery_guidance(payload('task.submitted'), 'observer')
     submitted = payload('task.submitted', review_request={
@@ -30,6 +42,8 @@ def test_stage_guidance_is_scoped():
     })
     review = _delivery_guidance(submitted, 'reviewer')['review']
     assert 'evidence' in review['guidance']
+    assert 'Independently reconcile computed claims with their source figures' in review['guidance']
+    assert 'after a targeted check' in review['guidance']
     assert review['arguments'] == {'task_id': 't', 'expected_revision': 1, 'submission_id': 's'}
     assert _delivery_guidance(payload('task.approved'), 'lead') is None
     assert 'close_goal' in _delivery_guidance(payload('task.approved', goal_close_ready=True), 'lead')['closure']

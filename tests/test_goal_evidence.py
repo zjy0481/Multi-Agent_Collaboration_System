@@ -55,29 +55,35 @@ def test_review_compares_declared_evidence_with_approved_edition(tmp_path):
         ep = f"{base}/tasks/{down}"
         notes = publish(client, base, release, [lead], b"release")
         wrong = {**submission(notes), "evidence_versions": {up: [newer["version_id"]]}}
-        receipt = ok(submit(client, ep, tokens[rid], wrong))
+        refused = submit(client, ep, tokens[rid], wrong)
+        assert refused.status_code == 409 and report["version_id"] in refused.text and newer["version_id"] in refused.text
+        receipt = ok(submit(client, ep, tokens[rid], {**wrong, "evidence_versions": {up: [report["version_id"]]}}))
+        register(client, base, lid, tokens, goal, terms(qid, lid, output_grants={rid: ["result.txt"]}),
+                 task_id=up, base_revision=1)
+        uplink = ok(submit(client, f"{base}/tasks/{up}", tokens[qid], submission(newer, 2)))
+        ok(review(client, f"{base}/tasks/{up}", tokens[lid], uplink["submission_id"], decision(revision=2)))
         failed = review(client, ep, tokens[lid], receipt["submission_id"], decision())
         assert failed.status_code == 409 and report["version_id"] in failed.text and newer["version_id"] in failed.text
         ok(review(client, ep, tokens[lid], receipt["submission_id"], decision("returned")))
         revised = publish(client, base, release, [lead], b"corrected", notes["artifact_id"])
-        sent = ok(submit(client, ep, tokens[rid], {**submission(revised), "evidence_versions": {up: [report["version_id"]]}}))
+        sent = ok(submit(client, ep, tokens[rid], {**submission(revised), "evidence_versions": {up: [newer["version_id"]]}}))
         ok(review(client, ep, tokens[lid], sent["submission_id"], decision()))
-        ok(acceptance(client, base, tokens[lid], goal, 1, [(f"Compare with historical {newer['version_id']}", up)]))
+        ok(acceptance(client, base, tokens[lid], goal, 1, [(f"Compare with historical {report['version_id']}", up)]))
         body = {"request_id": key(), "expected_revision": 2, "required_deliveries": [
-            {"name": "QA report", "task_id": up, "expected_version_ids": [newer["version_id"]]}]}
+            {"name": "QA report", "task_id": up, "expected_version_ids": [report["version_id"]]}]}
         mismatched = client.post(f"{base}/goals/{goal}/acceptance", headers=auth(tokens[lid]), json=body)
-        assert mismatched.status_code == 409 and report["version_id"] in mismatched.text
+        assert mismatched.status_code == 409 and newer["version_id"] in mismatched.text
         required = body["required_deliveries"]
-        required[0]["expected_version_ids"] = [report["version_id"]]
+        required[0]["expected_version_ids"] = [newer["version_id"]]
         required.append({"name": "Release", "task_id": down, "expected_version_ids": [revised["version_id"]]})
         ok(client.post(f"{base}/goals/{goal}/acceptance", headers=auth(tokens[lid]), json=body))
         current = lifecycle(client, base, tokens[lid], goal)["close_preview"]
-        assert set(current["final_version_ids"]) == {report["version_id"], revised["version_id"]}
+        assert set(current["final_version_ids"]) == {newer["version_id"], revised["version_id"]}
         ok(terminate(client, base, tokens[lid], goal, 3, "completed", confirmation=current["confirmation"]))
         frozen = lifecycle(client, base, tokens[lid], goal)["terminal"]["frozen"]
         assert frozen["acceptance_required_deliveries"] == required
-        assert frozen["task_acceptance"][down]["evidence_versions"] == {up: [report["version_id"]]}
-        assert newer["version_id"] not in str(frozen)
+        assert frozen["task_acceptance"][down]["evidence_versions"] == {up: [newer["version_id"]]}
+        assert report["version_id"] not in str(frozen)
 
 
 def test_restricted_submission_reports_action_without_leaking_reference(tmp_path):

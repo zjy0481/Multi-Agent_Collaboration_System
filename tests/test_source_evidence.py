@@ -199,3 +199,81 @@ def test_redirect_loop_and_limit(monkeypatch):
     Connection.locations = iter(f'/{i}' for i in range(6))
     with pytest.raises(SearchError, match='limit'):
         fetch_public_source('https://public.example/start')
+
+
+def test_exa_cached_contents_session_boundary_and_dns_policy(tmp_path, monkeypatch):
+    calls = []
+    has_cache = True
+    url = 'https://www.public.org/paper'
+    def handler(request):
+        calls.append((request.url.path, json.loads(request.content)))
+        if request.url.path == '/search':
+            return httpx.Response(200, json={'results': [{'url': url, 'title': 'Paper', 'highlights': ['lead']}]})
+        if not has_cache:
+            return httpx.Response(200, json={'results': [], 'statuses': [{'id': url, 'status': 'error'}]})
+        return httpx.Response(200, json={'results': [{'url': url, 'text': 'cached evidence', 'publishedDate': '2024-01-01'}],
+                                        'statuses': [{'id': url, 'status': 'success', 'source': 'cached'}]})
+    search = SearchClient(exa_api_key='test', transport=httpx.MockTransport(handler))
+    application = create_app(model=Model(), sandbox=Sandbox(), state_dir=tmp_path, bootstrap=bootstrap,
+                             operator_token=OPERATOR, schedule=False, search=search)
+    monkeypatch.setattr(socket, 'getaddrinfo', lambda *a, **k: [(None, None, None, None, ('198.18.0.42', 443))])
+    with TestClient(application) as client:
+        _, lead, others, _ = setup_team(client)
+        async def execute(session, name, args):
+            return await application.state.workspace.execute(session, name, json.dumps(args))
+        search_id = client.portal.call(execute, lead['session_id'], 'search_web', {'query': 'paper'})['result']['search_id']
+        record = client.portal.call(execute, lead['session_id'], 'read_source', {'search_id': search_id, 'result_id': 1})
+        assert record['ok'] and record['result']['text'] == 'cached evidence'
+        assert record['result']['content_origin'] == 'cached' and record['result']['freshness'] == 'unknown'
+        assert record['result']['hash_scope'] == 'exa_returned_text_utf8'
+        assert calls[-1] == ('/contents', {'urls': [url], 'text': True, 'maxAgeHours': -1})
+        denied_source = client.portal.call(execute, others[0]['session_id'], 'get_source',
+                                           {'source_id': record['result']['source_id']})
+        absent_source = client.portal.call(execute, others[0]['session_id'], 'get_source', {'source_id': 'a' * 32})
+        assert denied_source == absent_source and denied_source['code'] == 'source_record_unavailable'
+        assert 'authorized artifact' in denied_source['next_action']
+        denied_search = client.portal.call(execute, others[0]['session_id'], 'read_source',
+                                           {'search_id': search_id, 'result_id': 1})
+        absent_search = client.portal.call(execute, others[0]['session_id'], 'read_source',
+                                           {'search_id': 'b' * 32, 'result_id': 1})
+        assert denied_search == absent_search and denied_search['code'] == 'search_record_unavailable'
+        selector = client.portal.call(execute, lead['session_id'], 'read_source',
+                                      {'search_id': search_id, 'result_id': 1, 'url': url})
+        assert selector['code'] == 'source_selector_required' and 'Omit url' in selector['next_action']
+        def unresolved(*args, **kwargs):
+            raise socket.gaierror('DNS failure')
+        monkeypatch.setattr(socket, 'getaddrinfo', unresolved)
+        assert client.portal.call(execute, lead['session_id'], 'read_source', {'search_id': search_id, 'result_id': 1})['ok']
+        monkeypatch.setattr(socket, 'getaddrinfo', lambda *a, **k: [(None, None, None, None, ('127.0.0.1', 443))])
+        denied = client.portal.call(execute, lead['session_id'], 'read_source', {'search_id': search_id, 'result_id': 1})
+        assert not denied['ok'] and denied['code'] == 'source_non_public_address'
+        assert len(calls) == 3
+        has_cache = False
+        monkeypatch.setattr(socket, 'getaddrinfo', unresolved)
+        missed = client.portal.call(execute, lead['session_id'], 'read_source', {'search_id': search_id, 'result_id': 1})
+        assert not missed['ok'] and missed['code'] == 'source_cache_unavailable'
+        assert 'mark the evidence gap' in missed['next_action']
+
+
+def test_exa_cache_validation_and_url_policy():
+    import pytest
+    from collaboration_runtime.search import SearchError
+    from collaboration_runtime.source_fetch import cache_fallback_url_allowed
+    url = 'https://www.public.org/paper'
+    for bad in ('https://127.0.0.1/', 'https://[::1]/', 'https://user@public.org/',
+                'https://localhost/', 'https://foo.local/', 'http://public.org/', 'https://public.org:8443/'):
+        assert not cache_fallback_url_allowed(bad)
+    assert cache_fallback_url_allowed(url)
+    async def check():
+        for result, status in [
+            ({'url': 'https://other.org/', 'text': 'x'}, {'id': url, 'status': 'success', 'source': 'cached'}),
+            ({'url': url, 'text': 'x'}, {'id': url, 'status': 'success', 'source': 'live'}),
+            ({'url': url, 'text': ''}, {'id': url, 'status': 'success', 'source': 'cached'}),
+            ({'url': url, 'text': 'x'}, {'id': 'https://other.org/', 'status': 'success', 'source': 'cached'}),
+        ]:
+            client = SearchClient(exa_api_key='test', transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={'results': [result], 'statuses': [status]})))
+            with pytest.raises(SearchError):
+                await client.cached_contents(url)
+            await client.aclose()
+    asyncio.run(check())

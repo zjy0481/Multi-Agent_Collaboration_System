@@ -331,12 +331,20 @@ function connect(cursor, generation) {
       if (generation !== state.generation) return;
       try {
         const data = JSON.parse(event.data);
+        updateGoal(data.goal);
         for (const status of data.supplement_statuses || []) {
           const existing = state.messages.find(m => m.id === status.id);
           if (existing) existing.active_input = status.active_input;
         }
         render();
-      } catch (_) { notice("无法更新补充状态，请刷新工作台"); }
+      } catch (_) { notice("无法更新目标状态，请刷新工作台"); }
+    });
+  }
+  for (const type of ["goal.activated", "goal.acceptance_updated", "goal.preview_published"]) {
+    stream.addEventListener(type, (event) => {
+      if (generation !== state.generation) return;
+      try { updateGoal(JSON.parse(event.data).goal); render(); }
+      catch (_) { notice("无法更新目标状态，请刷新工作台"); }
     });
   }
   stream.addEventListener("supplement.status", (event) => {
@@ -374,6 +382,13 @@ function connect(cursor, generation) {
       }
     });
   }
+}
+
+function updateGoal(goal) {
+  if (!goal) return;
+  const index = state.goals.findIndex((item) => item.id === goal.id);
+  if (index < 0) state.goals.push(goal);
+  else state.goals[index] = goal;
 }
 
 const taskStatus = {
@@ -674,15 +689,22 @@ function render() {
     row.append(
       element(
         "strong",
-        g.status === "active"
-          ? "活动中"
-          : g.status === "queued"
-            ? "排队中"
-            : g.status,
+        ({active: "活动中", queued: "排队中", completed: "已完成", failed: "未完成", cancelled: "已取消", timed_out: "已超时"})[g.status] || g.status,
       ),
       element("div", `来源：${messageSummary(g.source_message_id)}`),
       element("div", `修订 ${g.revision}`),
     );
+    const finalVersions = g.status === "completed" ? g.terminal?.frozen?.final_versions || [] : [];
+    const finalIds = new Set(finalVersions.map((version) => version.version_id));
+    const previews = state.actor === "local-operator"
+      ? (g.candidate_previews || []).filter((version) => !finalIds.has(version.version_id))
+      : [];
+    if (previews.length) {
+      row.append(element("strong", "候选预览（未验收）"), resultVersionList(previews));
+    }
+    if (finalVersions.length) {
+      row.append(element("strong", "最终成果"), resultVersionList(finalVersions));
+    }
     goals.append(row);
   }
 }

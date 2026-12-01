@@ -150,7 +150,7 @@ class DeliveryRequests:
             self.collaboration._save_receipt(key, digest, receipt)
             return receipt
 
-    def context(self, message_id, actor):
+    def context(self, message_id, actor, *, include_checks=False):
         row = self.db.execute('SELECT * FROM candidate_delivery_requests WHERE message_id=?', (message_id,)).fetchone()
         if row is None or actor is None or actor.id != row['owner_id'] or actor.team_id != row['team_id']:
             raise TeamNotFound('Delivery request not found')
@@ -169,10 +169,37 @@ class DeliveryRequests:
         reviewer = members.get(row['reviewer_id'])
         if reviewer is None:
             raise CollaborationInvalid('Task reviewer unavailable')
-        return {'id':row['id'], 'task_id':row['task_id'], 'goal_id':row['goal_id'], 'revision':row['revision'],
-                'owner_id':row['owner_id'], 'reviewer_id':row['reviewer_id'], 'reviewer_session_id':reviewer.session_id,
-                'lead_session_id': members[team['lead_member_id']].session_id,
-                'paths':json.loads(row['paths']), 'note':row['note']}
+        context = {'id':row['id'], 'task_id':row['task_id'], 'goal_id':row['goal_id'], 'revision':row['revision'],
+                   'owner_id':row['owner_id'], 'reviewer_id':row['reviewer_id'], 'reviewer_session_id':reviewer.session_id,
+                   'lead_session_id': members[team['lead_member_id']].session_id,
+                   'paths':json.loads(row['paths']), 'note':row['note']}
+        if include_checks and (checks := self._prior_checks(row, actor)):
+            context['earlier_check_receipts'] = checks
+        return context
+
+    def _prior_checks(self, row, actor):
+        """Reuse only completed command receipts from this owner's exact formal handoff."""
+        receipts = self.db.execute("""
+            SELECT r.call_id, r.result FROM execution_receipts r
+            WHERE r.turn_id = (
+                SELECT e.turn_id FROM events e JOIN turns t ON t.id = e.turn_id
+                WHERE t.role = ? AND e.type = 'turn.delivery_yielded'
+                  AND json_extract(e.payload, '$.event_id') = ?
+                  AND json_extract(e.payload, '$.purpose') = 'task.delivery_requested'
+                  AND json_extract(e.payload, '$.task_id') = ?
+                  AND json_extract(e.payload, '$.task_revision') = ?
+            )
+              AND r.name = 'run_command' AND r.state = 'completed'
+              AND json_extract(r.result, '$.ok') = 1
+            ORDER BY r.step DESC, r.position DESC LIMIT 3
+        """, (actor.session_id, row['event_id'], row['task_id'], row['revision'])).fetchall()
+        checks = []
+        for receipt in reversed(receipts):
+            result = json.loads(receipt['result'])['result']
+            checks.append({'call_id': receipt['call_id'], 'exit_code': result['exit_code'],
+                           'timed_out': result.get('timed_out', False),
+                           'stdout_excerpt': result.get('stdout', '')[:600]})
+        return checks
 
     def finish(self, message_id, actor, reason=None):
         row = self.db.execute('SELECT * FROM candidate_delivery_requests WHERE message_id=?', (message_id,)).fetchone()

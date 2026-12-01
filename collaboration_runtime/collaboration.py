@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from .local_auth import OPERATOR_ID, Principal
 from .teams import TeamConflict, TeamNotFound
+from .validation_feedback import validation_feedback
 
 
 RequestId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
@@ -428,7 +429,8 @@ class CollaborationService:
                     raise CollaborationForbidden("Reply in the same thread as the question or decision")
                 recipient = expected_recipient
             if recipient == actor.id or (recipient is not None and recipient not in members and recipient != OPERATOR_ID):
-                raise CollaborationInvalid("A private message requires a different team participant")
+                raise CollaborationInvalid("A private message requires a different team participant. Use a member ID "
+                                           "from list_participants, or omit recipient_id for a group message.")
             if any(member_id not in members or member_id == actor.id for member_id in mentions):
                 raise CollaborationInvalid("Mentions must identify other formal team members")
             if recipient is not None and (question is not None or decision is not None):
@@ -565,7 +567,7 @@ class CollaborationService:
         self._add_delivery_answers(delivery)
         payload = {"delivery": delivery, "message": message}
         if delivery["purpose"] == "task.delivery_requested" and self.delivery_requests is not None:
-            payload["candidate_delivery"] = self.delivery_requests.context(message["id"], actor)
+            payload["candidate_delivery"] = self.delivery_requests.context(message["id"], actor, include_checks=True)
         if message["kind"] == "assignment" and message["sender_id"] == OPERATOR_ID:
             guidance = self.db.execute("""
                 SELECT g.guidance FROM assignment_guidance g JOIN message_deliveries d ON d.message_id = g.message_id
@@ -748,6 +750,8 @@ class CollaborationService:
         """, {"team": team_id, "after": after, "actor": actor.id, "limit": EVENT_BATCH_SIZE}).fetchall()
         visible = []
         for row in rows:
+            if row["type"] == "goal.preview_published" and not actor.is_operator:
+                continue
             if row["id"] is None:
                 if self.delivery_requests is not None:
                     payload = self.delivery_requests.event(team_id, actor, row["type"], row["event_seq"])
@@ -836,8 +840,9 @@ class CollaborationService:
             else:
                 result = self.participants(self.team(actor.team_id, actor))
             return {"ok": True, "result": result}
-        except ValidationError:
-            return {"ok": False, "error": "Invalid collaboration tool arguments", "status": 422}
+        except ValidationError as exc:
+            return {"ok": False, "error": "Invalid collaboration tool arguments", "status": 422,
+                    "errors": validation_feedback(exc, TOOLS[name][0])}
         except (TeamNotFound, TeamConflict, CollaborationForbidden, CollaborationInvalid) as exc:
             status = {TeamNotFound: 404, TeamConflict: 409, CollaborationForbidden: 403, CollaborationInvalid: 422}
             return {"ok": False, "error": str(exc), "status": status[type(exc)]}
@@ -850,9 +855,10 @@ class CollaborationService:
 TOOLS = {
     "list_participants": (Command, "List the participant IDs and names in your team."),
     "get_message": (ReadMessageInput, "Read a visible message by ID."),
-    "send_message": (MemberMessageInput, "Send a team chat or progress update. Use mentions for a directed group "
-                     "message or recipient_id for a bilateral message. Use correction with reply_to and one formal "
-                     "recipient when a verified correction changes that member's active work."),
+    "send_message": (MemberMessageInput, "Send a team chat or progress update. Omit recipient_id for group visibility; "
+                     "use mentions to point it at specific members. Set recipient_id for a private message. "
+                     "Use correction with reply_to and one formal recipient when a verified correction changes "
+                     "that member's active work."),
     "register_goal": (GoalInput, "As Lead, register the user's original assignment by message ID."),
     "ask_human": (QuestionInput, "Ask the user a blocking question about a message delivered to your session. "
                   "Pass its message ID. This pauses the turn until a quoted reply makes that work ready again."),

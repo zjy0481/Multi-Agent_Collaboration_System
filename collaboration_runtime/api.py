@@ -202,6 +202,7 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
                 collaboration, delegation, runtime, goal_timeout_seconds=configured_goal_timeout,
             )
             collaboration.goal_lifecycle = goal_lifecycle
+            workspace.goal_lifecycle = goal_lifecycle
             workspace.assistant_access = forks.authorize_workspace
             workspace.assistant_readers = forks.material_readers
             delegation.forks = forks
@@ -512,7 +513,8 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
                 SELECT version_id, team_id, author_session_id FROM artifact_versions
                 WHERE artifact_id = ? AND version = ?
             """, (artifact_id, version)).fetchone()
-            if row is None or not app.state.goal_lifecycle.operator_can_read_version(row["version_id"]):
+            if row is None or not (app.state.goal_lifecycle.operator_can_read_version(row["version_id"])
+                                   or app.state.goal_lifecycle.operator_can_read_preview(row["version_id"])):
                 raise HTTPException(status_code=404, detail="Artifact version not found")
             try:
                 record, path = app.state.workspace.artifacts.resolve_number(

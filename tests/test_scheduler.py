@@ -231,12 +231,18 @@ def test_active_chat_yields_at_tool_boundary_and_formal_owner_gets_submission_hi
             "request_id": key(), "expected_revision": 1, "version_ids": [hint["version_id"], evidence_id],
             "evidence": ["Representative check passed"],
         }))
-        wait_until(lambda: {reviewer["session_id"], lead["session_id"]} <= model.reviewer_inputs.keys())
+        wait_until(lambda: reviewer["session_id"] in model.reviewer_inputs)
         review = model.reviewer_inputs[reviewer["session_id"]]["review"]
         assert review["tool"] == "review_result"
         assert review["arguments"] == {"task_id": task, "expected_revision": 1,
                                         "submission_id": submitted["submission_id"]}
-        assert "notice" in model.reviewer_inputs[lead["session_id"]]
+        assert lead["session_id"] not in model.reviewer_inputs
+        def lead_notice_completed():
+            return client.portal.call(lambda: db.execute("""SELECT count(*) FROM message_deliveries
+                WHERE session_id=? AND purpose='task.submitted' AND status='completed'""",
+                (lead['session_id'],)).fetchone()[0])
+        wait_until(lead_notice_completed)
+        assert lead["session_id"] not in model.reviewer_inputs
 
 
 def test_serial_per_session_parallel_across_sessions_and_tool_receipts(tmp_path):

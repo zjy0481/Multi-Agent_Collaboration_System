@@ -32,7 +32,8 @@ class TaskTerms(Command):
     output_grants: dict[ObjectId, TermsList] = Field(default_factory=dict, max_length=100,
         description=('Map each formal team member_id to a list of workspace-relative output paths, for example '
                      '{"member-id": ["reports/result.md"]}. Do not use paths as keys. Get member IDs from list_participants. '
-                     'Existing artifact ACLs still apply.'),
+                     'Do not include the local operator or session IDs: the operator receives completed final '
+                     'artifacts through the goal delivery. Existing artifact ACLs still apply.'),
         examples=[{"member-id": ["reports/result.md"]}])
 
     def normalized(self):
@@ -206,6 +207,74 @@ class DelegationService:
         task = self._visible_task(team_id, actor, task_id, revision)
         return {**self._view(task), **self.results.view(actor, task, revision)}
 
+    def check_task_handoff(self, team_id, actor, upstream_task_id, member_ids, input_version_ids):
+        """Preview link and artifact access without granting access or approving a result."""
+        team = self.collaboration.team(team_id, actor)
+        task = self._task(team_id, upstream_task_id)
+        full_access = self._can_read(team_id, actor, task)
+        grants = task["terms"].get("output_grants", {})
+        if not full_access and actor.id not in grants:
+            raise TeamNotFound("Task not found")
+        try:
+            self._goal(team_id, actor, task["goal_id"])
+        except TeamNotFound:
+            raise TeamNotFound("Task not found") from None
+        requested = set(member_ids) | {actor.id}
+        if not full_access and requested != {actor.id}:
+            raise TeamNotFound("Task not found")
+        roster = {m["member_id"]: Principal(m["member_id"], team_id, m["session_id"])
+                  for m in team["members"]}
+        if not requested <= roster.keys():
+            raise CollaborationInvalid("Members must identify formal team members")
+        participants = [roster[mid] for mid in sorted(requested)]
+        missing_goal = []
+        for member in participants:
+            try:
+                self.collaboration._message_for(team_id, member, task["source_message_id"])
+            except TeamNotFound:
+                missing_goal.append(member.id)
+        missing_link = [member.id for member in participants
+                        if not self._can_link_dependency(team_id, member, task)]
+        missing_input = {member.id: [] for member in participants}
+        for version_id in sorted(set(input_version_ids)):
+            try:
+                readers = self.artifacts.reference_readers(team_id, version_id)
+            except ArtifactNotFound:
+                raise TeamNotFound("Input version not found") from None
+            if actor.session_id not in readers:
+                raise TeamNotFound("Input version not found")
+            for member in participants:
+                if member.session_id not in readers:
+                    missing_input[member.id].append(version_id)
+        missing_input = {mid: ids for mid, ids in missing_input.items() if ids}
+        fact = self.results.current_acceptance_fact(team_id, task["goal_id"], upstream_task_id)
+        result = {"missing_goal_access": missing_goal, "missing_link_access": missing_link,
+                  "missing_input_access": missing_input}
+        if missing_goal:
+            result.update(state="needs_access", guidance="Use only members who can read the goal's source assignment.")
+        elif missing_link or missing_input:
+            result.update(state="needs_access", guidance="Ask the dispatcher to arrange task access or output grants and the publisher to share each input with the listed members, then check again.")
+        elif not fact:
+            result.update(state="waiting_approval", guidance="The upstream result needs current approval before it can be used as approved evidence.")
+        else:
+            visible_sets, missing_approved_outputs = [], []
+            for member in participants:
+                visible = self.results.visible_outputs(task, member, fact["versions"])
+                visible_sets.append({version["version_id"] for version in visible})
+                if not self.results.complete_handoff(grants.get(member.id), fact["versions"], visible):
+                    missing_approved_outputs.append(member.id)
+            result["missing_approved_output_member_ids"] = missing_approved_outputs
+            jointly_visible = sorted(set.intersection(*visible_sets))
+            if not jointly_visible:
+                result.update(state="needs_access", guidance="Ask the dispatcher and publisher to arrange matching output grants and artifact access for all intended parties.")
+            else:
+                result.update(state="ready", evidence_versions={upstream_task_id: jointly_visible},
+                              guidance="Use the approved versions that support your result in evidence_versions.")
+                if missing_approved_outputs:
+                    result["guidance"] += (" Before adding dependency_ids, confirm that the dependent owner "
+                                           "can receive all required outputs.")
+        return result
+
     def snapshot(self, team_id, actor):
         self.collaboration.team(team_id, actor)
         result = {}
@@ -360,7 +429,9 @@ class DelegationService:
             raise CollaborationInvalid(
                 'Output grants must identify formal team members. Use member_id keys and lists of workspace-relative '
                 'output paths as values, for example {"member-id": ["reports/result.md"]}. '
-                'Check member IDs in the roster with list_participants.'
+                'Use list_participants to find formal member IDs in the roster; do not use session IDs or local-operator. '
+                'The operator receives completed final artifacts through the goal delivery. Remove invalid keys '
+                'or replace them with formal member IDs, then resubmit the proposal.'
             )
         if not required <= members.keys():
             raise CollaborationInvalid("Commitments must identify formal team members")
@@ -411,10 +482,13 @@ class DelegationService:
             if not intended <= allowed_members:
                 raise CollaborationForbidden("Draft commitments include a party outside the assistant grant")
 
+    def _can_link_dependency(self, team_id, member, target):
+        return member.id in target["terms"].get("output_grants", {}) or self._can_read(team_id, member, target)
+
     def _validate_links(self, team_id, participants, record):
         invisible_link = ("Linked task not found. Check the ID with list_delegation. Every commitment party "
                           "needs task access or, for a dependency, an explicit output grant. "
-                          "Ask the dispatcher to coordinate the handoff.")
+                          "Ask the dispatcher to coordinate the handoff or use check_task_handoff if authorized.")
         for field in ("parent_task_id", "dependency_ids"):
             pending = list(self._links(record["terms"], field))
             for task_id in pending:
@@ -422,9 +496,8 @@ class DelegationService:
                     target = self._task(team_id, task_id)
                 except TeamNotFound:
                     raise TeamNotFound(invisible_link) from None
-                grants = target["terms"].get("output_grants", {}) if field == "dependency_ids" else {}
-                if any(member.id not in grants and not self._can_read(team_id, member, target)
-                       for member in participants):
+                if any(not (self._can_link_dependency(team_id, member, target) if field == "dependency_ids"
+                            else self._can_read(team_id, member, target)) for member in participants):
                     raise TeamNotFound(invisible_link)
                 if target["goal_id"] != record["goal_id"]:
                     raise CollaborationInvalid("Task links must stay within the same goal")

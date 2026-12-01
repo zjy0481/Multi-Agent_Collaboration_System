@@ -37,17 +37,30 @@ def _delivery_guidance(payload, actor_id=None):
             'tool': 'review_result',
             'arguments': {'task_id': submission['task_id'], 'expected_revision': submission['task_revision'],
                           'submission_id': submission['id']},
-            'guidance': ('Review the exact versions and check each numbered criterion once. Read only the passages '
-                         'needed for the decision. Record one evidence-backed finding per criterion. Approve when all '
-                         'pass. For a return, give the specific gap, expected correction and recheck items. Make this '
-                         'first decision promptly, before optional research or rewriting the candidate.'),
+            'guidance': ('Review the exact versions and check each numbered criterion once. Reuse cited evidence '
+                         'and any check receipts for those versions. Independently reconcile computed claims with '
+                         'their source figures and assumptions. If a required claim still lacks evidence after a '
+                         'targeted check, record the gap and return it for correction instead of repeating searches. '
+                         'Record one evidence-backed finding per criterion. Approve when all pass. For a return, '
+                         'give the specific gap, expected correction and recheck items. Decide before optional work.'),
         }}
     if purpose == 'message' and payload.get('message', {}).get('kind') == 'assignment':
         return {'assignment': ('Register the goal and propose the smallest complete outcome a reviewer can check. '
+                               'Carry source restrictions into task terms. If outside data is forbidden, use provided '
+                               'inputs only and do not retrieve sources. '
                                'Clarify blockers and start independent work before expanding the plan. '
-                               'Name one primary deliverable, its owner, reviewer and readers. '
-                               'Let that owner publish and submit the primary candidate while others prepare checks. '
-                               'Pin exact input_version_ids for checks of a published draft. For work that needs an '
+                               'Name one primary deliverable and any required companion outputs, with owners, '
+                               'reviewers and readers. Register the primary task before optional tasks. '
+                               'Start independent preparation of required companion outputs while the primary '
+                               'task runs. Include companion readers in the producing task output_grants. '
+                               'For preparation, keep the first readable preview version in the draft notes '
+                               'so the companion can update its references after upstream review. '
+                               'Use check_task_handoff before linking tasks or handing off draft files. '
+                               'For final submission, recheck the companion against the approved output and record '
+                               'that version in evidence_versions. '
+                               'For public assignments, share brief milestones in the '
+                               'group chat; use mentions to reach specific members without sharing private details. '
+                               'Pin exact input_version_ids for tasks specifically reviewing a draft edition. For work that needs an '
                                'approved output, use dependency_ids and set output_grants on the producing task. '
                                'If ownership must change, register the change before work shifts. '
                                'End this turn when waiting for confirmations.')}
@@ -63,7 +76,13 @@ def _delivery_guidance(payload, actor_id=None):
         if actor_id is not None and task.get('terms', {}).get('owner_id') == actor_id:
             return {'delivery': ('Choose a representative acceptance check for the smallest reviewable version. '
                                  'Report a missing input to its dispatcher once and continue independent work. '
-                                 'For research, draft from available evidence and search only for specific gaps. '
+                                 'For a companion output, draft early and use check_task_handoff to confirm '
+                                 'approved evidence_versions before submitting. Reuse existing QA receipts for '
+                                 'the exact version when preparing a guide or release. '
+                                 'If outside data is forbidden, use provided inputs only and do not retrieve sources. '
+                                 'When external research is allowed, draft from available evidence. Include the '
+                                 'source URL, publication or retrieval date and relevant excerpts in a reviewable '
+                                 'evidence note for claims that need verification. Search only for specific gaps. '
                                  'When the representative check passes, '
                                  'publish the exact result and evidence to the required readers and call submit_result '
                                  'for this task and revision before running optional checks or polishing. '
@@ -154,6 +173,13 @@ class DeliveryScheduler:
                         turn_id = delivery['turn_id']
                     else:
                         payload = self.collaboration.execution_input(delivery, principal)
+                        if delivery['purpose'] == 'task.submitted' and not payload.get('review_request'):
+                            # Preserve the visible message but consume FYI and stale updates
+                            # without launching a model turn.
+                            self.db.execute("""UPDATE message_deliveries SET status = 'completed'
+                                WHERE event_id = ? AND session_id = ? AND purpose = ? AND status = 'pending'""",
+                                (delivery['event_id'], session, delivery['purpose']))
+                            continue
                         if delivery['purpose'] == 'goal.terminal':
                             activation = self.collaboration.goal_lifecycle.next_eligible_queued_goal(delivery['team_id'])
                             if activation is None:

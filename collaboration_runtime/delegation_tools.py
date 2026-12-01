@@ -34,6 +34,14 @@ class ReadTaskTool(Command):
     revision: Annotated[int, Field(ge=1)] | None = None
 
 
+class CheckTaskHandoffTool(Command):
+    upstream_task_id: ObjectId
+    member_ids: Annotated[list[ObjectId], Field(max_length=100)] = Field(default_factory=list,
+        description="Formal member IDs of intended downstream parties; the caller is always checked too.")
+    input_version_ids: Annotated[list[ObjectId], Field(max_length=100)] = Field(default_factory=list,
+        description="Optional exact published input versions to check for sharing with all intended parties.")
+
+
 class SubmitResultTool(SubmitResultInput):
     task_id: ObjectId
 
@@ -44,7 +52,8 @@ class ReviewResultTool(ReviewResultInput):
 
 
 class ListDelegationTool(Command):
-    compact: bool = Field(default=False, description="For goal_id or limit, set compact=true or omit compact to infer compact output.")
+    compact: bool | None = Field(default=None,
+        description="For goal_id or limit, omit compact to infer compact output, or set compact=true.")
     goal_id: ObjectId | None = None
     limit: Annotated[int, Field(ge=1, le=100)] = 50
 
@@ -59,6 +68,7 @@ TOOLS = {
     "update_task": (ProposalVersionTool, "Register a task revision after all parties confirm the current proposal and the task base still matches."),
     "get_proposal": (ReadProposalTool, "Read a proposal and the confirmations for a version you can access."),
     "get_task": (ReadTaskTool, "Read a task and its current or specified revision."),
+    "check_task_handoff": (CheckTaskHandoffTool, "Preview an upstream handoff's link and input access and find jointly readable approved evidence. This does not grant access or approve work."),
     "submit_result": (SubmitResultTool, "As the current task owner, submit exact published version IDs and evidence for the expected revision."),
     "review_result": (ReviewResultTool, "As the designated reviewer, decide an exact pending submission. Provide evidence per 1-based acceptance criterion; a return needs expectations and recheck items."),
     "list_delegation": (ListDelegationTool, "List visible goals, proposals and tasks. For goal_id or limit, set compact=true or omit compact to infer compact output; compact=false cannot be combined with filters."),
@@ -116,9 +126,12 @@ class DelegationTools:
                 result = self.service.get_proposal(actor.team_id, actor, args.proposal_id, args.version)
             elif name == "get_task":
                 result = self.service.get_task(actor.team_id, actor, args.task_id, args.revision)
+            elif name == "check_task_handoff":
+                result = self.service.check_task_handoff(actor.team_id, actor, args.upstream_task_id,
+                                                         args.member_ids, args.input_version_ids)
             elif name == "list_delegation":
                 filters_supplied = bool(args.model_fields_set.intersection({"goal_id", "limit"}))
-                compact = args.compact or ("compact" not in args.model_fields_set and filters_supplied)
+                compact = filters_supplied if args.compact is None else args.compact
                 if compact:
                     result = self.service.compact_snapshot(actor.team_id, actor, goal_id=args.goal_id, limit=args.limit)
                 else:
