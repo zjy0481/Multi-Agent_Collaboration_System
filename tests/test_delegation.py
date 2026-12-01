@@ -50,6 +50,26 @@ def confirm_all(client, proposal, tokens, version=1):
         ok(action(client, proposal, tokens[member], 'confirm', version))
 
 
+def test_output_grants_reject_operator_and_allow_corrected_member(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, lead, others, tokens, goal = context(client)
+        owner, reviewer = (m['member_id'] for m in others[:2])
+        payload = {'request_id': key(), 'goal_id': goal, 'scope_id': key(),
+                   'terms': terms(owner, reviewer, output_grants={'local-operator': ['reports/result.md']})}
+        service = client.app.state.collaboration
+
+        def invoke(body):
+            return client.portal.call(service.execute_tool, lead['session_id'], 'create_proposal', json.dumps(body))
+
+        rejected = invoke(payload)
+        assert not rejected['ok'] and rejected['status'] == 422
+        assert 'list_participants' in rejected['error'] and 'local-operator' in rejected['error']
+        assert 'goal delivery' in rejected['error'] and 'resubmit' in rejected['error']
+        corrected = {**payload, 'request_id': key(),
+                     'terms': terms(owner, reviewer, output_grants={reviewer: ['reports/result.md']})}
+        assert invoke(corrected)['ok']
+
+
 def test_confirmation_counter_rejection_and_withdrawal(tmp_path):
     with TestClient(app(tmp_path)) as client:
         base, lead, others, tokens, goal = context(client)

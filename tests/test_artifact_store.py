@@ -70,3 +70,52 @@ def test_invalid_inputs(store):
         publish(store, content="not bytes")
     with pytest.raises(ArtifactNotFound):
         store.resolve_number("team", "dev", "../x", 1)
+
+
+def test_opt_in_replay_reuses_only_matching_latest_version(store):
+    first = publish(store, reader_session_ids=["qa", "release"], scope_id="goal")
+    replay = publish(store, artifact_id=first["artifact_id"], reuse_unchanged=True,
+                     reader_session_ids=["release", "qa"], scope_id="goal")
+    assert replay == first
+    assert len(list(store.root.iterdir())) == 1
+
+    # Every change in publication authority or snapshot identity creates a revision.
+    for changes in (
+        {"scope_id": "other"}, {"source_path": "other.txt"},
+        {"reader_session_ids": ["release"]}, {"content": b"changed"},
+    ):
+        separate = publish(store, scope_id="goal")
+        args = {"scope_id": "goal", "artifact_id": separate["artifact_id"],
+                "reuse_unchanged": True}
+        args.update(changes)
+        assert publish(store, **args)["version"] == 2
+    second = publish(store, b"second", artifact_id=first["artifact_id"], scope_id="goal")
+    assert publish(store, artifact_id=first["artifact_id"], scope_id="goal",
+                   reader_session_ids=["qa", "release"], reuse_unchanged=True)["version"] == 3
+    assert second["version"] == 2
+    assert publish(store, artifact_id=first["artifact_id"], scope_id="goal",
+                   reader_session_ids=["qa", "release"])["version"] == 4
+    for changes in ({"team_id": "other"}, {"author_session_id": "other"}):
+        with pytest.raises(ArtifactNotFound):
+            publish(store, artifact_id=first["artifact_id"], reuse_unchanged=True, **changes)
+
+
+def test_replay_checks_integrity_and_runs_callback_transactionally(store):
+    first = publish(store)
+    store.db.execute("CREATE TABLE callbacks (version_id TEXT)")
+    def callback(version_id):
+        store.db.execute("INSERT INTO callbacks VALUES (?)", (version_id,))
+    replay = publish(store, artifact_id=first["artifact_id"], reuse_unchanged=True,
+                     on_published=callback)
+    assert replay == first
+    assert store.db.execute("SELECT * FROM callbacks").fetchall() == [(first["version_id"],)]
+
+    def fail(version_id):
+        callback(version_id)
+        raise ArtifactError("callback failed")
+    with pytest.raises(ArtifactError, match="callback failed"):
+        publish(store, artifact_id=first["artifact_id"], reuse_unchanged=True, on_published=fail)
+    assert store.db.execute("SELECT * FROM callbacks").fetchall() == [(first["version_id"],)]
+    store.resolve("team", "dev", first["version_id"])[1].write_bytes(b"tampered")
+    with pytest.raises(ArtifactError, match="integrity"):
+        publish(store, artifact_id=first["artifact_id"], reuse_unchanged=True)

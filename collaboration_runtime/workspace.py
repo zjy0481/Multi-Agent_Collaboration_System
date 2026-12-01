@@ -14,7 +14,7 @@ from .artifacts import ArtifactError, ArtifactNotFound, ArtifactStore
 from .sandbox import SandboxError
 from .validation_feedback import validation_feedback
 from .search import SearchError
-from .source_fetch import SourceHTTPError, SourceReadError, fetch_public_source
+from .source_fetch import SourceHTTPError, SourceReadError, cache_fallback_url_allowed, fetch_public_source
 
 
 class WorkspaceNotFound(Exception):
@@ -67,6 +67,9 @@ class CommandArgs(ToolArgs):
 class PublishArgs(PathArgs):
     reader_session_ids: list[Identifier] = Field(max_length=32)
     artifact_id: Identifier | None = None
+    force_new_version: bool = Field(default=False, strict=True, description="Create a new version even when content and readers are unchanged.")
+    share_with_operator: bool = Field(default=False, strict=True,
+        description="Let the requester download this exact version as an unreviewed preview for the current goal.")
 
 
 class TextWindowArgs(ToolArgs):
@@ -107,7 +110,9 @@ TOOLS = {
                     "Use Python zipfile to inspect or extract ZIP archives. "
                     "Set measure_timings only when diagnosing sandbox latency."),
     "list_workspace_readers": (ToolArgs, "List eligible participants for your artifact publication."),
-    "publish_artifact": (PublishArgs, "Publish a file snapshot to explicitly named readers. An artifact ID publishes the next version."),
+    "publish_artifact": (PublishArgs, "Publish a file snapshot to explicitly named readers. An artifact ID publishes "
+                         "the next version. An unchanged operator preview may reuse its existing version unless force_new_version=true. "
+                         "Set share_with_operator=true to preview a useful draft for the requester."),
     "list_artifacts": (ToolArgs, "List artifact versions you are authorized to read."),
     "read_artifact": (ReadArtifactArgs, "Read an authorized UTF-8 version and get its read-only mount path. "
                       "Use max_chars and start_char for an excerpt."),
@@ -116,7 +121,7 @@ TOOLS = {
     "read_source": (SourceArgs, "Record evidence from a search result by result_id (1-based) or exact URL. "
                     "Supports accessible HTML, text and text-based PDFs. If a site rejects access, use a different "
                     "public result. Search excerpts are leads. max_chars limits the returned excerpt."),
-    "get_source": (SourceRecordArgs, "Retrieve recorded source text and provenance. Use max_chars and start_char for an excerpt."),
+    "get_source": (SourceRecordArgs, "Retrieve your recorded source text and provenance. To share citation evidence, write the relevant source text and provenance into a file, publish_artifact to named reviewer sessions, and send them its version_id. Use max_chars and start_char for an excerpt."),
 }
 
 
@@ -138,6 +143,7 @@ class WorkspaceService:
         self.sandbox = sandbox
         self.artifacts = ArtifactStore(db, root)
         self.search = search
+        self.goal_lifecycle = None
         self.assistant_access = None
         self.assistant_readers = None
         self.db.executescript("""
@@ -301,13 +307,13 @@ class WorkspaceService:
             and (actor.parent_session_id is None or member["session_id"] in allowed)
         ]
 
-    async def execute(self, session_id: str, name: str, raw_arguments: str) -> dict:
+    async def execute(self, session_id: str, name: str, raw_arguments: str, *, work_message_id=None) -> dict:
         try:
             actor = self.actor(session_id)
             if name not in TOOLS or not self._has_tool(actor, name):
                 return {"ok": False, "error": "Tool not available for this execution session"}
             args = TOOLS[name][0].model_validate_json(raw_arguments)
-            result = await self._execute(actor, name, args)
+            result = await self._execute(actor, name, args, work_message_id=work_message_id)
             self.actor(session_id)
             return {"ok": True, "result": result}
         except ValidationError as exc:
@@ -339,7 +345,7 @@ class WorkspaceService:
         except (WorkspaceNotFound, ArtifactError, SearchError, SandboxError) as exc:
             return {"ok": False, "error": str(exc)}
 
-    async def _execute(self, actor: Actor, name: str, args):
+    async def _execute(self, actor: Actor, name: str, args, *, work_message_id=None):
         workspace = actor.workspace_id
         if name == "read_file":
             if args.path.startswith("/workspace/"):
@@ -371,13 +377,26 @@ class WorkspaceService:
                     raise WorkspaceNotFound("Use session IDs for these eligible members: " + ", ".join(replacements)
                                             + ". Check list_workspace_readers before publishing.")
                 raise WorkspaceNotFound("Artifact reader unavailable. Choose session IDs from list_workspace_readers.")
+            on_published = None
+            can_reuse = None
+            if args.share_with_operator:
+                if self.goal_lifecycle is None:
+                    raise WorkspaceNotFound("Sharing a preview requires an active user assignment.")
+                on_published, can_reuse = self.goal_lifecycle.operator_preview_publisher(
+                    actor.team_id, actor.session_id, work_message_id,
+                )
             data = await asyncio.to_thread(self.sandbox.read_bytes, workspace, args.path)
             self.actor(actor.session_id)
-            return self._artifact_view(self.artifacts.publish(
+            result = self._artifact_view(self.artifacts.publish(
                 team_id=actor.team_id, author_session_id=actor.session_id,
                 source_path=args.path, content=data, reader_session_ids=args.reader_session_ids,
-                artifact_id=args.artifact_id, scope_id=actor.scope_id,
+                artifact_id=args.artifact_id, scope_id=actor.scope_id, on_published=on_published,
+                reuse_unchanged=bool(args.artifact_id) and args.share_with_operator and not args.force_new_version,
+                can_reuse=can_reuse,
             ))
+            if on_published is not None:
+                result["shared_with_operator"] = True
+            return result
         if name == "list_artifacts":
             versions = (
                 self.artifacts.list_for(actor.team_id, actor.session_id)
@@ -400,10 +419,16 @@ class WorkspaceService:
         if name == "read_source":
             search = self._search_record(actor, args.search_id)
             if (args.url is None) == (args.result_id is None):
-                raise WorkspaceNotFound('Provide exactly one of result_id or url')
+                raise SourceReadError(
+                    'source_selector_required', 'Provide exactly one of result_id or url',
+                    'Use the result_id returned by get_search_result for this search_id. Omit url when using result_id.',
+                )
             if args.result_id is not None:
                 if args.result_id > len(search['results']):
-                    raise WorkspaceNotFound('result_id out of bounds for this search record')
+                    raise SourceReadError(
+                        'source_result_mismatch', 'result_id out of bounds for this search record',
+                        'Use get_search_result with this search_id and copy a result_id from its results.',
+                    )
                 url = search['results'][args.result_id - 1]['url']
             else:
                 url = args.url
@@ -412,7 +437,22 @@ class WorkspaceService:
                         'source_result_mismatch', 'URL not found in this search record',
                         'Use result_id from get_search_result for this search_id, or search for the intended URL.',
                     )
-            result = await asyncio.to_thread(fetch_public_source, url)
+            try:
+                result = await asyncio.to_thread(fetch_public_source, url)
+            except SourceReadError as exc:
+                if (not exc.fallback_eligible or search['provider'] != 'exa'
+                        or not cache_fallback_url_allowed(url) or self.search is None
+                        or not hasattr(self.search, 'cached_contents')):
+                    raise
+                try:
+                    result = await self.search.cached_contents(url)
+                except SearchError:
+                    raise SourceReadError(
+                        'source_cache_unavailable', f'{exc}. Exa has no usable cached source text.',
+                        'Use a different primary source for this claim, or mark the evidence gap. '
+                        'Retrying this result or citing its search excerpt will not verify the claim.',
+                    ) from None
+            result.setdefault('content_provider', 'direct')
             self.actor(actor.session_id)
             result.update(source_id=uuid4().hex, search_id=args.search_id,
                           evidence_kind='source_text',
@@ -424,7 +464,11 @@ class WorkspaceService:
         row = self.db.execute('SELECT data FROM workspace_sources WHERE source_id = ? AND team_id = ? AND session_id = ? AND scope_id IS ?',
                               (args.source_id, actor.team_id, actor.session_id, actor.scope_id)).fetchone()
         if row is None:
-            raise WorkspaceNotFound('Source record not found')
+            raise SourceReadError(
+                'source_record_unavailable', 'Source record not found',
+                'Use a source_id returned by read_source in your current session. '
+                'For a teammate’s evidence, ask for an authorized artifact with the source and relevant passage.',
+            )
         source = json.loads(row['data'])
         source.setdefault('evidence_kind', 'source_text')
         return _text_window(source, "text", args)
@@ -457,7 +501,11 @@ class WorkspaceService:
             (search_id, actor.team_id, actor.session_id, actor.scope_id),
         ).fetchone()
         if row is None:
-            raise WorkspaceNotFound("Search record not found")
+            raise SourceReadError(
+                "search_record_unavailable", "Search record not found",
+                "Use search_web to get a search_id in your current session. "
+                "For a teammate’s evidence, ask for an authorized artifact with the source and relevant passage.",
+            )
         return {"search_id": search_id, "query": row["query"], "results": [{**item, "result_id": i} for i, item in enumerate(json.loads(row["results"]), 1)],
                 "upstream_status": row["upstream_status"], "provider": row["provider"],
                 "fallback_reason": row["fallback_reason"], "evidence_kind": "search_excerpt"}

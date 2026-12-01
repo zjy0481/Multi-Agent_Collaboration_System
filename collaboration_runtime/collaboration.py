@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from .local_auth import OPERATOR_ID, Principal
 from .teams import TeamConflict, TeamNotFound
+from .validation_feedback import validation_feedback
 
 
 RequestId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
@@ -52,6 +53,7 @@ class MessageInput(MessageFields):
     kind: Literal["chat", "progress", "assignment", "supplement", "correction"] = "chat"
     required_inputs: Annotated[list[RequiredInput], Field(default_factory=list, max_length=100)]
     assignment_guidance: Annotated[str, StringConstraints(max_length=4000)] | None = None
+    steer_active: bool = False
 
 
 class GoalInput(Command):
@@ -110,6 +112,7 @@ class CollaborationService:
         self.teams = teams
         self.auth = auth
         self.delegation = None
+        self.delivery_requests = None
         self.delegation_tools = None
         self.goal_lifecycle = None
         self.db.executescript("""
@@ -160,6 +163,12 @@ class CollaborationService:
                 status TEXT NOT NULL DEFAULT 'pending',
                 PRIMARY KEY (event_id, session_id, purpose)
             );
+            CREATE TABLE IF NOT EXISTS supplement_inputs (
+                message_id TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+                status TEXT NOT NULL, PRIMARY KEY(message_id, session_id)
+            );
+            CREATE INDEX IF NOT EXISTS supplement_inputs_queued_turn ON supplement_inputs(turn_id)
+                WHERE status = 'queued';
             CREATE INDEX IF NOT EXISTS message_deliveries_inbox ON message_deliveries(session_id, status, event_id);
             CREATE TABLE IF NOT EXISTS human_questions (
                 question_id TEXT PRIMARY KEY REFERENCES team_messages(id),
@@ -372,6 +381,8 @@ class CollaborationService:
             digest_body.pop("goal_id")
         if body.assignment_guidance is None:
             digest_body.pop("assignment_guidance")
+        if not body.steer_active:
+            digest_body.pop("steer_active")
         digest = self._digest({**digest_body, "mentions": mentions})
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -418,7 +429,8 @@ class CollaborationService:
                     raise CollaborationForbidden("Reply in the same thread as the question or decision")
                 recipient = expected_recipient
             if recipient == actor.id or (recipient is not None and recipient not in members and recipient != OPERATOR_ID):
-                raise CollaborationInvalid("A private message requires a different team participant")
+                raise CollaborationInvalid("A private message requires a different team participant. Use a member ID "
+                                           "from list_participants, or omit recipient_id for a group message.")
             if any(member_id not in members or member_id == actor.id for member_id in mentions):
                 raise CollaborationInvalid("Mentions must identify other formal team members")
             if recipient is not None and (question is not None or decision is not None):
@@ -441,8 +453,20 @@ class CollaborationService:
                 raise CollaborationForbidden("Only the user can declare required inputs on an assignment")
             if any(rule.owner_id not in members for rule in body.required_inputs):
                 raise CollaborationInvalid("Required input owner must be a formal team member")
+            if body.steer_active and (not actor.is_operator or body.kind != "supplement" or recipient is not None):
+                raise CollaborationInvalid("Active input is only available for group supplements")
             if body.kind == "supplement" and (not source or source["kind"] != "assignment"):
                 raise CollaborationInvalid("A supplement must reference the original assignment")
+            steer_goal = None
+            if body.steer_active:
+                goal_id = self.goal_for_message(team_id, source["id"])
+                if goal_id is not None:
+                    status = self.db.execute("SELECT status FROM team_goals WHERE id=? AND team_id=?",
+                                             (goal_id, team_id)).fetchone()["status"]
+                    if status not in {"active", "queued"}:
+                        raise TeamConflict("Goal is no longer active")
+                    if status == "active":
+                        steer_goal = goal_id
             if body.kind == "correction":
                 targets = [recipient] if recipient in members else mentions
                 if not source or len(targets) != 1:
@@ -476,6 +500,15 @@ class CollaborationService:
                         targets = [team["lead_member_id"]]
                 purpose = "message.correction" if body.kind == "correction" else "message"
                 self._deliver(receipt, (members[target] for target in targets), purpose)
+                if body.steer_active:
+                    receipt['active_input'] = []
+                    for target in targets:
+                        session = members[target]
+                        queued = bool(steer_goal and getattr(self, 'runtime', None) and
+                                      self.runtime.queue_supplement(session, steer_goal, receipt, body.text))
+                        if not queued:
+                            self.db.execute("INSERT INTO supplement_inputs VALUES (?, ?, '', 'fallback')", (receipt['message_id'], session))
+                        receipt['active_input'].append({'member_id': target, 'status': 'queued' if queued else 'fallback'})
             self._save_receipt(key, digest, receipt)
             return receipt
 
@@ -533,6 +566,8 @@ class CollaborationService:
         message = self.get_message(actor.team_id, actor, delivery["message_id"])
         self._add_delivery_answers(delivery)
         payload = {"delivery": delivery, "message": message}
+        if delivery["purpose"] == "task.delivery_requested" and self.delivery_requests is not None:
+            payload["candidate_delivery"] = self.delivery_requests.context(message["id"], actor, include_checks=True)
         if message["kind"] == "assignment" and message["sender_id"] == OPERATOR_ID:
             guidance = self.db.execute("""
                 SELECT g.guidance FROM assignment_guidance g JOIN message_deliveries d ON d.message_id = g.message_id
@@ -650,6 +685,25 @@ class CollaborationService:
             return None
         return seq
 
+    def _supplement_status(self, team, message_id):
+        by_session = {m['session_id']: m['member_id'] for m in team['members']}
+        rows = self.db.execute("""SELECT i.session_id, i.status, t.status AS turn_status,
+                    d.status AS delivery_status FROM supplement_inputs i
+                    LEFT JOIN turns t ON t.id=i.turn_id JOIN message_deliveries d
+                    ON d.message_id=i.message_id AND d.session_id=i.session_id AND d.purpose='message'
+                    WHERE i.message_id=?""", (message_id,))
+        result = []
+        for row in rows:
+            status = row['status']
+            if status != 'applied' and row['delivery_status'] == 'cancelled':
+                status = 'cancelled'
+            elif status == 'queued' and (row['turn_status'] not in {'running', 'recoverable'}
+                                         or row['delivery_status'] != 'pending'):
+                status = 'fallback'
+            if row['session_id'] in by_session:
+                result.append({'member_id': by_session[row['session_id']], 'status': status})
+        return result
+
     def snapshot(self, team_id, actor):
         parameters = {"team": team_id, "actor": actor.id}
         with self.db:
@@ -658,6 +712,11 @@ class CollaborationService:
             messages = [_message(row) for row in self.db.execute(f"""
                 SELECT m.* FROM team_messages m WHERE m.team_id = :team AND {READABLE_MESSAGE} ORDER BY m.seq
             """, parameters)]
+            for message in messages:
+                if message['kind'] == 'supplement':
+                    active_input = self._supplement_status(team, message['id'])
+                    if active_input:
+                        message['active_input'] = active_input
             goals = [dict(row) for row in self.db.execute(f"""
                 SELECT g.* FROM team_goals g JOIN team_messages m ON m.id = g.source_message_id
                 WHERE g.team_id = :team AND {READABLE_MESSAGE} ORDER BY g.seq
@@ -691,7 +750,15 @@ class CollaborationService:
         """, {"team": team_id, "after": after, "actor": actor.id, "limit": EVENT_BATCH_SIZE}).fetchall()
         visible = []
         for row in rows:
+            if row["type"] == "goal.preview_published" and not actor.is_operator:
+                continue
             if row["id"] is None:
+                if self.delivery_requests is not None:
+                    payload = self.delivery_requests.event(team_id, actor, row["type"], row["event_seq"])
+                    if payload is not None:
+                        event_name = "delivery.updated" if row["type"].startswith("task.") else row["type"]
+                        visible.append((event_name, row["event_seq"], {"seq": row["event_seq"], **payload}))
+                        continue
                 if self.delegation is not None:
                     event_type, seq = row["type"], row["event_seq"]
                     payload = self.delegation.event(team_id, actor, event_type, seq)
@@ -709,6 +776,10 @@ class CollaborationService:
                         ("question_id", "asker_id", "source_message_id", "answer_message_id")}
             if goal_id is None:
                 data = {"seq": seq, "message": _message(fields)}
+                if fields['kind'] == 'supplement':
+                    active_input = self._supplement_status(self.team(team_id, actor), fields['id'])
+                    if active_input:
+                        data['message']['active_input'] = active_input
                 if question["question_id"] is not None:
                     if question["question_id"] == fields["id"]:
                         question["answer_message_id"] = None
@@ -719,6 +790,14 @@ class CollaborationService:
                 if self.goal_lifecycle is not None:
                     goal.update(self.goal_lifecycle.enrich_goal(team_id, actor, goal))
                 data = {"seq": seq, "goal": goal}
+                if event_type in {'goal.completed', 'goal.failed', 'goal.cancelled', 'goal.timed_out'}:
+                    team = self.team(team_id, actor)
+                    affected = self.db.execute(f"""SELECT m.id FROM team_messages m
+                        WHERE m.team_id=:team AND m.reply_to=:source AND m.kind='supplement' AND {READABLE_MESSAGE}
+                        AND EXISTS (SELECT 1 FROM supplement_inputs i WHERE i.message_id=m.id)""",
+                        {'team': team_id, 'source': fields['id'], 'actor': actor.id}).fetchall()
+                    data['supplement_statuses'] = [{'id': r['id'], 'active_input': self._supplement_status(team, r['id'])}
+                                                   for r in affected]
             visible.append((event_type, seq, data))
         scanned_through = rows[-1]["event_seq"] if rows else after
         return visible, scanned_through, len(rows) == EVENT_BATCH_SIZE
@@ -761,8 +840,9 @@ class CollaborationService:
             else:
                 result = self.participants(self.team(actor.team_id, actor))
             return {"ok": True, "result": result}
-        except ValidationError:
-            return {"ok": False, "error": "Invalid collaboration tool arguments", "status": 422}
+        except ValidationError as exc:
+            return {"ok": False, "error": "Invalid collaboration tool arguments", "status": 422,
+                    "errors": validation_feedback(exc, TOOLS[name][0])}
         except (TeamNotFound, TeamConflict, CollaborationForbidden, CollaborationInvalid) as exc:
             status = {TeamNotFound: 404, TeamConflict: 409, CollaborationForbidden: 403, CollaborationInvalid: 422}
             return {"ok": False, "error": str(exc), "status": status[type(exc)]}
@@ -775,9 +855,10 @@ class CollaborationService:
 TOOLS = {
     "list_participants": (Command, "List the participant IDs and names in your team."),
     "get_message": (ReadMessageInput, "Read a visible message by ID."),
-    "send_message": (MemberMessageInput, "Send a team chat or progress update. Use mentions for a directed group "
-                     "message or recipient_id for a bilateral message. Use correction with reply_to and one formal "
-                     "recipient when a verified correction changes that member's active work."),
+    "send_message": (MemberMessageInput, "Send a team chat or progress update. Omit recipient_id for group visibility; "
+                     "use mentions to point it at specific members. Set recipient_id for a private message. "
+                     "Use correction with reply_to and one formal recipient when a verified correction changes "
+                     "that member's active work."),
     "register_goal": (GoalInput, "As Lead, register the user's original assignment by message ID."),
     "ask_human": (QuestionInput, "Ask the user a blocking question about a message delivered to your session. "
                   "Pass its message ID. This pauses the turn until a quoted reply makes that work ready again."),

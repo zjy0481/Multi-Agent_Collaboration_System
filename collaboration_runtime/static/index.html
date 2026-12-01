@@ -66,7 +66,7 @@
                   multiple
                   aria-label="点名成员"
                 ></select></label
-              ><button class="primary" id="send">发送</button>
+              ><label><input type="checkbox" id="steer-active"> 在活动回合安全边界应用补充</label><button class="primary" id="send">发送</button>
             </div>
             <small>按住 Ctrl 或 Command 可选择多个点名成员。</small>
           </form>
@@ -76,9 +76,15 @@
             <h2>待审批推送</h2>
             <div id="approvals"></div>
           </section>
+          <section id="delivery-section" hidden>
+            <h2>送审当前稿</h2>
+            <p>可提供已知稿件或核验文件的工作区相对路径，每行一条；路径可留空。</p>
+            <button id="delivery-refresh" type="button">刷新送审状态</button>
+            <div id="delivery-list"></div>
+          </section>
           <h2>待答问题</h2>
           <div id="questions"></div>
-          <h2>活动与排队目标</h2>
+          <h2>目标与最终成果</h2>
           <div id="goals"></div>
           <h2>任务交付</h2>
           <div id="task-results"></div>

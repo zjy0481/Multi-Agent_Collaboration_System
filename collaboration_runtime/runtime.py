@@ -24,6 +24,10 @@ DEFAULT_MAX_STEPS = 20
 MAX_TOOL_CALLS_PER_DECISION = 8
 OWNER_DELIVERIES = ("task.assigned", "task.updated", "task.ready", "task.returned")
 READY_TO_SUBMIT = {"assigned", "ready", "returned"}
+CANDIDATE_DELIVERY = "task.delivery_requested"
+CANDIDATE_STEPS = 4
+CANDIDATE_TOOLS = {"get_task", "read_file", "read_artifact", "list_artifacts",
+                   "publish_artifact", "submit_result"}
 
 ROLES = {
     "developer": "You are the developer. Implement and test the requested changes. "
@@ -97,18 +101,26 @@ DELIVERY_PROMPT = (
     "On a new user assignment the Lead should register_goal with that message ID before delegating. "
     "Agree on the smallest complete deliverable and shared acceptance checks. Start independent work "
     "in parallel when the inputs allow it; state exact input versions, output names, and who reviews. "
+    "Assign draft checks against a pinned published version. Reserve dependencies for approved outputs. "
+    "Put output grants on the producing task. "
     "Confirm a proposal only when its current terms are clear. The proposer registers the task once "
     "all required parties have confirmed. Do proposal decisions in the proposal delivery and start the work "
     "in the assigned or ready delivery. Avoid echoing confirmations or status messages. "
     "On a task you own, once one representative acceptance check passes for a reviewable candidate, "
     "publish the exact result and evidence to the required readers and call submit_result before optional checks. "
-    "For research, run a few focused searches, then read relevant primary sources and start the draft. "
+    "If the user asks for an early visible draft, publish the first useful main draft with "
+    "share_with_operator=true. This makes the draft visible before formal submission or approval. "
+    "Honor explicit source restrictions: if outside data is forbidden, use only provided inputs and do not retrieve external sources. "
+    "When external research is allowed, run a few focused searches, then draft from the primary evidence already read. "
+    "Search again only for a named gap that changes a claim or an acceptance check. "
     "Use durable source IDs or cite the actual source and passage you read. Search titles and snippets alone "
     "are leads. Mark claims awaiting evidence, and change approach or report a blocker if further searches "
     "produce no useful evidence or the provider reports degradation. "
-    "When review_request is present, complete the review_result action using evidence for each criterion. "
-    "The Lead records the required task deliveries in the goal acceptance and uses close_goal with the "
-    "accepted versions when the goal is complete. For earlier assignments, use explicitly shared "
+    "When review_request is present, use the exact submitted versions. Give a review_result decision "
+    "as soon as you can evaluate the criteria. Return specific gaps and recheck items promptly. "
+    "The Lead records the required task deliveries in goal acceptance. When ready to close, use "
+    "get_goal.close_preview.confirmation with close_goal and omit final_version_ids. If using "
+    "final_version_ids instead, omit confirmation. For earlier assignments, use explicitly shared "
     "artifacts or recorded experience. A final reply stays in this session. Use send_message for "
     "a team-visible update when another member or the user needs to act."
 )
@@ -216,7 +228,24 @@ class Runtime:
         if status != "recoverable" and self.forks is not None:
             self.db.execute("UPDATE assistant_jobs SET status = ? WHERE turn_id = ? AND status = 'running'",
                             (status, turn_id))
+        if status not in {"recoverable", "yielded"} and self.collaboration is not None:
+            request = self.db.execute("""
+                SELECT d.message_id, d.session_id FROM scheduled_turns s
+                JOIN message_deliveries d USING (event_id, session_id, purpose)
+                WHERE s.turn_id = ? AND s.purpose = ?
+            """, (turn_id, CANDIDATE_DELIVERY)).fetchone()
+            if request:
+                member = self.collaboration.auth.member(request["session_id"])
+                if member is not None:
+                    try:
+                        self.collaboration.delivery_requests.finish(request["message_id"], member, reason=error or reply)
+                    except TeamNotFound:
+                        pass
         self._event(turn_id, f"turn.{status}", reply=reply, error=error)
+        if self.collaboration is not None and status != "recoverable":
+            for row in self.db.execute("""SELECT i.message_id, m.team_id FROM supplement_inputs i
+                    JOIN team_messages m ON m.id=i.message_id WHERE i.turn_id=? AND i.status='queued'""", (turn_id,)):
+                self.collaboration._event(row['team_id'], 'supplement.status', row['message_id'])
 
     def _finish(self, turn_id: str, status: str, **fields):
         with self.db:
@@ -266,6 +295,47 @@ class Runtime:
         with self.db:
             self.journal.queue_input(turn_id, text)
             self._event(turn_id, "turn.input_queued", text=text)
+
+    def queue_supplement(self, role, goal_id, receipt, text):
+        """Queue in the caller's transaction; retain the delivery until applied."""
+        turn = self.active.get(role)
+        if self.closing or turn is None:
+            return False
+        row = self.db.execute("""
+            SELECT t.status, d.message_id, d.purpose, d.status AS delivery_status, m.kind FROM turns t
+            JOIN scheduled_turns st ON st.turn_id=t.id
+            JOIN message_deliveries d ON d.event_id=st.event_id AND d.session_id=st.session_id AND d.purpose=st.purpose
+            JOIN team_messages m ON m.id=d.message_id
+            WHERE t.id=? AND t.role=?
+        """, (turn.id, role)).fetchone()
+        if not row or row['status'] != 'running' or row['delivery_status'] != 'running':
+            return False
+        member = self.db.execute("SELECT team_id FROM members WHERE session_id=?", (role,)).fetchone()
+        if not member or self.collaboration.goal_for_message(member['team_id'], row['message_id']) != goal_id:
+            return False
+        purpose = row['purpose']
+        if purpose == 'message':
+            if row['kind'] != 'assignment':
+                return False
+        elif purpose in (*OWNER_DELIVERIES, 'task.submitted'):
+            actor = self.collaboration.auth.member(role)
+            try:
+                eligible = actor is not None and self._priority_applies(actor, row)
+            except TeamNotFound:
+                eligible = False
+            if not eligible:
+                return False
+        else:
+            return False
+        checkpoint = self.journal.checkpoint(turn.id)
+        if not checkpoint or checkpoint['generation'] != turn.generation or checkpoint['phase'] == GOAL_CONFIRMATION_PHASE or len(checkpoint['pending']) >= 16:
+            return False
+        entry = {'text': text, 'message_id': receipt['message_id'], 'event_id': receipt['event_id'],
+                 'session_id': role, 'team_id': member['team_id']}
+        self.journal.queue_input(turn.id, entry)
+        self.db.execute("INSERT INTO supplement_inputs VALUES (?, ?, ?, 'queued')", (receipt['message_id'], role, turn.id))
+        self._event(turn.id, 'turn.input_queued', **entry)
+        return True
 
     def get_turn(self, role: str, turn_id: str) -> dict | None:
         row = self.db.execute(
@@ -330,9 +400,12 @@ class Runtime:
             submission = service.results._latest(row["id"], row["revision"])
             if submission and service.results._can_read_versions(team_id, actor, submission):
                 item["submission_id"] = submission["id"]
+                versions = [v["version_id"] for v in submission["versions"]]
                 if row["status"] == "accepted":
                     item["review_id"] = submission["review"]["id"]
-                    item["approved_versions"] = [v["version_id"] for v in submission["versions"]]
+                    item["approved_versions"] = versions
+                else:
+                    item["submitted_versions"] = versions
             if size([*tasks, item]) > self.context_chars // 6:
                 state["more_tasks"] = True
                 break
@@ -364,7 +437,8 @@ class Runtime:
         if not self.journal.advance(turn.id, turn.generation, step, phase, current):
             raise StaleTurn
 
-    def _yield_to_pending_delivery(self, turn, actor, goal_id):
+    def _yield_to_pending_delivery(self, turn, actor, goal_id, *, assignment_owner_only=False,
+                                   active_task=None):
         """Yield a low-priority turn once, only between model requests."""
         if not goal_id:
             return False
@@ -372,11 +446,13 @@ class Runtime:
             SELECT d.event_id, d.message_id, d.purpose, m.kind FROM message_deliveries d
             JOIN team_messages m ON m.id = d.message_id
             WHERE d.session_id = ? AND d.status = 'pending'
+              AND (? = 0 OR d.purpose = 'task.delivery_requested')
               AND (m.kind = 'supplement' OR d.purpose IN (
                 'task.assigned', 'task.updated', 'task.ready', 'task.returned',
-                'task.submitted', 'task.approved', 'message.correction', 'clarification.resume', 'clarification.correction'))
+                'task.submitted', 'task.approved', 'message.correction', 'clarification.resume', 'clarification.correction',
+                'task.delivery_requested'))
             ORDER BY d.event_id
-        """, (actor.session_id,)).fetchall()
+        """, (actor.session_id, int(active_task is not None))).fetchall()
         lifecycle = self.collaboration.goal_lifecycle
         if not pending or not lifecycle.scope_is_open(goal_id):
             return False
@@ -390,18 +466,26 @@ class Runtime:
             return False
         goal = self.db.execute("SELECT source_message_id FROM team_goals WHERE id = ?", (goal_id,)).fetchone()
         scope = set(lifecycle._scope_objects(actor.team_id, goal_id, goal["source_message_id"])["message_ids"])
-        for item in pending:
+        for item in sorted(pending, key=lambda row: row["purpose"] != CANDIDATE_DELIVERY):
             if item["message_id"] not in scope:
                 continue
             try:
-                applicable = self._priority_applies(actor, item)
-            except TeamNotFound:
+                if item["purpose"] == CANDIDATE_DELIVERY:
+                    candidate = self.collaboration.delivery_requests.context(item["message_id"], actor)
+                    applicable = not active_task or candidate["task_id"] == active_task["id"]
+                else:
+                    applicable = (not active_task and
+                                  (not assignment_owner_only or item["purpose"] in OWNER_DELIVERIES)
+                                  and self._priority_applies(actor, item))
+            except (TeamNotFound, CollaborationInvalid):
                 continue
             if not applicable:
                 continue
             self.db.execute("UPDATE turns SET status = 'yielded' WHERE id = ? AND status = 'running'", (turn.id,))
+            handoff = ({"task_id": active_task["id"], "task_revision": active_task["revision"]}
+                       if active_task and item["purpose"] == CANDIDATE_DELIVERY else {})
             self._event(turn.id, "turn.delivery_yielded", event_id=item["event_id"], purpose=item["purpose"],
-                        queued_through=pending[-1]["event_id"], generation=turn.generation)
+                        queued_through=pending[-1]["event_id"], generation=turn.generation, **handoff)
             return True
         return False
 
@@ -423,15 +507,24 @@ class Runtime:
         current = delegation._visible_task(actor.team_id, actor, task["id"])
         return current["revision"] == task["revision"] and delegation.results.status(current) in READY_TO_SUBMIT
 
-    def _publication_followup(self, actor, delivery_task, result):
-        if actor is None or not delivery_task or not result.get("ok") or delivery_task["terms"]["owner_id"] != actor.id:
+    def _publication_followup(self, turn_id, actor, delivery_task, assignment_goal, result):
+        if actor is None or not result.get("ok") or not (delivery_task or assignment_goal):
             return result
         delegation = self.collaboration.delegation
         try:
-            task = delegation._visible_task(actor.team_id, actor, delivery_task["id"])
+            if delivery_task:
+                task = delegation._visible_task(actor.team_id, actor, delivery_task["id"])
+                if task["revision"] != delivery_task["revision"]:
+                    return result
+            else:
+                overview = delegation.compact_snapshot(actor.team_id, actor, goal_id=assignment_goal)
+                owned = [item for item in overview["tasks"] if item["owner_id"] == actor.id]
+                if overview["truncated"]["tasks"] or len(owned) != 1:
+                    return result
+                task = delegation._visible_task(actor.team_id, actor, owned[0]["id"])
         except TeamNotFound:
             return result
-        if (task["revision"] != delivery_task["revision"] or task["terms"]["owner_id"] != actor.id
+        if (task["terms"]["owner_id"] != actor.id
                 or not self.collaboration.goal_lifecycle.scope_is_open(task["goal_id"])
                 or delegation.results.status(task) not in READY_TO_SUBMIT):
             return result
@@ -440,11 +533,38 @@ class Runtime:
         version = result["result"]
         if reviewer["session_id"] not in version["reader_session_ids"]:
             return result
+
+        # Offer this turn's reviewer-readable publications. The owner selects the complete bundle.
+        versions = []
+        paths = set()
+        artifacts = set()
+        rows = self.db.execute("""
+            SELECT result FROM execution_receipts WHERE turn_id = ? AND name = 'publish_artifact' AND state = 'completed'
+            ORDER BY step DESC, position DESC LIMIT 24
+        """, (turn_id,)).fetchall()
+        for row in rows:
+            receipt = json.loads(row["result"])
+            if not receipt.get("ok"):
+                continue
+            item = receipt["result"]
+            if (item["author_session_id"] != actor.session_id
+                    or reviewer["session_id"] not in item["reader_session_ids"]
+                    or item["source_path"] in paths or item["artifact_id"] in artifacts):
+                continue
+            paths.add(item["source_path"])
+            artifacts.add(item["artifact_id"])
+            versions.append({"path": item["source_path"], "version_id": item["version_id"]})
+
         return {**result, "next_action": {
             "tool": "submit_result", "task_id": task["id"], "expected_revision": task["revision"],
             "version_id": version["version_id"],
-            "guidance": "When the candidate passes its representative check, submit the required version IDs and evidence. "
-                        "Record open issues and leave the acceptance decision to the designated reviewer.",
+            "arguments": {"task_id": task["id"], "expected_revision": task["revision"],
+                          "version_ids": [item["version_id"] for item in versions]},
+            "published_versions": versions,
+            "required_fields": ["request_id", "evidence"],
+            "guidance": "If the required files are ready and the representative check passed, call submit_result now. "
+                        "Use only the relevant version_ids. Add a request_id and one or more actual check results "
+                        "as evidence. Include remaining gaps in open_issues.",
         }}
 
     def _check_assistant_job(self, role, turn_id):
@@ -458,6 +578,7 @@ class Runtime:
         scheduled = self._scheduled(turn.id)
         is_fork = self.forks is not None and self.forks.exists(role)
         fork_message_id = None
+        candidate = None
 
         def check_scope():
             if is_fork:
@@ -485,6 +606,7 @@ class Runtime:
             delivery_task = None
             can_yield = False
             member = None
+            assignment_owner_yield = False
             if scheduled:
                 instructions += DELIVERY_PROMPT
                 delivery = self.db.execute("""
@@ -498,7 +620,10 @@ class Runtime:
                     proposal = payload.get("proposal")
                 if delivery["purpose"] in OWNER_DELIVERIES:
                     delivery_task = payload.get("task")
-                can_yield = delivery["purpose"] == "message" and message["kind"] in {"chat", "progress"}
+                if delivery["purpose"] == CANDIDATE_DELIVERY:
+                    candidate = {**payload["candidate_delivery"], "message_id": message["id"]}
+                assignment_owner_yield = delivery["purpose"] == "message" and message["kind"] == "assignment"
+                can_yield = delivery["purpose"] == "message" and message["kind"] in {"chat", "progress", "assignment"}
                 actor = self.workspace_tools.actor(role)
                 member = self.collaboration.auth.member(role)
                 goal_id, history_scope = self.collaboration.goal_scope_for_message(actor.team_id, message["id"])
@@ -506,6 +631,33 @@ class Runtime:
                     history_scope = {fork_message_id, message["id"]}
                 elif history_scope is None and (message["kind"] == "assignment" or delivery["purpose"] == "goal.terminal"):
                     history_scope = {message["id"]}
+                if (delivery_task and member and delivery_task["terms"]["owner_id"] == member.id
+                        and self.collaboration.delivery_requests is not None
+                        and self.collaboration.delivery_requests.submitted_handoff(turn.id, member, delivery_task)):
+                    self._finish(turn.id, "completed", reply="The requested review turn submitted this draft.",
+                                 history=checkpoint["history"])
+                    return
+            if can_yield and self.db.execute(
+                "SELECT 1 FROM events WHERE turn_id = ? AND type = 'turn.delivery_yielded'", (turn.id,),
+            ).fetchone():
+                handoff = ("your own formal task or a candidate delivery turn"
+                           if assignment_owner_yield else "a higher-priority delivery")
+                instructions += (f"\n\nYou resumed after {handoff}. Check current task status and listed artifacts "
+                                 "before repeating work. If a relevant version is already published or submitted, "
+                                 "reuse it and continue only with any unfinished action.")
+            if candidate:
+                instructions += (
+                    "\n\nHandle the candidate_delivery request in the current input. Read the existing draft and check "
+                    "only the evidence needed to decide if it can be reviewed. Use the specified workspace-relative "
+                    "paths when provided. Use earlier check receipts if they still apply to the current draft. "
+                    "Disclose any remaining gaps and avoid looking for evidence files that were not provided. "
+                    "Publish the current files with reader_session_ids containing reviewer_session_id. "
+                    "Include lead_session_id if the goal needs it and the Lead is not the publisher. "
+                    "Use only those readers in this request. Then call submit_result "
+                    "for task_id and revision, using the successful publication receipts and actual checks. "
+                    "Report unmet criteria in open_issues. If the draft is missing, finish with the specific "
+                    "blocker. Keep the reply short and omit private file contents."
+                )
             version_ids = check_scope()
             trimmed_history = False
             if is_fork:
@@ -535,30 +687,41 @@ class Runtime:
                 WHERE turn_id = ? AND type = 'model.completed' ORDER BY seq DESC LIMIT 1
             """, (turn.id,)).fetchone()
             overflowed = bool(previous_decision and previous_decision[0])
-            while phase == "tools" or step < self.max_steps + extra_steps:
+            step_budget = min(self.max_steps, CANDIDATE_STEPS) if candidate else self.max_steps + extra_steps
+            while phase == "tools" or step < step_budget:
                 self._check_generation(turn)
                 check_scope()
                 if phase == "tools":
                     pause = None
                     proposal_confirmed = False
+                    submitted = False
                     for position, call in enumerate(current[-1].get("tool_calls") or []):
                         if fork_message_id is not None:
                             check_scope()
                         result, pause = await self._apply_tool(
                             role, turn, step, position, call, workspace_id, scheduled=scheduled, pause=pause,
+                            candidate=candidate, candidate_submitted=submitted,
                         )
                         name = call["function"]["name"]
+                        submitted |= bool(candidate and name == "submit_result" and result.get("ok"))
                         if name == "close_goal" and self.journal.confirming_goal(turn.id):
                             await self._confirm_goal_close(role, turn)
                             return
                         if name == "publish_artifact":
-                            result = self._publication_followup(member, delivery_task, result)
+                            assignment_goal = goal_id if scheduled and message["kind"] == "assignment" else None
+                            followup_task = delivery_task if not candidate else {
+                                "id": candidate["task_id"], "revision": candidate["revision"],
+                            }
+                            result = self._publication_followup(turn.id, member, followup_task, assignment_goal, result)
                         current.append({"role": "tool", "tool_call_id": call["id"],
                                         "content": json.dumps(result, ensure_ascii=False)})
                         proposal_confirmed |= _confirmation_yields(proposal, name, result)
                     phase = "model"
                     with self.db:
                         self._advance(turn, step, phase, current)
+                        if submitted:
+                            self._write_finish(turn.id, "completed", history=current)
+                            return
                         if pause:
                             self._write_finish(turn.id, pause, history=current)
                             return
@@ -581,12 +744,29 @@ class Runtime:
                 if workspace_id is not None and self.forks is not None:
                     tools.extend(self.forks.tools_for(role))
                     tools.extend(self.fork_messages.tools_for(role))
+                if candidate:
+                    self.collaboration.delivery_requests.context(candidate["message_id"], member)
+                    tools = [tool for tool in tools if tool["function"]["name"] in CANDIDATE_TOOLS]
                 model_identity = getattr(self.model, "identity", {"mode": "injected", "endpoint": None, "model": None})
                 with self.db:
-                    if can_yield and member is not None and self._yield_to_pending_delivery(turn, member, goal_id):
+                    active_task = (delivery_task if delivery_task and member
+                                   and delivery_task["terms"]["owner_id"] == member.id else None)
+                    if (can_yield or active_task) and member is not None and self._yield_to_pending_delivery(
+                        turn, member, goal_id, assignment_owner_only=assignment_owner_yield, active_task=active_task,
+                    ):
                         return
-                    for new_text in self.journal.drain_inputs(turn.id, turn.generation):
-                        self._event(turn.id, "turn.input_applied", text=new_text)
+                    for new_input in self.journal.drain_inputs(turn.id, turn.generation):
+                        if isinstance(new_input, dict):
+                            new_text = new_input['text']
+                            claimed = self.db.execute("UPDATE message_deliveries SET status='completed' WHERE event_id=? AND session_id=? AND purpose='message' AND status='pending'", (new_input['event_id'], new_input['session_id']))
+                            if claimed.rowcount != 1:
+                                continue
+                            self.db.execute("UPDATE supplement_inputs SET status='applied' WHERE message_id=? AND session_id=?", (new_input['message_id'], new_input['session_id']))
+                            self._event(turn.id, "turn.input_applied", **new_input)
+                            self.collaboration._event(new_input['team_id'], 'supplement.status', new_input['message_id'])
+                        else:
+                            new_text = new_input
+                            self._event(turn.id, "turn.input_applied", text=new_text)
                         current.append({"role": "user", "content": new_text})
                     self._advance(turn, step, phase, current)
                     self._event(turn.id, "model.started", step=step + 1, generation=turn.generation, **model_identity)
@@ -639,27 +819,46 @@ class Runtime:
                         return
             with self.db:
                 if self.journal.current(turn.id, turn.generation):
-                    # Only an active formal delivery may spend the single automatic extension.
                     payload = json.loads(current[0]["content"]) if scheduled else {}
                     purpose = payload.get("delivery", {}).get("purpose", "")
                     critical = (purpose.startswith(("task.", "delegation.", "clarification.")) or
                                 payload.get("message", {}).get("kind") == "assignment")
                     unresolved = self.db.execute("SELECT 1 FROM execution_receipts WHERE turn_id=? AND state='started'",
                                                  (turn.id,)).fetchone()
-                    auto = bool(scheduled and not fork_message_id and critical and goal_id and not extra_steps
-                                and not unresolved and phase == "model" and self.collaboration.goal_lifecycle.scope_is_open(goal_id))
                     if unresolved:
                         self._write_finish(turn.id, "needs_reconciliation", error="Prior tool outcome needs verification")
                         return
+                    can_continue = (scheduled and not candidate and not fork_message_id and critical and goal_id and phase == "model"
+                                    and self.collaboration.goal_lifecycle.scope_is_open(goal_id))
+                    auto = bool(can_continue and not extra_steps)
+                    # A formal delivery that displaced a same-session ordinary turn gets
+                    # one bounded additional continuation before that older turn resumes.
+                    second_auto = bool(
+                        can_continue and extra_steps == self.max_steps and self.db.execute("""
+                            SELECT 1 FROM scheduled_turns target
+                            JOIN turns older ON older.role = ? AND older.status = 'yielded'
+                            JOIN events e ON e.turn_id = older.id AND e.type = 'turn.delivery_yielded'
+                            WHERE target.turn_id = ? AND json_extract(e.payload, '$.event_id') = target.event_id
+                              AND EXISTS (
+                                  SELECT 1 FROM events retry WHERE retry.turn_id = target.turn_id
+                                  AND retry.type = 'model.retry_requested'
+                                  AND json_extract(retry.payload, '$.source') = 'automatic')
+                            LIMIT 1
+                        """, (role, turn.id)).fetchone()
+                    )
+                    auto = auto or second_auto
                     if auto:
-                        self._event(turn.id, "model.retry_requested", extra_steps=self.max_steps, source="automatic")
+                        self._event(turn.id, "model.retry_requested", extra_steps=self.max_steps,
+                                    source="automatic_displaced" if second_auto else "automatic")
                     automatic = self.db.execute("""SELECT count(*) FROM events WHERE turn_id=? AND type='model.retry_requested'
-                                                AND json_extract(payload,'$.source')='automatic'""", (turn.id,)).fetchone()[0]
+                                                AND json_extract(payload,'$.source') IN ('automatic', 'automatic_displaced')""", (turn.id,)).fetchone()[0]
                     self._event(turn.id, "model.step_limit", generation=turn.generation, step=step, goal_id=goal_id,
                                 task_id=payload.get("task", {}).get("id"), proposal_id=payload.get("proposal", {}).get("id"),
                                 purpose=purpose, automatic_extensions=automatic,
-                                granted_steps=self.max_steps + extra_steps + (self.max_steps if auto else 0))
-                    self._write_finish(turn.id, "recoverable" if auto else "failed", error="Turn exceeded its model step limit")
+                                granted_steps=step_budget + (self.max_steps if auto else 0))
+                    error = ("Send-for-review request ended before submission. Check the draft and validation evidence."
+                             if candidate else "Turn exceeded its model step limit")
+                    self._write_finish(turn.id, "recoverable" if auto else "failed", error=error)
         except StaleTurn:
             return
         except UnknownToolOutcome as exc:
@@ -676,9 +875,10 @@ class Runtime:
                     self._event(turn.id, "model.failed", generation=turn.generation, error=str(exc),
                                 transient=isinstance(exc, ModelUnavailable))
                     self._write_finish(turn.id, "failed", error=str(exc))
-        except (WorkspaceNotFound, CollaborationInvalid):
+        except (WorkspaceNotFound, CollaborationInvalid, TeamNotFound) as exc:
             if self.journal.current(turn.id, turn.generation):
-                self._finish(turn.id, "interrupted", error="Execution workspace is no longer available")
+                error = str(exc) if candidate else "Execution workspace is no longer available"
+                self._finish(turn.id, "interrupted", error=error)
         except asyncio.CancelledError:
             if self.journal.current(turn.id, turn.generation):
                 self._finish(turn.id, "recoverable" if scheduled or is_fork else "interrupted", error="Server stopped")
@@ -691,7 +891,73 @@ class Runtime:
             if self.active.get(role) is turn:
                 self.active.pop(role)
 
-    async def _apply_tool(self, role, turn, step, position, call, workspace_id, *, scheduled, pause):
+    def _candidate_tool_error(self, turn_id, candidate, role, name, arguments, *, replaying=False):
+        if name not in CANDIDATE_TOOLS:
+            return "This delivery request only permits reading, publishing, and sending the current draft for review."
+        if not (replaying and name == "submit_result"):
+            try:
+                member = self.collaboration.auth.member(role)
+                self.collaboration.delivery_requests.context(candidate["message_id"], member)
+            except (TeamNotFound, CollaborationInvalid) as exc:
+                return str(exc)
+        if name not in {"get_task", "publish_artifact", "submit_result"}:
+            return None
+        try:
+            args = json.loads(arguments)
+        except (TypeError, ValueError):
+            return "Provide a valid argument object."
+        if not isinstance(args, dict):
+            return "Provide a valid argument object."
+        if name == "get_task":
+            if args.get("task_id") != candidate["task_id"] or args.get("revision", candidate["revision"]) != candidate["revision"]:
+                return "Read the task ID and revision from the delivery request."
+            return None
+        paths = set(candidate["paths"])
+        if name == "publish_artifact":
+            if paths and args.get("path") not in candidate["paths"]:
+                return "Publish one of the requested workspace paths."
+            readers = args.get("reader_session_ids")
+            reviewer = candidate["reviewer_session_id"]
+            lead = candidate.get("lead_session_id")
+            suggested_readers = [reviewer]
+            if lead and lead not in (role, reviewer):
+                suggested_readers.append(lead)
+            if (not isinstance(readers, list) or any(not isinstance(reader, str) for reader in readers)
+                    or reviewer not in readers or not set(readers) <= set(suggested_readers)):
+                return (f"Use reader_session_ids: {json.dumps(suggested_readers)} for this delivery request. "
+                        "The first ID is the required reviewer; a second ID is the optional Lead. "
+                        "Omit all other readers and your own session.")
+            if isinstance(args.get("path"), str):
+                previous = self.db.execute("""SELECT json_extract(result, '$.result.version_id') AS version_id
+                    FROM execution_receipts WHERE turn_id=? AND name='publish_artifact' AND state='completed'
+                    AND json_extract(result, '$.ok')=1 AND json_extract(result, '$.result.source_path')=? LIMIT 1""",
+                    (turn_id, args["path"])).fetchone()
+                if previous:
+                    return f"Use version {previous['version_id']} already published for this requested path."
+            return None
+        if args.get("task_id") != candidate["task_id"] or args.get("expected_revision") != candidate["revision"]:
+            return "Use the task ID and revision from the delivery request."
+        versions = args.get("version_ids")
+        if not isinstance(versions, list) or not versions or any(not isinstance(v, str) for v in versions):
+            return "Use the version IDs from successful publications in this delivery request."
+        published = {}
+        for row in self.db.execute("""
+            SELECT result FROM execution_receipts
+            WHERE turn_id = ? AND name = 'publish_artifact' AND state = 'completed'
+            ORDER BY step, position
+        """, (turn_id,)):
+            receipt = json.loads(row["result"])
+            if receipt.get("ok"):
+                version = receipt["result"]
+                published[version["source_path"]] = version["version_id"]
+        if set(versions) - set(published.values()) or (paths and set(versions) != set(published.values())):
+            return "Submit the latest versions of the requested files published in this delivery request."
+        if paths - published.keys():
+            return "Publish each requested file before sending the draft for review."
+        return None
+
+    async def _apply_tool(self, role, turn, step, position, call, workspace_id, *, scheduled, pause,
+                          candidate=None, candidate_submitted=False):
         self._check_generation(turn)
         name = call["function"]["name"]
         call_id = call["id"]
@@ -704,10 +970,17 @@ class Runtime:
             raise UnknownToolOutcome(f"Check the outcome of {name} ({call_id}) before retrying this work")
 
         pending = self.journal.checkpoint(turn.id)["pending"]
+        # Group supplements enter at the next model boundary. Direct steering can discard an unstarted tool.
+        direct_steer = any(isinstance(entry, str) for entry in pending)
         skip_reason = ("Work is waiting for human input." if pause else
-                       "Input changed. Decide again before using this tool." if pending and receipt is None else None)
+                       "Input changed. Decide again before using this tool." if direct_steer and receipt is None else None)
         if workspace_id is not None:
             self.workspace_tools.actor(role)
+        if candidate_submitted:
+            skip_reason = "This delivery request already produced a submission."
+        elif candidate and skip_reason is None:
+            skip_reason = self._candidate_tool_error(turn.id, candidate, role, name, arguments,
+                                                    replaying=receipt is not None)
         with self.db:
             if not self.journal.start_tool(turn.id, turn.generation, step, position, call_id, name, arguments):
                 raise StaleTurn
@@ -806,16 +1079,16 @@ class Runtime:
             return await self.git_approvals.execute(role, turn.id, turn.generation, call_id, name, arguments)
         if workspace_id is not None and self.experience_tools is not None and self.experience_tools.handles(name):
             return self.experience_tools.execute(role, name, arguments)
+        work = None
+        if workspace_id is not None and scheduled and name in {"ask_human", "send_message", "publish_artifact"}:
+            work = self.db.execute("""
+                SELECT d.message_id FROM scheduled_turns s JOIN message_deliveries d
+                    USING (event_id, session_id, purpose) WHERE s.turn_id = ?
+            """, (turn.id,)).fetchone()["message_id"]
         if workspace_id is not None and self.collaboration is not None and self.collaboration.handles(name):
-            work = None
-            if scheduled and name in {"ask_human", "send_message"}:
-                work = self.db.execute("""
-                    SELECT d.message_id FROM scheduled_turns s JOIN message_deliveries d
-                        USING (event_id, session_id, purpose) WHERE s.turn_id = ?
-                """, (turn.id,)).fetchone()["message_id"]
             return self.collaboration.execute_tool(role, name, arguments, work_message_id=work, close_call=close_call)
         if workspace_id is not None:
-            return await self.workspace_tools.execute(role, name, arguments)
+            return await self.workspace_tools.execute(role, name, arguments, work_message_id=work)
         return await asyncio.to_thread(self._dispatch, role, name, arguments)
 
     def _dispatch(self, role: str, name: str, raw_arguments: str) -> dict:

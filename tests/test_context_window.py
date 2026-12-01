@@ -68,3 +68,17 @@ def test_latest_tool_group_survives_large_output_and_arguments():
     assert messages[-3]["tool_calls"][0]["id"] == messages[-2]["tool_call_id"] == "lookup"
     assert "omitted_chars" in messages[-2]["content"]
     assert len(receipt["content"]) == 45000
+
+
+def test_compaction_preserves_exact_pending_review_versions():
+    submission = {"id": "submission", "task_id": "task", "task_revision": 2,
+                  "versions": [{"version_id": "fixed-first"}, {"version_id": "fixed-second"}]}
+    delivery = {"role": "user", "content": json.dumps({
+        "message": {"text": "Please review"},
+        "delivery": {"purpose": "task.submitted"},
+        "review_request": {"submission": {**submission, "evidence": ["x" * 3000]}},
+    })}
+    messages = bounded_messages({"role": "system", "content": "instructions"}, [], [delivery], 2400,
+                                {"goal_id": "goal"})
+    assert len(messages) == 3 and size(messages) <= 2400
+    assert json.loads(messages[-1]["content"])["review_request"]["submission"] == submission

@@ -36,6 +36,12 @@ def _compact_delivery(message):
         if key in payload:
             keep[key] = {k: v for k, v in payload[key].items() if k in
                          ("id", "revision", "submission_id", "review_id", "version", "status")}
+    if request := payload.get("review_request"):
+        submission = request["submission"]
+        keep["review_request"] = {"submission": {
+            **{key: submission[key] for key in ("id", "task_id", "task_revision")},
+            "versions": [{"version_id": version["version_id"]} for version in submission.get("versions", [])],
+        }}
     keep["history_note"] = "Retrieve the full authorized task/proposal or message by ID."
     return {"role": "user", "content": json.dumps(keep, ensure_ascii=False)}
 

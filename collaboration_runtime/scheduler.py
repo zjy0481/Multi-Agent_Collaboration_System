@@ -28,16 +28,41 @@ def _delivery_guidance(payload, actor_id=None):
         return {'correction': ('Apply the verified change to the referenced work, then yield for the pending task. '
                                'Use the existing candidate and record any effect on its review.')}
     if purpose == 'task.submitted':
-        return {'review': ('Use the task revision and submitted versions in this delivery. Review those versions against '
-                           'the acceptance criteria and traceable evidence. Report a specific gap or decision for each '
-                           'criterion. Read only the needed passages when the evidence locations are known.')}
+        request = payload.get('review_request')
+        if not request:
+            return {'notice': ('This is a submission update. Let the designated reviewer decide. Continue only '
+                               'independent work that needs this update.')}
+        submission = request['submission']
+        return {'review': {
+            'tool': 'review_result',
+            'arguments': {'task_id': submission['task_id'], 'expected_revision': submission['task_revision'],
+                          'submission_id': submission['id']},
+            'guidance': ('Review the exact versions and check each numbered criterion once. Reuse cited evidence '
+                         'and any check receipts for those versions. Independently reconcile computed claims with '
+                         'their source figures and assumptions. If a required claim still lacks evidence after a '
+                         'targeted check, record the gap and return it for correction instead of repeating searches. '
+                         'Record one evidence-backed finding per criterion. Approve when all pass. For a return, '
+                         'give the specific gap, expected correction and recheck items. Decide before optional work.'),
+        }}
     if purpose == 'message' and payload.get('message', {}).get('kind') == 'assignment':
         return {'assignment': ('Register the goal and propose the smallest complete outcome a reviewer can check. '
+                               'Carry source restrictions into task terms. If outside data is forbidden, use provided '
+                               'inputs only and do not retrieve sources. '
                                'Clarify blockers and start independent work before expanding the plan. '
-                               'Name one primary deliverable, its owner, reviewer and readers. '
-                               'Let that owner publish the primary candidate. Prepare independent checks against '
-                               'the same candidate. If ownership must change, register the change before work shifts. '
-                               'Use output_grants and dependency_ids for work that consumes another task output. '
+                               'Name one primary deliverable and any required companion outputs, with owners, '
+                               'reviewers and readers. Register the primary task before optional tasks. '
+                               'Start independent preparation of required companion outputs while the primary '
+                               'task runs. Include companion readers in the producing task output_grants. '
+                               'For preparation, keep the first readable preview version in the draft notes '
+                               'so the companion can update its references after upstream review. '
+                               'Use check_task_handoff before linking tasks or handing off draft files. '
+                               'For final submission, recheck the companion against the approved output and record '
+                               'that version in evidence_versions. '
+                               'For public assignments, share brief milestones in the '
+                               'group chat; use mentions to reach specific members without sharing private details. '
+                               'Pin exact input_version_ids for tasks specifically reviewing a draft edition. For work that needs an '
+                               'approved output, use dependency_ids and set output_grants on the producing task. '
+                               'If ownership must change, register the change before work shifts. '
                                'End this turn when waiting for confirmations.')}
     if purpose == 'delegation.proposal':
         if action := payload.get('proposal_action'):
@@ -50,7 +75,15 @@ def _delivery_guidance(payload, actor_id=None):
         task = payload.get('task', {})
         if actor_id is not None and task.get('terms', {}).get('owner_id') == actor_id:
             return {'delivery': ('Choose a representative acceptance check for the smallest reviewable version. '
-                                 'Report missing inputs and continue independent work. When that check passes, '
+                                 'Report a missing input to its dispatcher once and continue independent work. '
+                                 'For a companion output, draft early and use check_task_handoff to confirm '
+                                 'approved evidence_versions before submitting. Reuse existing QA receipts for '
+                                 'the exact version when preparing a guide or release. '
+                                 'If outside data is forbidden, use provided inputs only and do not retrieve sources. '
+                                 'When external research is allowed, draft from available evidence. Include the '
+                                 'source URL, publication or retrieval date and relevant excerpts in a reviewable '
+                                 'evidence note for claims that need verification. Search only for specific gaps. '
+                                 'When the representative check passes, '
                                  'publish the exact result and evidence to the required readers and call submit_result '
                                  'for this task and revision before running optional checks or polishing. '
                                  'Disclose any remaining acceptance gaps and yield to the reviewer.')}
@@ -77,8 +110,12 @@ class DeliveryScheduler:
             self.db.execute('BEGIN IMMEDIATE')
             candidates = self.db.execute('''
                 WITH waiting AS (
-                    SELECT t.role, json_extract(e.payload, '$.queued_through') AS queued_through
+                    SELECT t.role, json_extract(e.payload, '$.queued_through') AS queued_through,
+                           json_extract(e.payload, '$.event_id') AS target_event, ym.kind AS yielded_kind
                     FROM turns t JOIN events e ON e.turn_id = t.id
+                    JOIN scheduled_turns ys ON ys.turn_id = t.id
+                    JOIN message_deliveries yd USING (event_id, session_id, purpose)
+                    JOIN team_messages ym ON ym.id = yd.message_id
                     WHERE t.status = 'yielded' AND e.type = 'turn.delivery_yielded'
                 )
                 SELECT d.event_id, d.message_id, d.session_id, d.purpose, d.status,
@@ -97,6 +134,10 @@ class DeliveryScheduler:
                       AND (s.turn_id IS NULL OR live.id != s.turn_id)
                   )
                 ORDER BY CASE WHEN t.status = 'recoverable' THEN 0
+                              WHEN d.purpose = 'task.delivery_requested' AND (w.queued_through IS NULL
+                                   OR d.event_id <= w.queued_through) THEN 1
+                              WHEN w.yielded_kind = 'assignment' AND s.turn_id IS NULL AND d.event_id = w.target_event THEN 1
+                              WHEN t.status = 'yielded' THEN 4
                               WHEN m.kind = 'assignment' THEN 1
                               WHEN s.turn_id IS NULL AND d.event_id > w.queued_through
                                AND m.kind <> 'supplement'
@@ -105,7 +146,6 @@ class DeliveryScheduler:
                                   'task.submitted', 'task.approved', 'message.correction',
                                   'clarification.resume', 'clarification.correction') THEN 2
                               WHEN d.purpose IN ('task.assigned', 'task.updated', 'task.ready', 'task.returned') THEN 3
-                              WHEN t.status = 'yielded' THEN 4
                               ELSE 5 END, d.event_id
             ''').fetchall()
             for row in candidates:
@@ -114,6 +154,7 @@ class DeliveryScheduler:
                 if session in self.runtime.active:
                     continue
                 fork_message_id = None
+                principal = None
                 try:
                     fork_message_id = self.collaboration.fork_message_for_delivery(delivery)
                     principal = self.collaboration.auth.member(session)
@@ -132,6 +173,13 @@ class DeliveryScheduler:
                         turn_id = delivery['turn_id']
                     else:
                         payload = self.collaboration.execution_input(delivery, principal)
+                        if delivery['purpose'] == 'task.submitted' and not payload.get('review_request'):
+                            # Preserve the visible message but consume FYI and stale updates
+                            # without launching a model turn.
+                            self.db.execute("""UPDATE message_deliveries SET status = 'completed'
+                                WHERE event_id = ? AND session_id = ? AND purpose = ? AND status = 'pending'""",
+                                (delivery['event_id'], session, delivery['purpose']))
+                            continue
                         if delivery['purpose'] == 'goal.terminal':
                             activation = self.collaboration.goal_lifecycle.next_eligible_queued_goal(delivery['team_id'])
                             if activation is None:
@@ -155,6 +203,8 @@ class DeliveryScheduler:
                                            WHERE event_id = ? AND session_id = ? AND purpose = ?
                                              AND status = 'pending' ''',
                                         (delivery['event_id'], session, delivery['purpose']))
+                        if delivery['purpose'] == 'task.delivery_requested':
+                            self.collaboration.delivery_requests.started(delivery['message_id'], principal.team_id)
                     return session, turn_id, actor.prompt, actor.workspace_id
                 except (TeamNotFound, WorkspaceNotFound, CollaborationForbidden, CollaborationInvalid) as exc:
                     # These failures cannot be resolved by retrying the same work.
@@ -162,6 +212,11 @@ class DeliveryScheduler:
                     self.db.execute('''UPDATE message_deliveries SET status = 'failed'
                                        WHERE event_id = ? AND session_id = ? AND purpose = ?''',
                                     (delivery['event_id'], session, delivery['purpose']))
+                    if delivery['purpose'] == 'task.delivery_requested' and principal is not None:
+                        try:
+                            self.collaboration.delivery_requests.finish(delivery['message_id'], principal, reason=str(exc))
+                        except (TeamNotFound, CollaborationForbidden):
+                            pass
                     if delivery['turn_id'] is not None:
                         if fork_message_id is not None:
                             self.runtime._write_finish(delivery['turn_id'], 'interrupted', error='Fork delivery scope ended')

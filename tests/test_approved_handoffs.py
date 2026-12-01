@@ -59,6 +59,11 @@ def test_partially_shared_dependency_exposes_only_usable_outputs(tmp_path):
         assert view["dependency_blockers"][up] == "publisher_action_required"
         assert hidden["version_id"] not in str(view) and hidden["artifact_id"] not in str(view)
         assert "private-helper" not in str(view)
+        check = client.portal.call(client.app.state.collaboration.execute_tool, lead["session_id"],
+                                   "check_task_handoff", json.dumps({"upstream_task_id": up, "member_ids": [rid]}))
+        assert check["ok"] and check["result"]["evidence_versions"] == {up: [visible["version_id"]]}
+        assert rid in check["result"]["missing_approved_output_member_ids"]
+        assert hidden["version_id"] not in str(check) and "private-helper" not in str(check)
         draft = publish(client, base, release, [lead], b"release draft")
         assert submit(client, f"{base}/tasks/{down}", tokens[rid], submission(draft)).status_code == 409
         assert all(d["purpose"] != "task.ready"
