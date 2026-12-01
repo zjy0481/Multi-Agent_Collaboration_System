@@ -14,14 +14,10 @@ def test_reader_errors_distinguish_visible_member_self_and_unknown(tmp_path):
         target = others[0]
         ws = client.app.state.workspace
 
-        def publish(reader):
+        def publish(*readers, **extra):
             return client.portal.call(ws.execute, lead["session_id"], "publish_artifact",
-                                      json.dumps({"path": "report", "reader_session_ids": [reader]}))
+                                      json.dumps({"path": "report", "reader_session_ids": readers, **extra}))
 
-        member = publish(target["member_id"])
-        assert not member["ok"] and target["session_id"] in member["error"]
-        assert "author" in publish(lead["session_id"])["error"].lower()
-        assert "author" in publish(lead["member_id"])["error"].lower()
         arbitrary = key()
         assert arbitrary not in publish(arbitrary)["error"]
         assert "list_workspace_readers" in publish(arbitrary)["error"]
@@ -30,4 +26,8 @@ def test_reader_errors_distinguish_visible_member_self_and_unknown(tmp_path):
         ws.sandbox.prepare(client.portal.call(ws.actor, lead["session_id"]).workspace_id)
         assert client.portal.call(ws.execute, lead["session_id"], "create_file",
                                   json.dumps({"path": "report", "content": "checked"}))["ok"]
-        assert publish(target["session_id"])["ok"]
+        first = publish(target["member_id"], target["session_id"], lead["member_id"], lead["session_id"])
+        assert first["ok"] and first["result"]["reader_session_ids"] == [target["session_id"]]
+        unknown = publish(target["session_id"], artifact_id=arbitrary)
+        assert not unknown["ok"] and "omit artifact_id" in unknown["next_action"]
+        assert publish(target["session_id"], artifact_id=first["result"]["artifact_id"])["result"]["version"] == 2

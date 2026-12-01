@@ -48,6 +48,26 @@ async def current_acceptance(client, base, reader, goal, task_id):
     return client.app.state.delegation.results.current_acceptance(base.rsplit('/', 1)[-1], actor, goal, task_id)
 
 
+def test_approval_rejects_damaged_result_and_can_return_it(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, lead, others, tokens, goal = context(client)
+        owner, reviewer = others[:2]
+        lid, oid, rid = [m['member_id'] for m in (lead, owner, reviewer)]
+        task = register(client, base, lid, tokens, goal, terms(oid, rid))
+        endpoint = f'{base}/tasks/{task}'
+        version = publish(client, base, owner, [lead, reviewer], b'original')
+        submitted = ok(submit(client, endpoint, tokens[oid], submission(version)))
+        (tmp_path / 'team-artifacts' / version['version_id'] / 'artifact').write_bytes(b'damaged')
+        rejected = review(client, endpoint, tokens[rid], submitted['submission_id'], decision())
+        assert rejected.status_code == 409 and 'damaged' in rejected.json()['detail']
+        assert ok(client.get(endpoint, headers=auth(tokens[rid])))['status'] == 'pending_review'
+        ok(review(client, endpoint, tokens[rid], submitted['submission_id'], decision('returned')))
+        replacement = publish(client, base, owner, [lead, reviewer], b'replacement', version['artifact_id'])
+        fresh = ok(submit(client, endpoint, tokens[oid], submission(replacement)))
+        ok(review(client, endpoint, tokens[rid], fresh['submission_id'], decision()))
+        assert client.portal.call(current_acceptance, client, base, reviewer, goal, task)
+
+
 def test_return_resubmit_and_invalidate_only_pinned_input(tmp_path):
     with TestClient(app(tmp_path)) as client:
         base, lead, others, tokens, goal = context(client)
@@ -216,6 +236,11 @@ def test_review_delivery_contains_readable_pinned_submission_and_criteria(tmp_pa
         review_context = next(item for item in contexts_for_reviewer if item and 'review_request' in item)
         assert review_context['review_request']['submission']['id'] == result['submission_id']
         assert review_context['review_request']['submission']['versions'][0]['version_id'] == version['version_id']
+        packet = review_context['review_request']['packet']
+        assert packet['criteria'][0]['number'] == 1
+        assert packet['versions'][0]['version_id'] == version['version_id']
+        assert packet['submitter_claims'] == ['deterministic check output']
+        assert 'not verified' in packet['note'] and 'previous_return' not in packet
         assert review_context['task']['terms']['acceptance_criteria']
         assert 'review_result' in review_context['review_request']['instruction']
         assert all('review_request' not in (client.portal.call(state.delegation.execution_context, message_id, owner_actor) or {})
@@ -223,6 +248,51 @@ def test_review_delivery_contains_readable_pinned_submission_and_criteria(tmp_pa
 
         ok(review(client, endpoint, tokens[reviewer['member_id']], result['submission_id'], decision()))
         assert all('review_request' not in (item or {}) for item in client.portal.call(contexts))
+
+
+def test_review_packet_recheck_is_version_bound_and_respects_old_access(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, lead, others, tokens, goal = context(client)
+        owner, reviewer, outsider = others[:3]
+        task_id = register(client, base, lead['member_id'], tokens, goal,
+                           terms(owner['member_id'], reviewer['member_id']))
+        endpoint = f'{base}/tasks/{task_id}'
+        old = publish(client, base, owner, [reviewer], b'old')
+        first = ok(submit(client, endpoint, tokens[owner['member_id']], submission(old)))
+        returned = ok(review(client, endpoint, tokens[reviewer['member_id']], first['submission_id'], decision('returned')))
+        new = publish(client, base, owner, [reviewer, outsider], b'new', artifact_id=old['artifact_id'])
+        second = ok(submit(client, endpoint, tokens[owner['member_id']], submission(new)))
+        state = client.app.state
+        actor = client.portal.call(state.auth.member, reviewer['session_id'])
+        contexts = [client.portal.call(state.delegation.execution_context, mid, actor)
+                    for mid in second['notification_message_ids']]
+        packet = next(c['review_request']['packet'] for c in contexts if c and 'review_request' in c)
+        previous = packet['previous_return']
+        assert previous['review_id'] == returned['review_id']
+        assert previous['recheck_items'] == ['Repeat the failed check']
+        assert previous['unmet_findings'][0]['criterion'] == 1
+        assert previous['version_changes'] == [{'artifact_id': old['artifact_id'],
+            'previous_version_id': old['version_id'], 'current_version_id': new['version_id']}]
+        def inaccessible_previous():
+            principal = state.auth.member(outsider['session_id'])
+            task = state.delegation._task(principal.team_id, task_id)
+            record = state.delegation.results._latest(task_id)
+            return state.delegation.results.review_packet(principal, task, record)
+        assert 'previous_return' not in client.portal.call(inaccessible_previous)
+
+
+def test_review_packet_bounds_long_claims_and_criteria(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        results = client.app.state.delegation.results
+        task = {'terms': {'acceptance_criteria': ['x' * 12000] * 32}}
+        record = {'versions': [{'version_id': str(i), 'artifact_id': str(i), 'version': 1}
+                               for i in range(100)],
+                  'evidence': ['y' * 12000] * 32}
+        packet = client.portal.call(results.review_packet, None, task, record)
+        assert len(packet['criteria']) == 32 and len(packet['versions']) == 100
+        assert len(packet['submitter_claims']) == 8 and packet['claims_omitted'] == 24
+        assert '[truncated' in packet['criteria'][0]['requirement']
+        assert len(json.dumps(packet)) < 20000
 
 
 def test_old_revision_submission_does_not_request_review_after_revision(tmp_path):

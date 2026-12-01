@@ -53,7 +53,7 @@ class ReviewResultTool(ReviewResultInput):
 
 class ListDelegationTool(Command):
     compact: bool | None = Field(default=None,
-        description="For goal_id or limit, omit compact to infer compact output, or set compact=true.")
+        description="Use compact output for an unfiltered overview. A goal_id or limit selects compact output automatically.")
     goal_id: ObjectId | None = None
     limit: Annotated[int, Field(ge=1, le=100)] = 50
 
@@ -71,7 +71,7 @@ TOOLS = {
     "check_task_handoff": (CheckTaskHandoffTool, "Preview an upstream handoff's link and input access and find jointly readable approved evidence. This does not grant access or approve work."),
     "submit_result": (SubmitResultTool, "As the current task owner, submit exact published version IDs and evidence for the expected revision."),
     "review_result": (ReviewResultTool, "As the designated reviewer, decide an exact pending submission. Provide evidence per 1-based acceptance criterion; a return needs expectations and recheck items."),
-    "list_delegation": (ListDelegationTool, "List visible goals, proposals and tasks. For goal_id or limit, set compact=true or omit compact to infer compact output; compact=false cannot be combined with filters."),
+    "list_delegation": (ListDelegationTool, "List visible goals, proposals and tasks. Filters select the compact view; no arguments returns the full view."),
 }
 
 COMMAND_TYPES = {
@@ -131,12 +131,9 @@ class DelegationTools:
                                                          args.member_ids, args.input_version_ids)
             elif name == "list_delegation":
                 filters_supplied = bool(args.model_fields_set.intersection({"goal_id", "limit"}))
-                compact = filters_supplied if args.compact is None else args.compact
-                if compact:
+                if filters_supplied or args.compact:
                     result = self.service.compact_snapshot(actor.team_id, actor, goal_id=args.goal_id, limit=args.limit)
                 else:
-                    if filters_supplied:
-                        raise CollaborationInvalid("goal_id and limit require compact mode; set compact=true or omit compact to infer compact output")
                     result = self.service.snapshot(actor.team_id, actor)
                     result["active_goals"] = self.service.active_goals(actor.team_id, actor)
             elif name == "create_proposal":

@@ -50,18 +50,76 @@ class TextParser(HTMLParser):
         super().__init__()
         self.hidden = 0
         self.parts = []
+        self.tables = []
+
+    def _close_cell(self, table):
+        if table['cell'] is not None:
+            table['row'].append(' '.join(table['cell']))
+            table['cell'] = None
+
+    def _close_row(self, table):
+        self._close_cell(table)
+        if table['row'] is not None:
+            table['rows'].append(' | '.join(table['row']))
+            table['row'] = None
+
+    def _close_table(self):
+        table = self.tables.pop()
+        self._close_row(table)
+        text = '\n'.join(table['rows'])
+        if self.tables and self.tables[-1]['cell'] is not None:
+            self.tables[-1]['cell'].append('[HTML nested table] ' + text + ' [HTML end nested table]')
+        elif text:
+            self.parts.append(text)
 
     def handle_starttag(self, tag, attrs):
         if tag in {'script', 'style', 'noscript'}:
             self.hidden += 1
+        elif not self.hidden:
+            if tag == 'table':
+                if len(self.tables) >= 64:
+                    raise SearchError('HTML table nesting exceeds extraction limit')
+                self.tables.append({'rows': [], 'row': None, 'cell': None})
+            elif self.tables and tag == 'tr':
+                table = self.tables[-1]
+                self._close_row(table)
+                table['row'] = []
+            elif self.tables and tag in {'th', 'td'}:
+                table = self.tables[-1]
+                if table['row'] is None:
+                    table['row'] = []
+                self._close_cell(table)
+                table['cell'] = []
+                spans = [f'{name}={value}' for name, value in attrs
+                         if name in {'rowspan', 'colspan'} and value and value.isdigit() and value != '1']
+                if spans:
+                    table['cell'].append('[HTML ' + ' '.join(spans) + ']')
 
     def handle_endtag(self, tag):
         if tag in {'script', 'style', 'noscript'} and self.hidden:
             self.hidden -= 1
+        elif not self.hidden and self.tables:
+            if tag in {'th', 'td'}:
+                self._close_cell(self.tables[-1])
+            elif tag == 'tr':
+                self._close_row(self.tables[-1])
+            elif tag == 'table':
+                self._close_table()
 
     def handle_data(self, data):
         if not self.hidden and data.strip():
-            self.parts.append(data.strip())
+            if self.tables and self.tables[-1]['cell'] is not None:
+                # Escaping makes generated HTML markers and column separators distinguishable from source text.
+                data = ' '.join(data.split()).replace('\\', '\\\\').replace('[', '\\[').replace(']', '\\]').replace('|', '\\|')
+                self.tables[-1]['cell'].append(data)
+            else:
+                self.parts.append(data.strip())
+
+    def finish(self):
+        self.close()
+        while self.tables:
+            self._close_table()
+        return '\n'.join(self.parts)
 
 
 class PinnedHTTPS(http.client.HTTPSConnection):
@@ -159,12 +217,17 @@ def fetch_public_source(url):
                     if kind == 'text/html':
                         parser = TextParser()
                         parser.feed(decoded)
-                        decoded = '\n'.join(parser.parts)
+                        decoded = parser.finish()
                     text = decoded[:MAX_TEXT_CHARS]
                     truncated = len(decoded) > len(text)
-                return {'url': url, 'final_url': current, 'redirect_chain': chain,
-                        'content_type': kind, 'text': text, 'truncated': truncated,
-                        'sha256': hashlib.sha256(content).hexdigest()}
+                result = {'url': url, 'final_url': current, 'redirect_chain': chain,
+                          'content_type': kind, 'text': text, 'truncated': truncated,
+                          'sha256': hashlib.sha256(content).hexdigest()}
+                if kind == 'text/html':
+                    result['text_format'] = ('HTML text extraction: table rows use newlines, cells use |; '
+                                             '[HTML ...] marks generated structure or span attributes. '
+                                             'Literal table-cell backslashes, brackets and | are backslash-escaped.')
+                return result
             finally:
                 connection.close()
     except SearchError:

@@ -4,7 +4,7 @@ import json
 import sys
 
 MAX_PDF_BYTES = 5_000_000
-MAX_TEXT_CHARS = 40_000
+MAX_TEXT_CHARS = 1_000_000
 MAX_PAGES = 20
 
 

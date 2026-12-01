@@ -309,3 +309,129 @@ def test_exa_cache_validation_and_url_policy():
                 await client.cached_contents(url)
             await client.aclose()
     asyncio.run(check())
+
+
+def test_long_source_pagination_and_historical_truncation(tmp_path, monkeypatch):
+    url = 'https://public.example/long'
+    body = 'a' * 40_000 + 'b' * 40_000 + 'tail'
+    search = SearchClient('https://search.example/search', transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={'results': [{'url': url, 'title': 'Long'}]})))
+    monkeypatch.setattr('collaboration_runtime.workspace.fetch_public_source', lambda target: {
+        'url': target, 'text': body, 'truncated': False, 'content_type': 'text/plain'})
+    application = create_app(model=Model(), sandbox=Sandbox(), state_dir=tmp_path, bootstrap=bootstrap,
+                             operator_token=OPERATOR, schedule=False, search=search)
+    with TestClient(application) as client:
+        _, lead, others, _ = setup_team(client)
+        async def execute(session, name, args):
+            return await application.state.workspace.execute(session, name, json.dumps(args))
+        call = lambda session, name, args: client.portal.call(execute, session, name, args)
+        sid = lead['session_id']
+        search_id = call(sid, 'search_web', {'query': 'long'})['result']['search_id']
+        invalid = call(sid, 'read_source', {'search_id': search_id, 'result_id': 1, 'start_char': len(body)})
+        assert not invalid['ok'] and invalid['code'] == 'source_range_unavailable'
+        assert client.portal.call(lambda: application.state.workspace.db.execute(
+            'SELECT count(*) FROM workspace_sources').fetchone()[0]) == 0
+        first = call(sid, 'read_source', {'search_id': search_id, 'result_id': 1})['result']
+        source_id = first['source_id']
+        assert first['text'] == body[:40_000] and first['text_range']['total_chars'] == len(body)
+        assert '40000' in first['next_action']
+        second = call(sid, 'get_source', {'source_id': source_id, 'start_char': 40_000})['result']
+        tail = call(sid, 'get_source', {'source_id': source_id, 'start_char': 80_000})['result']
+        assert second['text'] == body[40_000:80_000] and tail['text'] == 'tail'
+        end = call(sid, 'get_source', {'source_id': source_id, 'start_char': len(body)})
+        assert not end['ok'] and end['code'] == 'source_range_unavailable'
+        assert not call(others[0]['session_id'], 'get_source', {'source_id': source_id})['ok']
+        # Existing records retain their old truncated flag and cannot provide discarded text.
+        def mark_legacy():
+            db = application.state.workspace.db
+            row = db.execute('SELECT data FROM workspace_sources WHERE source_id = ?', (source_id,)).fetchone()
+            record = json.loads(row['data'])
+            record.update(text=body[:40_000], truncated=True)
+            with db:
+                db.execute('UPDATE workspace_sources SET data = ? WHERE source_id = ?', (json.dumps(record), source_id))
+        client.portal.call(mark_legacy)
+        legacy = call(sid, 'get_source', {'source_id': source_id})['result']
+        assert legacy['truncated'] and 'incomplete' in legacy['next_action']
+        end = call(sid, 'get_source', {'source_id': source_id, 'start_char': 40_000})
+        assert not end['ok'] and 'incomplete' in end['next_action']
+
+
+def test_html_table_rows_and_long_text_are_retained(monkeypatch):
+    import collaboration_runtime.source_fetch as fetch
+    body = ('<p>' + 'x' * 50_000 + '</p><table><tr><th>Year</th><th>Rate</th></tr>'
+            '<tr><td rowspan="2">2024</td><td>10%</td></tr><tr><td>11%</td></tr></table>').encode()
+    class Response:
+        status = 200
+        def getheader(self, name, default=None): return 'text/html'
+        def read(self, limit): return body[:limit]
+    class Connection:
+        def __init__(self, *args): pass
+        def request(self, *args, **kwargs): pass
+        def getresponse(self): return Response()
+        def close(self): pass
+    monkeypatch.setattr(fetch.socket, 'getaddrinfo', lambda *a, **kw: [(None, None, None, None, ('8.8.8.8', 443))])
+    monkeypatch.setattr(fetch, 'PinnedHTTPS', Connection)
+    result = fetch_public_source('https://public.example/table')
+    assert not result['truncated'] and len(result['text']) > 50_000
+    assert 'Year | Rate\n[HTML rowspan=2] 2024 | 10%\n11%' in result['text']
+    assert 'generated structure' in result['text_format']
+
+
+def test_cached_source_retains_long_text():
+    url = 'https://public.example/paper'
+    body = 'z' * 60_000
+    search = SearchClient(exa_api_key='test', transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+        'results': [{'url': url, 'text': body}],
+        'statuses': [{'id': url, 'status': 'success', 'source': 'cached'}],
+    })))
+    async def run():
+        try:
+            return await search.cached_contents(url)
+        finally:
+            await search.aclose()
+    result = asyncio.run(run())
+    assert result['text'] == body and not result['truncated']
+    assert result['content_origin'] == 'cached'
+
+
+def test_pdf_retains_more_than_one_response_page():
+    import io
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+    from collaboration_runtime.source_fetch import extract_pdf
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+    font = DictionaryObject({NameObject('/Type'): NameObject('/Font'), NameObject('/Subtype'): NameObject('/Type1'), NameObject('/BaseFont'): NameObject('/Helvetica')})
+    page[NameObject('/Resources')] = DictionaryObject({NameObject('/Font'): DictionaryObject({NameObject('/F1'): writer._add_object(font)})})
+    stream = DecodedStreamObject()
+    stream.set_data(b'BT /F1 12 Tf 10 100 Td (' + b'x' * 50_000 + b') Tj ET')
+    page[NameObject('/Contents')] = writer._add_object(stream)
+    out = io.BytesIO()
+    writer.write(out)
+    text, truncated = extract_pdf(out.getvalue())
+    assert len(text) >= 50_000 and not truncated
+
+
+def test_html_ordinary_text_and_hidden_elements():
+    from collaboration_runtime.source_fetch import TextParser
+    parser = TextParser()
+    parser.feed('<p>Alpha <b>bold</b></p><script>hidden</script><p>Beta</p>')
+    assert '\n'.join(parser.parts) == 'Alpha\nbold\nBeta'
+
+
+def test_html_nested_tables_implicit_closing_and_literal_markers():
+    from collaboration_runtime.source_fetch import TextParser
+    parser = TextParser()
+    parser.feed('<table><tr><td>outer<table><tr><td>inner A<td>inner B'
+                '</table>after<td>[HTML rowspan=2] | literal<tr><td>last')
+    text = parser.finish()
+    assert ('outer [HTML nested table] inner A | inner B [HTML end nested table] after | '
+            r'\[HTML rowspan=2\] \| literal' '\nlast') == text
+
+
+def test_html_table_nesting_limit_is_explicit():
+    import pytest
+    from collaboration_runtime.search import SearchError
+    from collaboration_runtime.source_fetch import TextParser
+    with pytest.raises(SearchError, match='nesting exceeds'):
+        TextParser().feed('<table>' * 65)

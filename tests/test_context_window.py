@@ -73,15 +73,33 @@ def test_latest_tool_group_survives_large_output_and_arguments():
 def test_compaction_preserves_exact_pending_review_versions():
     submission = {"id": "submission", "task_id": "task", "task_revision": 2,
                   "versions": [{"version_id": "fixed-first"}, {"version_id": "fixed-second"}]}
+    packet = {"criteria": [{"number": 1, "requirement": "check it"}],
+              "versions": [{"version_id": "fixed-first"}],
+              "previous_return": {"recheck_items": ["check date"],
+                                  "version_changes": [{"previous_version_id": "old", "current_version_id": "fixed-first"}]}}
     delivery = {"role": "user", "content": json.dumps({
         "message": {"text": "Please review"},
         "delivery": {"purpose": "task.submitted"},
-        "review_request": {"submission": {**submission, "evidence": ["x" * 3000]}},
+        "review_request": {"submission": {**submission, "evidence": ["x" * 3000]}, "packet": packet},
     })}
     messages = bounded_messages({"role": "system", "content": "instructions"}, [], [delivery], 2400,
                                 {"goal_id": "goal"})
     assert len(messages) == 3 and size(messages) <= 2400
     assert json.loads(messages[-1]["content"])["review_request"]["submission"] == submission
+    assert json.loads(messages[-1]["content"])["review_request"]["packet"] == packet
+
+
+def test_large_optional_review_packet_cannot_block_existing_review_turn():
+    submission = {"id": "submission", "task_id": "task", "task_revision": 2,
+                  "versions": [{"version_id": "fixed"}]}
+    delivery = {"role": "user", "content": json.dumps({
+        "message": {"text": "Review the submitted version"}, "delivery": {"purpose": "task.submitted"},
+        "review_request": {"submission": submission, "packet": {"criteria": ["x" * 4000]}},
+    })}
+    messages = bounded_messages({"role": "system", "content": "instructions"}, [], [delivery], 2400,
+                                {"goal_id": "goal"})
+    request = json.loads(messages[-1]["content"])["review_request"]
+    assert size(messages) <= 2400 and request == {"submission": submission}
 
 
 def test_older_artifact_exchange_keeps_precise_excerpt_and_all_receipts():
