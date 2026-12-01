@@ -293,14 +293,24 @@ class CollaborationService:
             source = self._message_for(team_id, actor, body.source_message_id)
             if source["recipient_id"] and OPERATOR_ID not in {source["sender_id"], source["recipient_id"]}:
                 raise CollaborationForbidden("The user cannot read this private work message")
+            work_id = work_message_id or source["id"]
+            if work_id != source["id"]:
+                context = self.delegation.execution_context(work_id, actor) if self.delegation else None
+                task = (context or {}).get("task") or {}
+                if (not (context or {}).get("review_request") or task.get("source_message_id") != source["id"]
+                        or source["kind"] != "assignment" or source["sender_id"] != OPERATOR_ID):
+                    raise CollaborationInvalid("The question must reference the current review's original assignment")
+                self._message_for(team_id, Principal(OPERATOR_ID), source["id"])
             work = self.db.execute("""
                 SELECT event_id, purpose FROM message_deliveries
                 WHERE message_id = ? AND session_id = ? AND status IN ('pending', 'running', 'blocked')
-            """, (source["id"], actor.session_id)).fetchone()
+            """, (work_id, actor.session_id)).fetchone()
             if work is None:
                 raise CollaborationInvalid("The clarification must reference work delivered to this session")
+            if work_id != source["id"] and work["purpose"] != "task.submitted":
+                raise CollaborationInvalid("The question must reference the current review delivery")
 
-            recipient = OPERATOR_ID if body.private or source["recipient_id"] else None
+            recipient = OPERATOR_ID if work_id != source["id"] or body.private or source["recipient_id"] else None
             posted = self._create_message(team_id, actor, recipient=recipient, text=body.text,
                                           kind="question", mentions=[], reply_to=source["id"])
             question_id = posted["message_id"]
@@ -565,7 +575,6 @@ class CollaborationService:
                     ELSE message.reply_to END
                 JOIN message_deliveries work ON work.event_id = q.work_event_id
                     AND work.session_id = q.session_id AND work.purpose = q.work_purpose
-                    AND work.message_id = q.source_message_id
                 WHERE message.id = :message_id AND work.event_id < :event_id AND q.answer_message_id IS NOT NULL
                     AND (:purpose = 'clarification.correction'
                          OR (q.answer_message_id = message.id AND work.session_id = :session_id))
@@ -597,6 +606,17 @@ class CollaborationService:
             payload["source_message"] = self.get_message(actor.team_id, actor, delivery["source_message_id"])
             payload["answers"] = [self.get_message(actor.team_id, actor, answer_id)
                                   for answer_id in delivery["answer_message_ids"]]
+            review_work = self.db.execute("""
+                SELECT work.message_id FROM human_questions q
+                JOIN message_deliveries work ON work.event_id=q.work_event_id
+                    AND work.session_id=q.session_id AND work.purpose=q.work_purpose
+                WHERE q.answer_message_id=? AND q.session_id=? AND q.work_purpose='task.submitted'
+            """, (delivery["message_id"], actor.session_id)).fetchone()
+            if review_work and self.delegation is not None:
+                context = self.delegation.execution_context(review_work["message_id"], actor) or {}
+                if context.get("review_request"):
+                    payload.update(context)
+                    payload["review_delivery_message_id"] = review_work["message_id"]
         elif delivery["purpose"] == "message.correction":
             payload["source_message"] = self.get_message(actor.team_id, actor, message["reply_to"])
         if self.delegation is not None:
@@ -849,9 +869,7 @@ class CollaborationService:
             elif name == "get_message":
                 result = self.get_message(actor.team_id, actor, args.message_id)
             elif name == "ask_human":
-                if work_message_id is not None and args.source_message_id != work_message_id:
-                    raise CollaborationInvalid("Reference the active delivery's message ID when asking a question")
-                result = self.ask_human(actor.team_id, actor, args)
+                result = self.ask_human(actor.team_id, actor, args, work_message_id=work_message_id)
             else:
                 result = self.participants(self.team(actor.team_id, actor))
             return {"ok": True, "result": result}

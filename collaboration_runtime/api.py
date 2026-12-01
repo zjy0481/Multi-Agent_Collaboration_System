@@ -645,14 +645,24 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
                 raise HTTPException(status_code=409, detail="Turn cannot be retried in its current state")
             checkpoint = runtime.journal.checkpoint(turn_id)
             step_limited = row['error'] == 'Turn exceeded its model step limit'
+            review_incomplete = row['error'] == 'Review ended without a formal decision'
             failure = db.execute("SELECT payload FROM events WHERE turn_id = ? AND type = ? ORDER BY rowid DESC LIMIT 1",
-                                 (turn_id, 'model.step_limit' if step_limited else 'model.failed')).fetchone()
-            if failure is None or (not step_limited and not json.loads(failure['payload']).get('transient')):
+                                 (turn_id, 'model.step_limit' if step_limited else
+                                  'review.incomplete' if review_incomplete else 'model.failed')).fetchone()
+            if failure is None or (not step_limited and not review_incomplete and not json.loads(failure['payload']).get('transient')):
                 raise HTTPException(status_code=409, detail="Turn has no retryable model failure")
             if checkpoint is None or json.loads(failure['payload']).get('generation') != checkpoint['generation']:
                 raise HTTPException(status_code=409, detail="Latest failure belongs to an earlier turn generation")
+            if review_incomplete:
+                actor = runtime.collaboration.auth.member(role)
+                payload = json.loads(checkpoint['history'][0]['content'])
+                review_message_id = payload.get('review_delivery_message_id', row['message_id'])
+                context = runtime.collaboration.delegation.execution_context(review_message_id, actor) if actor else None
+                request = (context or {}).get('review_request')
+                if not request or request['submission']['id'] != json.loads(failure['payload'])['submission_id']:
+                    raise HTTPException(status_code=409, detail="Review request is no longer current")
             extra_steps = 0
-            if step_limited:
+            if step_limited or review_incomplete:
                 granted = db.execute("""SELECT COALESCE(SUM(CAST(json_extract(payload, '$.extra_steps') AS INTEGER)), 0)
                                         FROM events WHERE turn_id = ? AND type = 'model.retry_requested'""",
                                      (turn_id,)).fetchone()[0]

@@ -100,7 +100,8 @@ REPLAYABLE_TOOLS = {
 
 DELIVERY_PROMPT = (
     "\n\nThe host provides an authenticated delivery as JSON in the current input. "
-    "Work on the current delivery and its goal_id. Use message.id as the source for ask_human. "
+    "Work on the current delivery and its goal_id. Use message.id as the source for ask_human, "
+    "except that a review_request may reference task.source_message_id when that assignment is visible to you. "
     "On a new user assignment the Lead should register_goal with that message ID before delegating. "
     "Agree on the smallest complete deliverable and shared acceptance checks. Start independent work "
     "in parallel when the inputs allow it; state exact input versions, output names, and who reviews. "
@@ -730,6 +731,16 @@ class Runtime:
             """, (turn.id,)).fetchone()
             overflowed = bool(previous_decision and previous_decision[0])
             step_budget = min(self.max_steps, CANDIDATE_STEPS) if candidate else self.max_steps + extra_steps
+            # A crash after persisting the reminder must not consume its one response.
+            if (current and current[-1].get("role") == "user" and self.db.execute(
+                    "SELECT 1 FROM events WHERE turn_id=? AND type='review.reminded'", (turn.id,),
+            ).fetchone()):
+                try:
+                    reminder_pending = json.loads(current[-1]["content"]).get("type") == "review_decision_required"
+                except (ValueError, TypeError, AttributeError):
+                    reminder_pending = False
+                if reminder_pending:
+                    step_budget = max(step_budget, step + 1)
             while phase == "tools" or step < step_budget:
                 self._check_generation(turn)
                 check_scope()
@@ -856,6 +867,29 @@ class Runtime:
                     self._advance(turn, step, phase, current)
                     if not count and not self.journal.checkpoint(turn.id)["pending"]:
                         reply = assistant.get("content")
+                        if scheduled and payload.get("review_request") and member is not None:
+                            review_message_id = payload.get("review_delivery_message_id", message["id"])
+                            context = self.collaboration.delegation.execution_context(review_message_id, member) or {}
+                            request = context.get("review_request")
+                            original = payload["review_request"]["submission"]["id"]
+                            if (request and request["submission"]["id"] == original
+                                    and self.collaboration.goal_lifecycle.scope_is_open(goal_id)):
+                                reminded = self.db.execute(
+                                    "SELECT 1 FROM events WHERE turn_id=? AND type='review.reminded'", (turn.id,),
+                                ).fetchone()
+                                if not reminded:
+                                    reminder = {"type": "review_decision_required", "task_id": request["submission"]["task_id"],
+                                                "submission_id": original, "instruction": request["instruction"]}
+                                    current.append({"role": "user", "content": json.dumps(reminder, ensure_ascii=False)})
+                                    self._event(turn.id, "review.reminded", submission_id=original)
+                                    self._advance(turn, step, "model", current)
+                                    step_budget = max(step_budget, step + 1)
+                                    continue
+                                error = "Review ended without a formal decision"
+                                self._event(turn.id, "review.incomplete", generation=turn.generation, submission_id=original)
+                                self._write_finish(turn.id, "failed", error=error, history=current)
+                                self._notify_failed_formal_delivery(turn.id, role)
+                                return
                         if not reply or not reply.strip():
                             raise ModelError("Model returned no reply and no tool calls")
                         self._write_finish(turn.id, "completed", reply=reply, history=current)
@@ -902,6 +936,8 @@ class Runtime:
                     error = ("Send-for-review request ended before submission. Check the draft and validation evidence."
                              if candidate else "Turn exceeded its model step limit")
                     self._write_finish(turn.id, "recoverable" if auto else "failed", error=error)
+                    if not auto and payload.get("review_request"):
+                        self._notify_failed_formal_delivery(turn.id, role)
         except StaleTurn:
             return
         except UnknownToolOutcome as exc:
@@ -943,14 +979,19 @@ class Runtime:
                 self.active.pop(role)
 
     def _notify_failed_formal_delivery(self, turn_id, role):
-        """Tell the people who can act when transient failures strand current work."""
+        """Notify people who can recover a current formal delivery."""
         if self.collaboration is None or self.db.execute(
             "SELECT 1 FROM events WHERE turn_id=? AND type='model.delivery_notified'", (turn_id,),
         ).fetchone():
             return
         delivery = self.db.execute("""
-            SELECT d.purpose, d.message_id FROM scheduled_turns s JOIN message_deliveries d
+            SELECT t.error, COALESCE(work.purpose, d.purpose) AS purpose,
+                   COALESCE(work.message_id, d.message_id) AS message_id FROM scheduled_turns s JOIN message_deliveries d
             USING(event_id, session_id, purpose)
+            LEFT JOIN human_questions q ON d.purpose='clarification.resume' AND q.answer_message_id=d.message_id
+                AND q.session_id=d.session_id AND q.work_purpose='task.submitted'
+            LEFT JOIN message_deliveries work ON work.event_id=q.work_event_id
+                AND work.session_id=q.session_id AND work.purpose=q.work_purpose
             JOIN turns t ON t.id=s.turn_id WHERE s.turn_id=? AND t.status='failed'
         """, (turn_id,)).fetchone()
         if not delivery or delivery["purpose"] not in (*OWNER_DELIVERIES, "task.submitted"):
@@ -981,7 +1022,9 @@ class Runtime:
         event_type = "task.model_unavailable"
         event_id = delegation.results._event(task, state, event_type)
         team = self.collaboration.teams.get(actor.team_id)
-        text = (f"平台执行通知：{activity}的模型请求重试已耗尽。已保存检查点。"
+        reason = {"Review ended without a formal decision": "缺少 review_result 正式决定",
+                  "Turn exceeded its model step limit": "已用尽本回合的步骤预算"}.get(delivery["error"], "模型请求重试已耗尽")
+        text = (f"平台执行通知：{activity}未能完成（{reason}）。已保存检查点。"
                 "请协调操作者续跑，或按现有委托流程调整安排。")
         recipients = {team["lead_member_id"], task["dispatcher_id"]} - {actor.id}
         for row in team["members"]:
