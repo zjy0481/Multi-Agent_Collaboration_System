@@ -613,10 +613,10 @@ class CollaborationService:
                 WHERE q.answer_message_id=? AND q.session_id=? AND q.work_purpose='task.submitted'
             """, (delivery["message_id"], actor.session_id)).fetchone()
             if review_work and self.delegation is not None:
+                payload["review_delivery_message_id"] = review_work["message_id"]
                 context = self.delegation.execution_context(review_work["message_id"], actor) or {}
                 if context.get("review_request"):
                     payload.update(context)
-                    payload["review_delivery_message_id"] = review_work["message_id"]
         elif delivery["purpose"] == "message.correction":
             payload["source_message"] = self.get_message(actor.team_id, actor, message["reply_to"])
         if self.delegation is not None:

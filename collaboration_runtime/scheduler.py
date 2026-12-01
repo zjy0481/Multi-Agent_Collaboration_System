@@ -203,7 +203,8 @@ class DeliveryScheduler:
                         turn_id = delivery['turn_id']
                     else:
                         payload = self.collaboration.execution_input(delivery, principal)
-                        review_notice = delivery['purpose'] == 'task.submitted' and not payload.get('review_request')
+                        review_delivery = delivery['purpose'] == 'task.submitted' or 'review_delivery_message_id' in payload
+                        review_notice = review_delivery and not payload.get('review_request')
                         stale_return = delivery['purpose'] == 'task.returned' and not payload.get('current_return')
                         stale_assignment = False
                         if delivery['purpose'] in ('task.assigned', 'task.updated', 'task.ready'):
