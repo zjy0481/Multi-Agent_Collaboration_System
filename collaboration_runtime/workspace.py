@@ -122,8 +122,8 @@ TOOLS = {
     "get_search_result": (SearchResultArgs, "Retrieve a search record made by this execution session."),
     "read_source": (SourceArgs, "Record evidence from your own search result using its full search_id and either result_id (1-based) or exact URL. An exact URL alone can match your latest search containing it. "
                     "Supports accessible HTML, text and text-based PDFs. If a site rejects access, use a different "
-                    "public result. Search excerpts are leads. max_chars limits the returned excerpt."),
-    "get_source": (SourceRecordArgs, "Retrieve your recorded source text and provenance. To share citation evidence, write the relevant source text and provenance into a file, publish_artifact to named reviewer sessions, and send them its version_id. Use max_chars and start_char for an excerpt."),
+                    "public result. Search excerpts are leads. Responses contain at most 40,000 characters; use get_source with start_char to continue."),
+    "get_source": (SourceRecordArgs, "Retrieve your recorded source text and provenance. Responses contain at most 40,000 characters; use start_char and max_chars to page through retained text. To share citation evidence, publish the relevant text and provenance as an authorized artifact."),
 }
 
 
@@ -136,6 +136,27 @@ def _text_window(record, field, args):
     return {**record, field: value[start:end], "text_range": {
         "start_char": start, "end_char": end, "total_chars": len(value),
     }}
+
+
+def _source_window(record, args):
+    value = record['text']
+    if args.start_char >= len(value) and args.start_char > 0:
+        action = ('The stored source is incomplete. Try an accessible alternative source or mark the evidence gap.'
+                  if record.get('truncated') else 'Choose a start_char smaller than the stored text length.')
+        raise SourceReadError('source_range_unavailable', 'No retained source text at this offset', action)
+    end = min(args.start_char + (args.max_chars or 40_000), len(value))
+    result = dict(record)
+    if args.start_char or args.max_chars is not None or end < len(value):
+        result['text'] = value[args.start_char:end]
+        result['text_range'] = {'start_char': args.start_char, 'end_char': end, 'total_chars': len(value)}
+    if end < len(value):
+        result['next_action'] = f"Call get_source with source_id {record['source_id']} and start_char {end} to continue."
+        if record.get('truncated'):
+            result['next_action'] += ' The stored source is incomplete; after reading it, use an accessible alternative source or mark the evidence gap.'
+    elif record.get('truncated'):
+        result['next_action'] = ('The stored source is incomplete because an extraction limit was reached. '
+                                 'Try an accessible alternative source or mark the evidence gap.')
+    return result
 
 
 class WorkspaceService:
@@ -472,10 +493,11 @@ class WorkspaceService:
             result.update(source_id=uuid4().hex, search_id=search_id,
                           evidence_kind='source_text',
                           retrieved_at=datetime.now(timezone.utc).isoformat())
+            window = _source_window(result, args)
             with self.db:
                 self.db.execute('INSERT INTO workspace_sources VALUES (?, ?, ?, ?, ?)',
                     (result['source_id'], actor.team_id, actor.session_id, actor.scope_id, json.dumps(result, ensure_ascii=False)))
-            return _text_window(result, "text", args)
+            return window
         row = self.db.execute('SELECT data FROM workspace_sources WHERE source_id = ? AND team_id = ? AND session_id = ? AND scope_id IS ?',
                               (args.source_id, actor.team_id, actor.session_id, actor.scope_id)).fetchone()
         if row is None:
@@ -486,7 +508,7 @@ class WorkspaceService:
             )
         source = json.loads(row['data'])
         source.setdefault('evidence_kind', 'source_text')
-        return _text_window(source, "text", args)
+        return _source_window(source, args)
 
     async def _search(self, actor: Actor, query: str, limit: int):
         if self.search is None:
