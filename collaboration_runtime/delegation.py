@@ -730,12 +730,15 @@ class DelegationService:
             "status": "waiting_dependencies" if terms["dependency_ids"] else "ready",
             "readers": sorted(self._parties(record["dispatcher_id"], terms) | {lead}),
         }
+        dependency_before = self.results.dependency_snapshot(current) if not initial else {}
         if initial:
             self.db.execute("INSERT INTO delegation_tasks VALUES (?, ?, ?, ?)",
                             (task_id, team_id, record["goal_id"], revision))
         else:
             self.db.execute("UPDATE delegation_tasks SET revision = ? WHERE id = ?", (revision, task_id))
         self.db.execute("INSERT INTO delegation_revisions VALUES (?, ?, ?)", (task_id, revision, json.dumps(task)))
+        if not initial:
+            self.results.notify_dependency_changes(task, dependency_before, actor, members)
         if terms["dependency_ids"] and self.results.status(task) == "ready":
             self.results.mark_ready_notice(task)
         event_type = "task.assigned" if initial else "task.updated"

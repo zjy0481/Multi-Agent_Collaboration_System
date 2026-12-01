@@ -337,7 +337,7 @@ class TaskResults:
         except (ArtifactError, TeamNotFound):
             return None
 
-    def _notify(self, task, actor, members, recipients, event_id, kind, text):
+    def _notify(self, task, actor, members, recipients, event_id, kind, text, *, active_recipients=None):
         messages = []
         team_id = task["team_id"]
         for recipient_id in dict.fromkeys(recipients):
@@ -348,6 +348,8 @@ class TaskResults:
             messages.append(self.delegation._notify(
                 team_id, actor, event_id, recipient=recipient_id, targets=[members[recipient_id].session_id],
                 text=text, mentions=[], purpose=kind,
+                completed_targets=([members[recipient_id].session_id]
+                                   if active_recipients is not None and recipient_id not in active_recipients else ()),
             ))
         return messages
 
@@ -357,17 +359,66 @@ class TaskResults:
             record["result_reference"] = reference
         return self.delegation._emit(task["team_id"], kind, record)
 
+    def dependency_snapshot(self, task, retired=()):
+        """Capture dependent state before a change, including transitive dependents."""
+        rows = self.db.execute(
+            "SELECT r.data FROM delegation_tasks t JOIN delegation_revisions r "
+            "ON r.task_id=t.id AND r.revision=t.revision WHERE t.team_id=? AND t.goal_id=? ORDER BY t.rowid",
+            (task["team_id"], task["goal_id"])).fetchall()
+        records = {item["id"]: item for item in (json.loads(row["data"]) for row in rows)}
+        reverse = {}
+        seeds = {task["id"]}
+        for other in records.values():
+            for source in other["terms"]["dependency_ids"]:
+                reverse.setdefault(source, set()).add(other["id"])
+            if set(retired).intersection(other["terms"]["input_version_ids"]):
+                seeds.add(other["id"])
+        pending, affected = list(seeds), seeds - {task["id"]}
+        while pending:
+            for child in reverse.get(pending.pop(), ()):
+                if child not in affected and child != task["id"]:
+                    affected.add(child)
+                    pending.append(child)
+        result = {}
+        for task_id in records.keys() & affected:
+            other = records[task_id]
+            result[task_id] = (self.status(other), self._owner_outputs(other))
+        return result
+
+    def notify_dependency_changes(self, task, before, actor, members):
+        for task_id, (old_status, old_outputs) in before.items():
+            downstream = self.delegation._task(task["team_id"], task_id)
+            latest = self._latest(task_id, downstream["revision"])
+            if self.status(downstream) != "needs_recheck":
+                continue
+            if old_status == "needs_recheck" and old_outputs == self._owner_outputs(downstream):
+                continue
+            event_id = self._event(downstream, "needs_recheck", "task.needs_recheck")
+            if self._stale_inputs(downstream) or (latest and latest["review"] and latest["review"]["decision"] == "approved"):
+                text = "前置任务已变化：使用 check_task_handoff 检查交接，协调修订本任务后重新提交并审查结果。"
+                active = {downstream["dispatcher_id"]}
+            elif latest is None:
+                text = "前置任务已变化：使用 check_task_handoff 检查交接，待前置任务通过后继续。"
+                active = set()
+            elif latest["review"] is None:
+                text = "前置任务已变化：使用 check_task_handoff 检查交接；审查者用 review_result 退回提交，负责人更新结果后用 submit_result 重新提交。"
+                active = {downstream["terms"]["reviewer_id"]}
+            else:
+                text = "前置任务已变化：使用 check_task_handoff 检查交接，负责人更新结果后用 submit_result 重新提交。"
+                active = {downstream["terms"]["owner_id"]} if self._dependencies_ready(downstream) else set()
+            lead = self.collaboration.teams.get(task["team_id"])["lead_member_id"]
+            recipients = [downstream["terms"]["owner_id"], downstream["terms"]["reviewer_id"],
+                          downstream["dispatcher_id"], lead]
+            recipients = [mid for mid in recipients if self.delegation._can_read(task["team_id"], members[mid], downstream)]
+            sender = actor if self.delegation._can_read(task["team_id"], actor, downstream) else members[downstream["dispatcher_id"]]
+            self._notify(downstream, sender, members, recipients, event_id, "task.needs_recheck", text,
+                         active_recipients=active)
+
     def _invalidate(self, task, retired):
         if not retired:
             return
         for version_id in sorted(retired):
             self.db.execute("INSERT OR IGNORE INTO task_superseded_versions VALUES (?, ?)", (task["id"], version_id))
-        rows = self.db.execute("SELECT id FROM delegation_tasks WHERE team_id = ? AND goal_id = ? AND id <> ? ORDER BY rowid",
-                               (task["team_id"], task["goal_id"], task["id"]))
-        for row in rows:
-            downstream = self.delegation._task(task["team_id"], row["id"])
-            if retired.intersection(downstream["terms"]["input_version_ids"]):
-                self._event(downstream, "needs_recheck", "task.needs_recheck")
 
     def _versions(self, team_id, actor, reviewer, version_ids):
         versions = []
@@ -456,6 +507,7 @@ class TaskResults:
                     publish_preview(version_id)
             except ArtifactError as exc:
                 raise CollaborationInvalid(str(exc)) from exc
+        dependency_before = self.dependency_snapshot(task, previous_ids - new_ids) if previous_ids - new_ids else {}
         event_id = self._event(task, "pending_review", kind, submission_id=submission_id)
         record["event_id"] = event_id
         self.db.execute("INSERT INTO task_submissions VALUES (?, ?, ?, ?)",
@@ -466,6 +518,7 @@ class TaskResults:
         notifications = self._notify(task, actor, members, (reviewer_id, lead, task["dispatcher_id"]),
                                      event_id, kind, "任务结果已提交")
         self._invalidate(task, previous_ids - new_ids)
+        self.notify_dependency_changes(task, dependency_before, actor, members)
         receipt = {"submission_id": record["id"], "event_id": event_id, "notification_message_ids": notifications,
                    "preview_version_ids": preview_ids}
         agreement = self.collaboration.goal_lifecycle._acceptance(task["goal_id"])
@@ -491,9 +544,15 @@ class TaskResults:
             raise CollaborationInvalid("Approval requires all criteria to pass and no return instructions")
         approved = body.decision == "approved"
         if approved:
+            try:
+                for version in latest["versions"]:
+                    self.artifacts.resolve(task["team_id"], actor.session_id, version["version_id"])
+            except ArtifactError as exc:
+                raise TeamConflict("Result artifact is unavailable or damaged; return the submission and publish a new version") from exc
             conflicts = self.evidence_conflicts(task, latest, actor)
             if conflicts:
                 raise TeamConflict("Evidence version mismatch: " + "; ".join(conflicts))
+        before = self.dependency_snapshot(task) if approved else {}
         kind = "task.approved" if approved else "task.returned"
         review_id = uuid4().hex
         event_id = self._event(task, "accepted" if approved else "returned", kind,
@@ -507,10 +566,9 @@ class TaskResults:
         notifications = self._notify(task, actor, members, (task["terms"]["owner_id"], lead, task["dispatcher_id"]),
                                      event_id, kind, "任务审查通过" if approved else "任务审查退回")
         if approved:
-            rows = self.db.execute("SELECT id FROM delegation_tasks WHERE team_id = ? AND goal_id = ? AND id <> ?",
-                                   (task["team_id"], task["goal_id"], task["id"])).fetchall()
-            for row in rows:
-                downstream = self.delegation._task(task["team_id"], row["id"])
+            self.notify_dependency_changes(task, before, actor, members)
+            for downstream_id in before:
+                downstream = self.delegation._task(task["team_id"], downstream_id)
                 if (task["id"] not in downstream["terms"]["dependency_ids"]
                         or self._latest(downstream["id"], downstream["revision"]) is not None
                         or self.status(downstream) != "ready"):

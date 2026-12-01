@@ -48,6 +48,26 @@ async def current_acceptance(client, base, reader, goal, task_id):
     return client.app.state.delegation.results.current_acceptance(base.rsplit('/', 1)[-1], actor, goal, task_id)
 
 
+def test_approval_rejects_damaged_result_and_can_return_it(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, lead, others, tokens, goal = context(client)
+        owner, reviewer = others[:2]
+        lid, oid, rid = [m['member_id'] for m in (lead, owner, reviewer)]
+        task = register(client, base, lid, tokens, goal, terms(oid, rid))
+        endpoint = f'{base}/tasks/{task}'
+        version = publish(client, base, owner, [lead, reviewer], b'original')
+        submitted = ok(submit(client, endpoint, tokens[oid], submission(version)))
+        (tmp_path / 'team-artifacts' / version['version_id'] / 'artifact').write_bytes(b'damaged')
+        rejected = review(client, endpoint, tokens[rid], submitted['submission_id'], decision())
+        assert rejected.status_code == 409 and 'damaged' in rejected.json()['detail']
+        assert ok(client.get(endpoint, headers=auth(tokens[rid])))['status'] == 'pending_review'
+        ok(review(client, endpoint, tokens[rid], submitted['submission_id'], decision('returned')))
+        replacement = publish(client, base, owner, [lead, reviewer], b'replacement', version['artifact_id'])
+        fresh = ok(submit(client, endpoint, tokens[oid], submission(replacement)))
+        ok(review(client, endpoint, tokens[rid], fresh['submission_id'], decision()))
+        assert client.portal.call(current_acceptance, client, base, reviewer, goal, task)
+
+
 def test_return_resubmit_and_invalidate_only_pinned_input(tmp_path):
     with TestClient(app(tmp_path)) as client:
         base, lead, others, tokens, goal = context(client)
