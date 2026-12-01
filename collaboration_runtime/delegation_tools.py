@@ -37,7 +37,7 @@ class ReadTaskTool(Command):
 class CheckTaskHandoffTool(Command):
     upstream_task_id: ObjectId
     member_ids: Annotated[list[ObjectId], Field(max_length=100)] = Field(default_factory=list,
-        description="Formal member IDs of intended downstream parties; the caller is always checked too.")
+        description="Formal member IDs of intended downstream parties; the caller is always checked too. If you only have an output grant, omit this field to check yourself; ask the dispatcher to check other members.")
     input_version_ids: Annotated[list[ObjectId], Field(max_length=100)] = Field(default_factory=list,
         description="Optional exact published input versions to check for sharing with all intended parties.")
 
@@ -166,9 +166,15 @@ class DelegationTools:
             else:
                 status = 404
             result = {"ok": False, "error": str(exc), "status": status}
+            if (name == "get_proposal" or name in COMMAND_TYPES) and isinstance(exc, TeamNotFound):
+                result["next_action"] = ("Use list_delegation to find proposals visible to you. Copy the full ID "
+                                         "and current version from its receipt, or ask the Lead which proposal to handle.")
             if name == "get_task" and isinstance(exc, TeamNotFound):
                 result["next_action"] = ("Use list_delegation to find visible tasks, or ask the Lead for an authorized output handoff. "
                                          "Repeating the same input will not help.")
+            if name == "check_task_handoff" and isinstance(exc, TeamNotFound):
+                result["next_action"] = ("The task may be unavailable to you. If you have only an output grant, "
+                                         "omit member_ids to check yourself; ask the dispatcher to check other members.")
             if hasattr(exc, "details"):
                 result["details"] = exc.details
             return result

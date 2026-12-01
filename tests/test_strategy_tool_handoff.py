@@ -4,6 +4,7 @@ import json
 from fastapi.testclient import TestClient
 
 from collaboration_runtime.api import create_app
+from collaboration_runtime.artifacts import ArtifactError
 from collaboration_runtime.teams import LeadDecision
 from test_collaboration import Model, OPERATOR, ROOT, auth, send
 from test_delegation import key, ok, terms
@@ -75,7 +76,11 @@ def exercise_strategy_handoff(state_dir, *, run_docker=False, check_with_model=N
         assert input_check["missing_link_access"] == []
         assert input_check["missing_input_access"] == {writer: [limited_preview["version_id"]]}
         assert invoke(downstream, "read_artifact", workspace=True, version_id=limited_preview["version_id"])["ok"] is False
-        assert invoke(downstream, "check_task_handoff", upstream_task_id=upstream, member_ids=[risk])["status"] == 404
+        denied = invoke(downstream, "check_task_handoff", upstream_task_id=upstream, member_ids=[risk])
+        absent = invoke(downstream, "check_task_handoff", upstream_task_id=key(), member_ids=[risk])
+        assert denied == absent and denied["status"] == 404 and denied["error"] == "Task not found"
+        assert "omit member_ids" in denied["next_action"] and "dispatcher" in denied["next_action"]
+        assert use(downstream, "check_task_handoff", upstream_task_id=upstream)["state"] == "waiting_approval"
 
         v1 = publish(author, path, [lead, reviewer, downstream], artifact_id=limited_preview["artifact_id"])
         handoff = use(lead, "check_task_handoff", upstream_task_id=upstream, member_ids=[writer],
@@ -92,7 +97,57 @@ def exercise_strategy_handoff(state_dir, *, run_docker=False, check_with_model=N
         early = submit(downstream, downstream_task, 1, draft["version_id"], evidence_versions={upstream: [v1["version_id"]]})
         assert early["status"] == 409 and "check_task_handoff" in early["error"]
 
-        first = submit(author, upstream, 2, v1["version_id"])["result"]
+        # Explicit preview selection is atomic with submission and does not expose other files.
+        use(author, "create_file", workspace=True, path="private.md", content="Private evidence")
+        private = publish(author, "private.md", [lead, reviewer])
+        use(reviewer, "create_file", workspace=True, path="foreign.md", content="Reviewer-authored")
+        foreign = publish(reviewer, "foreign.md", [lead, author])
+        preview_url = f"/v1/artifacts/{v1['artifact_id']}/versions/{v1['version']}"
+        assert client.get(preview_url, headers=auth(OPERATOR)).status_code == 404
+        base_args = {"task_id": upstream, "expected_revision": 2,
+                     "version_ids": [v1["version_id"], private["version_id"]],
+                     "evidence": ["Checked the saved document"]}
+        bad_subset = invoke(author, "submit_result", request_id=key(), **base_args,
+                            preview_version_ids=[foreign["version_id"]])
+        assert bad_subset["status"] == 422
+        foreign_args = {**base_args, "version_ids": [v1["version_id"], foreign["version_id"]]}
+        denied = invoke(author, "submit_result", request_id=key(), **foreign_args,
+                        preview_version_ids=[v1["version_id"], foreign["version_id"]])
+        assert denied["status"] == 422
+        lifecycle = application.state.goal_lifecycle
+        original_publisher = lifecycle.operator_preview_publisher
+        def fail_after_first(*args):
+            publish_preview, already_shared = original_publisher(*args)
+            calls = 0
+            def publish_then_fail(version_id):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise ArtifactError("simulated preview failure")
+                publish_preview(version_id)
+            return publish_then_fail, already_shared
+        lifecycle.operator_preview_publisher = fail_after_first
+        try:
+            failed = invoke(author, "submit_result", request_id=key(), **base_args,
+                            preview_version_ids=[v1["version_id"], private["version_id"]])
+        finally:
+            lifecycle.operator_preview_publisher = original_publisher
+        assert failed["status"] == 422
+        assert client.get(preview_url, headers=auth(OPERATOR)).status_code == 404
+        assert client.get(f"/v1/artifacts/{private['artifact_id']}/versions/{private['version']}",
+                          headers=auth(OPERATOR)).status_code == 404
+        assert use(author, "get_task", task_id=upstream)["result"]["submissions"] == []
+        request_id = key()
+        first = use(author, "submit_result", request_id=request_id, **base_args,
+                    preview_version_ids=[v1["version_id"]])
+        assert first["preview_version_ids"] == [v1["version_id"]]
+        assert use(author, "submit_result", request_id=request_id, **base_args,
+                   preview_version_ids=[v1["version_id"]]) == first
+        conflict = invoke(author, "submit_result", request_id=request_id, **base_args,
+                          preview_version_ids=[private["version_id"]])
+        assert conflict["status"] == 409
+        assert client.get(preview_url, headers=auth(OPERATOR)).status_code == 200
+        assert client.get(f"/v1/artifacts/{private['artifact_id']}/versions/{private['version']}", headers=auth(OPERATOR)).status_code == 404
         use(reviewer, "review_result", task_id=upstream, submission_id=first["submission_id"],
             **decision("returned", revision=2))
         use(author, "update_file", workspace=True, path=path, content="Simulated fee: 19 orders.")

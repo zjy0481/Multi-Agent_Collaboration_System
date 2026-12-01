@@ -286,6 +286,54 @@ def test_old_revision_submission_does_not_request_review_after_revision(tmp_path
         assert client.portal.call(claim_message)[0] == lead['session_id']
 
 
+def test_superseded_return_is_visible_without_scheduling_old_rework(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, lead, others, tokens, goal = context(client)
+        owner, reviewer = others[:2]
+        lead_id, owner_id, reviewer_id = [member['member_id'] for member in (lead, owner, reviewer)]
+        task_id = register(client, base, lead_id, tokens, goal, terms(owner_id, reviewer_id))
+        endpoint = f'{base}/tasks/{task_id}'
+        state = client.app.state
+        actor = client.portal.call(state.auth.member, owner['session_id'])
+        queue = DeliveryScheduler(state.runtime, state.collaboration, state.workspace)
+
+        def send_version(content):
+            artifact = publish(client, base, owner, [lead, reviewer], content)
+            return ok(submit(client, endpoint, tokens[owner_id], submission(artifact)))['submission_id']
+
+        first = send_version(b'first attempt')
+        old_return = ok(review(client, endpoint, tokens[reviewer_id], first, decision('returned')))
+        visible = {message['id'] for message in snapshot(client, base, tokens[owner_id])['messages']}
+        old_message = next(mid for mid in old_return['notification_message_ids']
+                           if mid in visible)
+        assert client.portal.call(state.delegation.execution_context, old_message, actor)['current_return']
+
+        second = send_version(b'corrected first attempt')
+        assert 'current_return' not in client.portal.call(state.delegation.execution_context, old_message, actor)
+        new_return = ok(review(client, endpoint, tokens[reviewer_id], second, decision('returned')))
+
+        def claim_returns():
+            with queue.db:
+                queue.db.execute("UPDATE message_deliveries SET status='completed' WHERE purpose <> 'task.returned' OR session_id <> ?",
+                                 (owner['session_id'],))
+            rows = queue.db.execute("""SELECT d.event_id, d.message_id, d.purpose, m.kind FROM message_deliveries d
+                JOIN team_messages m ON m.id = d.message_id
+                WHERE d.purpose='task.returned' AND d.session_id=? ORDER BY d.event_id""", (owner['session_id'],)).fetchall()
+            assert len(rows) == 2
+            assert not queue.runtime._priority_applies(actor, rows[0])
+            assert queue.runtime._priority_applies(actor, rows[1])
+            return queue._claim_one(), [tuple(row) for row in queue.db.execute("""SELECT d.message_id, d.status, s.turn_id
+                FROM message_deliveries d LEFT JOIN scheduled_turns s USING (event_id, session_id, purpose)
+                WHERE d.purpose='task.returned' AND d.session_id=? ORDER BY d.event_id""", (owner['session_id'],))]
+
+        job, rows = client.portal.call(claim_returns)
+        assert rows[0] == (old_message, 'completed', None)
+        assert rows[1][0] in new_return['notification_message_ids']
+        assert rows[1][1:] == ('running', job[1])
+        messages = {message['id'] for message in snapshot(client, base, tokens[owner_id])['messages']}
+        assert old_message in messages and messages.intersection(new_return['notification_message_ids'])
+
+
 def test_lead_as_reviewer_is_woken_once_for_submission(tmp_path):
     with TestClient(app(tmp_path)) as client:
         base, lead, others, tokens, goal = context(client)

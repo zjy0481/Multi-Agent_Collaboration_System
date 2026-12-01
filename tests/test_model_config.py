@@ -367,3 +367,87 @@ def test_compacted_tool_exchange_replays_reasoning_to_opencode():
         finally:
             await model.aclose()
     asyncio.run(check())
+
+
+def test_decision_budget_caps_retries_and_preserves_first_attempt(caplog):
+    import logging
+    from collaboration_runtime.model import ModelUnavailable
+
+    async def run():
+        calls = []
+        async def respond(request):
+            calls.append(asyncio.get_running_loop().time())
+            if len(calls) == 1:
+                await asyncio.sleep(0.08)
+                raise httpx.ReadTimeout('first attempt')
+            await asyncio.sleep(1)
+            return httpx.Response(200)
+
+        model = CourseModel('https://example.invalid', 'm', 'key', timeout=0.1, decision_timeout=0.7)
+        await model._client.aclose()
+        model._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        start = asyncio.get_running_loop().time()
+        try:
+            with pytest.raises(ModelUnavailable, match='decision timed out'):
+                await model.complete([], [])
+            elapsed = asyncio.get_running_loop().time() - start
+            assert len(calls) == 2
+            assert calls[1] - calls[0] >= 0.08
+            assert 0.65 <= elapsed < 1.5
+        finally:
+            await model.aclose()
+
+    with caplog.at_level(logging.INFO, logger='collaboration_runtime.model'):
+        asyncio.run(run())
+    records = [r for r in caplog.records if r.message == 'Course model request attempt']
+    assert [r.status for r in records] == ['timeout', 'decision_timeout']
+    assert records[-1].decision_timeout_ms == 700
+    assert records[-1].decision_remaining_ms == 0
+
+
+def test_cancelled_request_does_not_report_provider_error(caplog):
+    import logging
+
+    async def run():
+        started = asyncio.Event()
+
+        async def respond(request):
+            started.set()
+            await asyncio.Future()
+
+        model = CourseModel('https://example.invalid', 'm', 'key')
+        await model._client.aclose()
+        model._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        try:
+            request = asyncio.create_task(model.complete([], []))
+            await started.wait()
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        finally:
+            await model.aclose()
+
+    with caplog.at_level(logging.INFO, logger='collaboration_runtime.model'):
+        asyncio.run(run())
+    records = [r for r in caplog.records if r.message == 'Course model request attempt']
+    assert [(r.status, r.http_status) for r in records] == [('cancelled', None)]
+
+
+def test_decision_timeout_configuration_and_default(tmp_path, monkeypatch):
+    env_file = tmp_path / '.env'
+    env_file.write_text('COURSE_API_BASE_URL=https://example.invalid\nCOURSE_API_MODEL=m\nCOURSE_API_KEY=k\nCOURSE_API_TIMEOUT=300\nCOURSE_MODEL_DECISION_TIMEOUT=350\n', encoding='utf-8')
+    monkeypatch.delenv('COURSE_MODEL_DECISION_TIMEOUT', raising=False)
+    monkeypatch.delenv('COURSE_API_TIMEOUT', raising=False)
+    model = CourseModel.from_env(env_file)
+    assert model._decision_timeout == 350
+    asyncio.run(model.aclose())
+    monkeypatch.setenv('COURSE_MODEL_DECISION_TIMEOUT', '400')
+    model = CourseModel.from_env(env_file)
+    assert model._decision_timeout == 400
+    asyncio.run(model.aclose())
+    monkeypatch.setenv('COURSE_MODEL_DECISION_TIMEOUT', 'nan')
+    with pytest.raises(ModelError, match='COURSE_MODEL_DECISION_TIMEOUT'):
+        CourseModel.from_env(env_file)
+    model = CourseModel('https://example.invalid', 'm', 'key', timeout=300)
+    assert model._decision_timeout == 300
+    asyncio.run(model.aclose())

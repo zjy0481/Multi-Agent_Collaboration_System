@@ -36,7 +36,7 @@ class ModelError(Exception):
 
 
 class ModelUnavailable(ModelError):
-    """A transient provider failure after the request retry limit."""
+    """A transient provider failure after the retry limit or decision deadline."""
 
 
 class ModelPaused(ModelError):
@@ -88,16 +88,20 @@ def _required_settings(names, values):
 
 
 def _timeout_options(values):
-    raw = os.environ.get("COURSE_API_TIMEOUT", values.get("COURSE_API_TIMEOUT"))
-    if raw is None:
-        return {}
-    try:
-        timeout = float(raw)
-    except (TypeError, ValueError):
-        raise ModelError("COURSE_API_TIMEOUT must be a positive finite number") from None
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ModelError("COURSE_API_TIMEOUT must be a positive finite number")
-    return {"timeout": timeout}
+    options = {}
+    for name, option in (("COURSE_API_TIMEOUT", "timeout"),
+                         ("COURSE_MODEL_DECISION_TIMEOUT", "decision_timeout")):
+        raw = os.environ.get(name, values.get(name))
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ModelError(f"{name} must be a positive finite number") from None
+        if not math.isfinite(value) or value <= 0:
+            raise ModelError(f"{name} must be a positive finite number")
+        options[option] = value
+    return options
 
 
 def read_llm_config(env_file: Path | None = None) -> dict:
@@ -130,7 +134,7 @@ def _provider_config(config: dict) -> tuple[str, dict]:
 
 
 class ChatCompletionsModel:
-    def __init__(self, base_url: str, model: str, api_key: str, *, mode: str, timeout: float = 60):
+    def __init__(self, base_url: str, model: str, api_key: str, *, mode: str, timeout: float = 60, decision_timeout: float | None = None):
         self._label = PROVIDER_LABELS[mode]
         self._url = _endpoint(base_url)
         if not isinstance(model, str) or not model.strip():
@@ -139,6 +143,12 @@ class ChatCompletionsModel:
             raise ModelError(f"{self._label} key is required")
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
             raise ModelError(f"{self._label} timeout must be a positive finite number")
+        if decision_timeout is None:
+            decision_timeout = max(240, timeout)
+        if (not isinstance(decision_timeout, (int, float)) or isinstance(decision_timeout, bool)
+                or not math.isfinite(decision_timeout) or decision_timeout <= 0):
+            raise ModelError(f"{self._label} decision timeout must be a positive finite number")
+        self._decision_timeout = decision_timeout
         self._mode = mode
         self._model = model.strip()
         self.paused_reason: str | None = None
@@ -166,6 +176,7 @@ class ChatCompletionsModel:
             payload["reasoning_effort"] = "max"
         elif self._mode == "deepseek" or (self._mode == "opencode" and self._model.startswith("deepseek-")):
             payload["thinking"] = {"type": "disabled"}
+        deadline = time.monotonic() + self._decision_timeout
         for attempt in range(3):
             if self.paused_reason is not None:
                 raise ModelPaused(self.paused_reason)
@@ -174,7 +185,11 @@ class ChatCompletionsModel:
             http_status = None
             usage = {}
             try:
-                response = await self._client.post(self._url, json=payload, headers=headers)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                response = await asyncio.wait_for(
+                    self._client.post(self._url, json=payload, headers=headers), timeout=remaining)
                 http_status = response.status_code
                 status = "http_error"
                 if 200 <= response.status_code < 300:
@@ -199,6 +214,13 @@ class ChatCompletionsModel:
                     self.paused_reason = "Course model paused after provider HTTP 402"
                     raise ModelPaused(self.paused_reason)
                 retryable = response.status_code in (408, 429, 500, 502, 503, 504)
+            except asyncio.CancelledError:
+                status = "cancelled"
+                raise
+            except asyncio.TimeoutError:
+                status = "decision_timeout"
+                error = f"{self._label} model decision timed out"
+                retryable = True
             except httpx.TimeoutException:
                 status = "timeout"
                 error = f"{self._label} request timed out"
@@ -214,10 +236,19 @@ class ChatCompletionsModel:
                     "goal_id": context.get("goal_id"), "turn_id": context.get("turn_id"),
                     "attempt": attempt + 1, "duration_ms": round((time.monotonic() - started) * 1000, 2),
                     "status": status, "http_status": http_status, "usage": usage,
+                    "decision_timeout_ms": round(self._decision_timeout * 1000, 2),
+                    "decision_remaining_ms": round(max(0, deadline - time.monotonic()) * 1000, 2),
                 })
-            if not retryable or attempt == 2:
+            if not retryable or attempt == 2 or status == "decision_timeout":
                 raise (ModelUnavailable(error) if retryable else ModelError(error)) from None
             delay = 0.5 * (2 ** attempt)
+            if deadline - time.monotonic() <= delay:
+                logger.info("Course model decision budget exhausted before retry", extra={
+                    "goal_id": model_request_context.get().get("goal_id"),
+                    "turn_id": model_request_context.get().get("turn_id"),
+                    "attempt": attempt + 1, "decision_timeout_ms": round(self._decision_timeout * 1000, 2),
+                })
+                raise ModelUnavailable(f"{self._label} model decision timed out") from None
             logger.warning("Course model request retry %s after %s; waiting %.1f seconds", attempt + 1, error, delay)
             await asyncio.sleep(delay)
         try:
@@ -253,8 +284,8 @@ class ChatCompletionsModel:
 
 
 class CourseModel(ChatCompletionsModel):
-    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float = 60):
-        super().__init__(base_url, model, api_key, mode="course", timeout=timeout)
+    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float = 60, decision_timeout: float | None = None):
+        super().__init__(base_url, model, api_key, mode="course", timeout=timeout, decision_timeout=decision_timeout)
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> CourseModel:
@@ -263,8 +294,8 @@ class CourseModel(ChatCompletionsModel):
 
 
 class OpenCodeModel(ChatCompletionsModel):
-    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float = 60):
-        super().__init__(base_url, model, api_key, mode="opencode", timeout=timeout)
+    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float = 60, decision_timeout: float | None = None):
+        super().__init__(base_url, model, api_key, mode="opencode", timeout=timeout, decision_timeout=decision_timeout)
         self._standalone_session = uuid4().hex
 
     async def complete(self, messages: list[dict], tools: list[dict]) -> dict:

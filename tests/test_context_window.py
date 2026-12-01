@@ -82,3 +82,63 @@ def test_compaction_preserves_exact_pending_review_versions():
                                 {"goal_id": "goal"})
     assert len(messages) == 3 and size(messages) <= 2400
     assert json.loads(messages[-1]["content"])["review_request"]["submission"] == submission
+
+
+def test_older_artifact_exchange_keeps_precise_excerpt_and_all_receipts():
+    system = {"role": "system", "content": "review"}
+    first = {"role": "user", "content": "delivery"}
+    original = "alpha" * 3000
+    decision = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "artifact", "type": "function", "function": {"name": "read_artifact", "arguments": '{"version_id":"v2","start_char":200}'}},
+        {"id": "other", "type": "function", "function": {"name": "get_task", "arguments": "{}"}},
+    ]}
+    result = {"ok": True, "result": {"version_id": "v2", "source_path": "reports/a.md", "path": "/inputs/v2/artifact",
+              "text_range": {"start_char": 200, "end_char": 15200, "total_chars": 17000}, "content": original}}
+    artifact = {"role": "tool", "tool_call_id": "artifact", "content": json.dumps(result)}
+    other = {"role": "tool", "tool_call_id": "other", "content": '{"ok":true}'}
+    latest = tool("get_task", "latest", {"task_id": "x"})
+    latest_receipt = {"role": "tool", "tool_call_id": "latest", "content": "ok"}
+    current = [first, decision, artifact, other, latest, latest_receipt]
+    messages = bounded_messages(system, [], current, 3500, {"goal_id": "g"})
+    assert size(messages) <= 3500
+    assert [m.get("tool_call_id") for m in messages if m["role"] == "tool"] == ["artifact", "other", "latest"]
+    compact = json.loads(next(m["content"] for m in messages if m.get("tool_call_id") == "artifact"))["result"]
+    assert compact["version_id"] == "v2" and compact["source_path"] == "reports/a.md"
+    assert compact["text_range"] == result["result"]["text_range"]
+    assert compact["excerpt"] == original[:600]
+    assert compact["excerpt_range"] == {"start_char": 200, "end_char": 800}
+    assert compact["omitted_chars"] == len(original) - 600 and "content" not in compact
+    assert json.loads(artifact["content"]) == result
+
+
+def test_artifact_compaction_preserves_full_read_and_does_not_include_failed_output():
+    decision = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "ok", "type": "function", "function": {"name": "read_artifact", "arguments": '{"version_id":"v1"}'}},
+        {"id": "denied", "type": "function", "function": {"name": "read_artifact", "arguments": '{"version_id":"private"}'}},
+    ]}
+    body = "evidence" * 2000
+    good = {"role": "tool", "tool_call_id": "ok", "content": json.dumps({"ok": True, "result": {"version_id": "v1", "content": body}})}
+    denied = {"role": "tool", "tool_call_id": "denied", "content": '{"ok":false,"error":"not found"}'}
+    latest = tool("get_task", "latest", {})
+    messages = bounded_messages({"role": "system", "content": "s"}, [],
+        [{"role": "user", "content": "u"}, decision, good, denied, latest,
+         {"role": "tool", "tool_call_id": "latest", "content": "ok"}], 3000, {"g": 1})
+    result = json.loads(next(m["content"] for m in messages if m.get("tool_call_id") == "ok"))["result"]
+    assert result["text_range"] == {"start_char": 0, "end_char": len(body), "total_chars": len(body)}
+    assert next(m for m in messages if m.get("tool_call_id") == "denied") == denied
+    assert size(messages) <= 3000
+
+
+def test_artifact_group_is_omitted_atomically_if_excerpt_does_not_fit():
+    calls = [{"id": str(i), "type": "function", "function": {"name": "read_artifact", "arguments": "{}"}}
+             for i in range(4)]
+    decision = {"role": "assistant", "content": None, "tool_calls": calls}
+    receipts = [{"role": "tool", "tool_call_id": str(i), "content": json.dumps({"ok": True, "result": {
+        "version_id": str(i), "content": "z" * 5000}})} for i in range(4)]
+    latest = tool("get_task", "latest", {})
+    messages = bounded_messages({"role": "system", "content": "s"}, [],
+        [{"role": "user", "content": "u"}, decision, *receipts, latest,
+         {"role": "tool", "tool_call_id": "latest", "content": "ok"}], 1600, {"g": 1})
+    assert decision not in messages
+    assert [m.get("tool_call_id") for m in messages if m["role"] == "tool"] == ["latest"]
+    assert size(messages) <= 1600

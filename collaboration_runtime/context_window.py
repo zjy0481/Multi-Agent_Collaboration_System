@@ -46,6 +46,48 @@ def _compact_delivery(message):
     return {"role": "user", "content": json.dumps(keep, ensure_ascii=False)}
 
 
+def _compact_artifact_exchange(group):
+    """Replace successful artifact bodies with clearly marked, exact short excerpts."""
+    decision, *receipts = group
+    if decision.get("role") != "assistant":
+        return None
+    calls = {call.get("id"): call for call in decision.get("tool_calls") or []}
+    compact = [decision]
+    changed = False
+    for receipt in receipts:
+        call = calls.get(receipt.get("tool_call_id"), {})
+        if call.get("function", {}).get("name") != "read_artifact":
+            compact.append(receipt)
+            continue
+        try:
+            payload = json.loads(receipt["content"])
+            result = payload["result"]
+            content = result["content"]
+            if payload.get("ok") is not True or not isinstance(content, str) or len(content) <= 600:
+                raise ValueError
+            if not isinstance(result.get("version_id"), str):
+                raise ValueError
+            text_range = result.get("text_range")
+            if text_range is None:
+                text_range = {"start_char": 0, "end_char": len(content), "total_chars": len(content)}
+            start = text_range["start_char"]
+            if (not isinstance(start, int) or isinstance(start, bool) or start < 0
+                    or text_range["end_char"] != start + len(content)):
+                raise ValueError
+            excerpt = content[:600]
+            record = {key: result[key] for key in ("version_id", "artifact_id", "version", "source_path", "path", "sha256")
+                      if key in result}
+            record.update({"text_range": text_range, "excerpt": excerpt,
+                           "excerpt_range": {"start_char": start, "end_char": start + len(excerpt)},
+                           "omitted_chars": len(content) - len(excerpt),
+                           "hint": "Excerpt only; retrieve the authorized version and range for full evidence."})
+            compact.append({**receipt, "content": json.dumps({"ok": True, "result": record}, ensure_ascii=False)})
+            changed = True
+        except (KeyError, TypeError, ValueError):
+            compact.append(receipt)
+    return compact if changed else None
+
+
 def bounded_messages(system, history, current, budget, state):
     """History is expendable. Current input, tool pairs and later nudges stay in causal order."""
     full = [system, *history, *current]
@@ -79,6 +121,10 @@ def bounded_messages(system, history, current, budget, state):
     for i in order:
         group = groups[i]
         cost = size(group)
+        if cost > remaining and len(group) > 1 and i not in mandatory:
+            compact = _compact_artifact_exchange(group)
+            if compact is not None and size(compact) < cost:
+                group, cost = compact, size(compact)
         if cost > remaining and len(group) > 1 and i in mandatory:
             decision, *receipts = group
             compact = [decision]

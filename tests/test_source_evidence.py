@@ -12,6 +12,38 @@ from collaboration_runtime.source_fetch import SourceHTTPError, SourceReadError,
 from test_collaboration import Model, Sandbox, bootstrap, setup_team, OPERATOR
 
 
+def test_exact_url_lookup_uses_latest_own_search_only(tmp_path, monkeypatch):
+    url = 'https://public.example/paper'
+    search = SearchClient('https://search.example/search', transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={'results': [{'url': url, 'title': 'Paper'}]})))
+    fetched = []
+    def fetch(target):
+        fetched.append(target)
+        return {'url': target, 'text': 'evidence', 'content_type': 'text/plain'}
+    monkeypatch.setattr('collaboration_runtime.workspace.fetch_public_source', fetch)
+    application = create_app(model=Model(), sandbox=Sandbox(), state_dir=tmp_path, bootstrap=bootstrap,
+                             operator_token=OPERATOR, schedule=False, search=search)
+    with TestClient(application) as client:
+        _, lead, others, _ = setup_team(client)
+        async def execute(session, name, args):
+            return await application.state.workspace.execute(session, name, json.dumps(args))
+        call = lambda session, name, args: client.portal.call(execute, session, name, args)
+        first = call(lead['session_id'], 'search_web', {'query': 'first'})['result']['search_id']
+        latest = call(lead['session_id'], 'search_web', {'query': 'latest'})['result']['search_id']
+        source = call(lead['session_id'], 'read_source', {'url': url})
+        assert source['ok'] and source['result']['search_id'] == latest and fetched == [url]
+        assert call(lead['session_id'], 'read_source', {'search_id': first, 'url': url})['ok']
+        mismatch = call(lead['session_id'], 'read_source', {'search_id': first, 'url': url + '/other'})
+        assert mismatch['code'] == 'source_result_mismatch'
+        foreign = call(others[0]['session_id'], 'read_source', {'url': url})
+        missing = call(others[0]['session_id'], 'read_source', {'url': url + '/absent'})
+        assert foreign == missing and foreign['code'] == 'search_record_unavailable'
+        assert len(fetched) == 2
+        invalid = call(lead['session_id'], 'read_source', {'search_id': first[:8], 'result_id': 1})
+        assert not invalid['ok'] and 'full 32-character search_id' in invalid['error']
+        assert call(lead['session_id'], 'read_source', {'result_id': 1})['code'] == 'source_selector_required'
+
+
 def test_degraded_source_and_exact_session_provenance(tmp_path, monkeypatch):
     def handler(request):
         if request.url.host == 'api.exa.ai':

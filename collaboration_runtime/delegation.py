@@ -403,6 +403,14 @@ class DelegationService:
                                        "Call review_result with the task ID, submission ID, task revision, "
                                        "and one evidence-backed finding per criterion.",
                     }
+        if event_type == "task.returned":
+            reference = context.get("result_reference")
+            current = self._task(actor.team_id, record["id"])
+            if reference is not None and current["revision"] == record["revision"]:
+                submission = self.results._latest(record["id"], record["revision"])
+                review = submission["review"] if submission and submission["id"] == reference["submission_id"] else None
+                if review and review["id"] == reference.get("review_id") and review["decision"] == "returned":
+                    context["current_return"] = True
         return context
 
     def _emit(self, team_id, event_type, record):

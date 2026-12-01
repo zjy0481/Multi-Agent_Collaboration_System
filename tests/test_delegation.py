@@ -50,6 +50,33 @@ def confirm_all(client, proposal, tokens, version=1):
         ok(action(client, proposal, tokens[member], 'confirm', version))
 
 
+def test_get_proposal_missing_and_invisible_have_same_recovery_hint(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, lead, others, tokens, goal = context(client)
+        proposal = create(client, base, tokens[lead['member_id']], goal,
+                          terms(others[0]['member_id'], others[1]['member_id']))
+        proposal_id = proposal.get('proposal_id', proposal.get('id'))
+        service = client.app.state.collaboration
+
+        def invoke(member, name, body):
+            return client.portal.call(service.execute_tool, member['session_id'], name, json.dumps(body))
+
+        accessible = invoke(others[0], 'get_proposal', {'proposal_id': proposal_id, 'version': 1})
+        assert accessible['ok'] and accessible['result']['id'] == proposal_id
+        denied = invoke(others[2], 'get_proposal', {'proposal_id': proposal_id, 'version': 1})
+        absent = invoke(others[2], 'get_proposal', {'proposal_id': key(), 'version': 1})
+        assert denied == absent
+        assert denied['status'] == 404 and denied['error'] == 'Proposal not found'
+        assert 'list_delegation' in denied['next_action']
+        assert 'Lead' in denied['next_action'] and 'full ID and current version' in denied['next_action']
+        incorrect_assignment = invoke(lead, 'assign_task', {
+            'proposal_id': key(), 'request_id': key(), 'expected_version': 1,
+        })
+        assert incorrect_assignment == denied
+        visible = invoke(others[2], 'list_delegation', {})
+        assert visible['ok'] and proposal_id not in json.dumps(visible['result'])
+
+
 def test_output_grants_reject_operator_and_allow_corrected_member(tmp_path):
     with TestClient(app(tmp_path)) as client:
         base, lead, others, tokens, goal = context(client)
