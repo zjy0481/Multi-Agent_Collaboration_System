@@ -14,13 +14,17 @@ from test_scheduler import Sandbox, application, tool, wait_until
 
 
 def test_report_latency_scope_and_legacy_missing_data(tmp_path):
+    class NonzeroCommand(Sandbox):
+        def run(self, workspace_id, command, **kwargs):
+            return {**super().run(workspace_id, command, **kwargs), "exit_code": 2}
+
     class Model:
         async def complete(self, messages, tools):
             if messages[-1]['role'] == 'user':
                 return tool('run_command', 'timed', {'command': 'private-command-string'})
             return {'role': 'assistant', 'content': 'done'}
 
-    with TestClient(application(tmp_path, Model(), Sandbox())) as client:
+    with TestClient(application(tmp_path, Model(), NonzeroCommand())) as client:
         base, lead, others, tokens = setup_team(client)
         source = assignment(client, base, 'Original assignment')
         goal_id = goal(client, base, tokens[lead['member_id']], source)['goal_id']
@@ -36,6 +40,7 @@ def test_report_latency_scope_and_legacy_missing_data(tmp_path):
         assert {q['message_id'] for q in user['queue']} == {source['message_id'], private['message_id']}
         assert all(q['seconds'] is not None and q['seconds'] >= 0 for q in user['queue'])
         assert all(x['outcome'] == 'success' for x in user['model_decisions'] + user['tools'])
+        assert all(x['exit_code'] == 2 and x['timed_out'] is False for x in user['tools'])
         assert user['model_seconds'] is not None and user['tool_seconds'] is not None
         assert 'private-command-string' not in json.dumps(user) and 'turn_id' not in json.dumps(user)
         lead_view = report(client, goal_id, tokens[lead['member_id']])['latency']

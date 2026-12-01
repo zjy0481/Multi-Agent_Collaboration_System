@@ -51,6 +51,8 @@ def project_latency(collaboration, team, actor, assignment, goal, ended_at):
             item = {**base, "seconds": payload["duration_ms"] / 1000, "outcome": payload["outcome"]}
             if event["type"] == "tool.timing":
                 item["name"] = payload["name"]
+                if item["name"] == "run_command":
+                    item.update(exit_code=payload.get("exit_code"), timed_out=payload.get("timed_out"))
                 tools.append(item)
             else:
                 models.append(item)

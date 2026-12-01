@@ -1033,8 +1033,14 @@ class Runtime:
             suggested_readers = [reviewer]
             if lead and lead not in (role, reviewer):
                 suggested_readers.append(lead)
-            if (not isinstance(readers, list) or any(not isinstance(reader, str) for reader in readers)
-                    or reviewer not in readers or not set(readers) <= set(suggested_readers)):
+            if isinstance(readers, list) and all(isinstance(reader, str) for reader in readers):
+                try:
+                    readers = self.workspace_tools.publication_readers(self.workspace_tools.actor(role), readers)
+                except WorkspaceNotFound:
+                    readers = []
+            else:
+                readers = []
+            if reviewer not in readers or not set(readers) <= set(suggested_readers):
                 return (f"Use reader_session_ids: {json.dumps(suggested_readers)} for this delivery request. "
                         "The first ID is the required reviewer; a second ID is the optional Lead. "
                         "Omit all other readers and your own session.")
@@ -1103,11 +1109,15 @@ class Runtime:
                 return result, pause
         started = monotonic()
         outcome = "error"
+        command_status = {}
         try:
             close_call = CloseGoalCall(turn, step, position, call_id) if name == "close_goal" else None
             result = await self._execute_tool(role, turn, call_id, name, arguments, workspace_id, scheduled,
                                               close_call=close_call)
             outcome = "success" if result.get("ok") else "error"
+            if name == "run_command" and result.get("ok"):
+                command_status = {k: result["result"][k] for k in ("exit_code", "timed_out")
+                                  if k in (result.get("result") or {})}
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
@@ -1119,7 +1129,7 @@ class Runtime:
             raise
         finally:
             self._timing_event(turn.id, "tool.timing", name=name, outcome=outcome,
-                               duration_ms=round((monotonic() - started) * 1000, 2))
+                               duration_ms=round((monotonic() - started) * 1000, 2), **command_status)
         if close_call is None or not self.journal.confirming_goal(turn.id):
             with self.db:
                 if owner_delivery and name == "search_web" and result.get("ok"):

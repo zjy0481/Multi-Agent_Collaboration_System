@@ -50,8 +50,8 @@ def test_compact_inference_preserves_legacy_and_explicit_modes():
     assert tool.execute("session", "list_delegation", '{"goal_id": "goal"}')['result'] == {"goal_id": "goal", "limit": 50}
     assert tool.execute("session", "list_delegation", '{"goal_id": null}')['result'] == {"goal_id": None, "limit": 50}
     assert tool.execute("session", "list_delegation", '{"compact": false}')['result'] == {"legacy": True, "active_goals": []}
-    assert tool.execute("session", "list_delegation", '{"compact": false, "limit": 50}')['status'] == 422
-    assert tool.execute("session", "list_delegation", '{"compact": false, "goal_id": null}')['status'] == 422
+    for args in ('{"compact": false, "limit": 50}', '{"compact": false, "goal_id": null}'):
+        assert tool.execute("session", "list_delegation", args)['result'] == {"goal_id": None, "limit": 50}
 
 
 def test_get_task_not_found_has_uniform_recovery_guidance():
@@ -68,10 +68,8 @@ def test_get_task_not_found_has_uniform_recovery_guidance():
     assert results[0]["status"] == 404
     assert "list_delegation" in results[0]["next_action"]
     assert "Lead" in results[0]["next_action"] and "Repeating" in results[0]["next_action"]
-    conflict = tool.execute("session", "list_delegation", '{"compact": false, "limit": 3}')
-    assert conflict["status"] == 422 and "compact=true or omit compact" in conflict["error"]
     schema = next(item["function"] for item in tool.tools_for("session") if item["function"]["name"] == "list_delegation")
-    assert "omit compact" in schema["parameters"]["properties"]["compact"]["description"]
+    assert "automatically" in schema["parameters"]["properties"]["compact"]["description"]
     assert schema["parameters"]["properties"]["compact"]["default"] is None
 
 

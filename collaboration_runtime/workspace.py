@@ -112,8 +112,8 @@ TOOLS = {
                     "Use Python zipfile to inspect or extract ZIP archives. "
                     "Set measure_timings only when diagnosing sandbox latency."),
     "list_workspace_readers": (ToolArgs, "List eligible participants for your artifact publication."),
-    "publish_artifact": (PublishArgs, "Publish a file snapshot to explicitly named readers. An artifact ID publishes "
-                         "the next version. An unchanged operator preview may reuse its existing version unless force_new_version=true. "
+    "publish_artifact": (PublishArgs, "Publish by workspace path to eligible reader session or member IDs. For a first edition omit artifact_id; "
+                         "for a revision reuse the artifact_id from your publication receipt. An unchanged operator preview may reuse its existing version unless force_new_version=true. "
                          "Set share_with_operator=true to preview a useful draft for the requester."),
     "list_artifacts": (ToolArgs, "List artifact versions you are authorized to read."),
     "read_artifact": (ReadArtifactArgs, "Read an authorized UTF-8 version and get its read-only mount path. "
@@ -330,6 +330,25 @@ class WorkspaceService:
             and (actor.parent_session_id is None or member["session_id"] in allowed)
         ]
 
+    def publication_readers(self, actor: Actor, requested: list[str]) -> list[str]:
+        member = self.teams.session(actor.session_id)
+        own_ids = {actor.session_id}
+        if member is not None:
+            own_ids.add(member["member_id"])
+        eligible = self._readers(actor)
+        aliases = {r["member_id"]: r["session_id"] for r in eligible}
+        sessions = {r["session_id"] for r in eligible}
+        readers = []
+        for reader in requested:
+            if reader in own_ids:
+                continue
+            session = aliases.get(reader, reader)
+            if session not in sessions or (reader in sessions and session != reader):
+                raise WorkspaceNotFound("Artifact reader unavailable. Choose session IDs from list_workspace_readers.")
+            if session not in readers:
+                readers.append(session)
+        return readers
+
     async def execute(self, session_id: str, name: str, raw_arguments: str, *, work_message_id=None) -> dict:
         try:
             actor = self.actor(session_id)
@@ -348,6 +367,10 @@ class WorkspaceService:
         except UnicodeError:
             return {"ok": False, "error": "This tool requires UTF-8 text; use a read-only artifact mount for binary files"}
         except ArtifactNotFound as exc:
+            if name == "publish_artifact":
+                return {"ok": False, "error": str(exc),
+                        "next_action": "For a first edition, omit artifact_id. For a revision, copy artifact_id "
+                                       "from your previous publication receipt or your own entry in list_artifacts."}
             if name in {"read_artifact", "run_command"}:
                 return {"ok": False, "error": (
                     "Artifact version not found. Check the ID with list_artifacts. Ask an authorized publisher "
@@ -393,17 +416,7 @@ class WorkspaceService:
         if name == "list_workspace_readers":
             return self._readers(actor)
         if name == "publish_artifact":
-            readers = self._readers(actor)
-            invalid = set(args.reader_session_ids) - {r["session_id"] for r in readers}
-            if invalid:
-                member = self.teams.session(actor.session_id)
-                if actor.session_id in invalid or (member and member["member_id"] in invalid):
-                    raise WorkspaceNotFound("The author already has access. Omit yourself from reader_session_ids.")
-                replacements = [f"{r['member_id']} -> {r['session_id']}" for r in readers if r["member_id"] in invalid]
-                if replacements:
-                    raise WorkspaceNotFound("Use session IDs for these eligible members: " + ", ".join(replacements)
-                                            + ". Check list_workspace_readers before publishing.")
-                raise WorkspaceNotFound("Artifact reader unavailable. Choose session IDs from list_workspace_readers.")
+            readers = self.publication_readers(actor, args.reader_session_ids)
             on_published = None
             can_reuse = None
             if args.share_with_operator:
@@ -416,7 +429,7 @@ class WorkspaceService:
             self.actor(actor.session_id)
             result = self._artifact_view(self.artifacts.publish(
                 team_id=actor.team_id, author_session_id=actor.session_id,
-                source_path=args.path, content=data, reader_session_ids=args.reader_session_ids,
+                source_path=args.path, content=data, reader_session_ids=readers,
                 artifact_id=args.artifact_id, scope_id=actor.scope_id, on_published=on_published,
                 reuse_unchanged=bool(args.artifact_id) and args.share_with_operator and not args.force_new_version,
                 can_reuse=can_reuse,
