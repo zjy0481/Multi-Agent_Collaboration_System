@@ -23,6 +23,9 @@ from .workspace import WorkspaceNotFound
 
 logger = logging.getLogger(__name__)
 DEFAULT_MAX_STEPS = 20
+STEP_LIMIT_ERROR = "Turn exceeded its model step limit"
+REVIEW_INCOMPLETE_ERROR = "Review ended without a formal decision"
+RETRY_EVENT_TYPES = {STEP_LIMIT_ERROR: "model.step_limit", REVIEW_INCOMPLETE_ERROR: "review.incomplete"}
 MAX_TOOL_CALLS_PER_DECISION = 8
 OWNER_DELIVERIES = ("task.assigned", "task.updated", "task.ready", "task.returned")
 READY_TO_SUBMIT = {"assigned", "ready", "returned"}
@@ -786,6 +789,24 @@ class Runtime:
                             self._write_finish(turn.id, "completed", reply=reply,
                                                history=[*current, {"role": "assistant", "content": reply}])
                             return
+                        if (scheduled and payload.get("review_request") and step >= step_budget
+                                and not self.journal.checkpoint(turn.id)["pending"]):
+                            submission_id = payload["review_request"]["submission"]["id"]
+                            decided = self.db.execute("""
+                                SELECT 1 FROM execution_receipts
+                                WHERE turn_id=? AND name='review_result' AND state='completed'
+                                  AND json_extract(result, '$.ok')=1
+                                  AND json_extract(result, '$.result.submission_id')=? LIMIT 1
+                            """, (turn.id, submission_id)).fetchone()
+                            if decided:
+                                self._write_finish(turn.id, "completed", history=current)
+                                return
+                            review_message_id = payload.get("review_delivery_message_id", message["id"])
+                            fresh = self.collaboration.delegation.execution_context(review_message_id, member) or {}
+                            pending_review = fresh.get("review_request", {}).get("submission", {})
+                            if pending_review.get("id") != submission_id:
+                                self._write_finish(turn.id, "completed", reply="This review is no longer pending.", history=current)
+                                return
                     continue
 
                 tools = self.workspace_tools.tools_for(role) if workspace_id is not None else TOOLS
@@ -885,7 +906,7 @@ class Runtime:
                                     self._advance(turn, step, "model", current)
                                     step_budget = max(step_budget, step + 1)
                                     continue
-                                error = "Review ended without a formal decision"
+                                error = REVIEW_INCOMPLETE_ERROR
                                 self._event(turn.id, "review.incomplete", generation=turn.generation, submission_id=original)
                                 self._write_finish(turn.id, "failed", error=error, history=current)
                                 self._notify_failed_formal_delivery(turn.id, role)
@@ -934,7 +955,7 @@ class Runtime:
                                 purpose=purpose, automatic_extensions=automatic,
                                 granted_steps=step_budget + (self.max_steps if auto else 0))
                     error = ("Send-for-review request ended before submission. Check the draft and validation evidence."
-                             if candidate else "Turn exceeded its model step limit")
+                             if candidate else STEP_LIMIT_ERROR)
                     self._write_finish(turn.id, "recoverable" if auto else "failed", error=error)
                     if not auto and payload.get("review_request"):
                         self._notify_failed_formal_delivery(turn.id, role)
@@ -1022,8 +1043,8 @@ class Runtime:
         event_type = "task.model_unavailable"
         event_id = delegation.results._event(task, state, event_type)
         team = self.collaboration.teams.get(actor.team_id)
-        reason = {"Review ended without a formal decision": "缺少 review_result 正式决定",
-                  "Turn exceeded its model step limit": "已用尽本回合的步骤预算"}.get(delivery["error"], "模型请求重试已耗尽")
+        reason = {REVIEW_INCOMPLETE_ERROR: "缺少 review_result 正式决定",
+                  STEP_LIMIT_ERROR: "已用尽本回合的步骤预算"}.get(delivery["error"], "模型请求重试已耗尽")
         text = (f"平台执行通知：{activity}未能完成（{reason}）。已保存检查点。"
                 "请协调操作者续跑，或按现有委托流程调整安排。")
         recipients = {team["lead_member_id"], task["dispatcher_id"]} - {actor.id}

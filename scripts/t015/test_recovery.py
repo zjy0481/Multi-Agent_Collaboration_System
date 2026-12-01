@@ -18,6 +18,9 @@ class RecoveryTest(unittest.TestCase):
         self.assertIsNone(select(counts={key:2}))
         turn['failure']['transient'] = False
         self.assertIsNone(select())
+        turn['failure']['type'] = 'review.incomplete'
+        self.assertEqual(select(), key)
+        self.assertIsNone(select(counts={key:2}))
 
 if __name__ == '__main__':
     unittest.main()

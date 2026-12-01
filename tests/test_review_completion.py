@@ -176,3 +176,71 @@ def test_review_cannot_bridge_to_unrelated_assignment(tmp_path):
                                                                  work_message_id=work))
         assert not result['ok']
         assert snapshot(client, base, OPERATOR)['questions'] == []
+
+
+@pytest.mark.parametrize('mode', ['valid', 'invalid', 'stale'])
+def test_last_budget_step_review_receipt_controls_completion(tmp_path, mode):
+    class Model:
+        count = 0
+
+        async def complete(self, messages, tools):
+            payload = current_delivery(messages)
+            request = payload.get('review_request')
+            if not request:
+                return {'role': 'assistant', 'content': 'Noted'}
+            self.count += 1
+            if self.count == 2:
+                sub = request['submission']
+                body = {**decision(), 'task_id': sub['task_id'], 'submission_id': sub['id']}
+                if mode == 'invalid':
+                    body['findings'][0]['criterion'] = 2
+                if mode == 'stale':
+                    from collaboration_runtime.task_results import ReviewResultInput
+                    service = app.state.collaboration
+                    actor = service.auth.member(reviewer['session_id'])
+                    service.delegation.results.command(actor.team_id, actor, sub['task_id'],
+                        ReviewResultInput.model_validate(decision()), submission_id=sub['id'])
+                    body['request_id'] = 'stale-review-attempt'
+                action = tool('review_result', 'last-review', body)['tool_calls'][0]
+                companion = tool('list_participants', 'last-companion', {})['tool_calls'][0]
+                return {'role': 'assistant', 'content': None, 'tool_calls': [action, companion]}
+            return {'role': 'assistant', 'content': 'Done'}
+
+    model = Model()
+    app = create_app(model=model, sandbox=Sandbox(), search=object(), bootstrap=bootstrap,
+                     operator_token=OPERATOR, state_dir=tmp_path, schedule=False)
+    with TestClient(app) as client:
+        app.state.runtime.max_steps = 1
+        base, lead, others, tokens, goal = context(client)
+        owner, reviewer = others[:2]
+        task_id = register(client, base, lead['member_id'], tokens, goal,
+                           terms(owner['member_id'], reviewer['member_id']))
+        task = f'{base}/tasks/{task_id}'
+        version = publish(client, base, owner, [lead, reviewer], b'evidence')
+        ok(submit(client, task, tokens[owner['member_id']], submission(version)))
+        queue = scheduler(client)
+        client.portal.call(drain, queue)
+
+        def facts():
+            row = queue.db.execute('''SELECT t.id,t.status,t.history FROM turns t JOIN scheduled_turns s
+                ON s.turn_id=t.id WHERE s.purpose='task.submitted' AND s.session_id=?''',
+                (reviewer['session_id'],)).fetchone()
+            events = [r[0] for r in queue.db.execute('SELECT type FROM events WHERE turn_id=?', (row['id'],))]
+            return dict(row), events
+
+        row, events = client.portal.call(facts)
+        if mode == 'valid':
+            assert row['status'] == 'completed'
+            assert model.count == 2
+            assert 'model.step_limit' not in events
+            assert 'model.retry_requested' not in events
+            history = json.loads(row['history'])
+            assert [item['tool_call_id'] for item in history if item['role'] == 'tool'][-2:] == [
+                'last-review', 'last-companion']
+            assert ok(client.get(task, headers=auth(tokens[reviewer['member_id']])))['status'] == 'accepted'
+        elif mode == 'invalid':
+            assert row['status'] == 'failed'
+            assert ok(client.get(task, headers=auth(tokens[reviewer['member_id']])))['status'] == 'pending_review'
+        else:
+            assert row['status'] == 'completed' and 'model.step_limit' not in events
+            assert ok(client.get(task, headers=auth(tokens[reviewer['member_id']])))['status'] == 'accepted'

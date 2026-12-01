@@ -25,17 +25,16 @@ from fastapi.testclient import TestClient
 from collaboration_runtime.api import create_app
 from collaboration_runtime.collaboration import QUESTION_ASSIGNMENTS
 from collaboration_runtime.model import load_model
+from collaboration_runtime.runtime import RETRY_EVENT_TYPES
 from collaboration_runtime.sandbox import DockerSandbox
 from collaboration_runtime.search import SearchClient
 from handoff import prepare_software_state
-from recovery import retry_key
+from recovery import TASK_DELIVERIES, retry_key
 from software_handoff import audit_t1_handoff, audit_t2_handoff
 
 
 SCENARIOS = {"software": "scenario_1*", "newsroom": "scenario_2*", "fund": "scenario_3*"}
 END_STATES = {"completed", "failed", "cancelled", "timed_out"}
-TASK_DELIVERIES = {"task.assigned", "task.updated", "task.ready", "task.returned", "task.submitted", "clarification.resume", "clarification.correction"}
-RECOVERABLE_ERRORS = {"Turn exceeded its model step limit", "Course API request timed out"}
 
 
 def sequential_plan():
@@ -183,7 +182,7 @@ class Scenario:
         for turn in turns:
             if turn['status'] == 'failed':
                 checkpoint = self.app.state.runtime.journal.checkpoint(turn['id'])
-                failure_type = 'model.step_limit' if turn['error'] == 'Turn exceeded its model step limit' else 'model.failed'
+                failure_type = RETRY_EVENT_TYPES.get(turn['error'], 'model.failed')
                 failure = db.execute("SELECT payload FROM events WHERE turn_id=? AND type=? ORDER BY rowid DESC LIMIT 1",
                                      (turn['id'], failure_type)).fetchone()
                 turn['generation'] = checkpoint['generation'] if checkpoint else None
@@ -240,11 +239,10 @@ class Scenario:
         extra = {'required_inputs': required_inputs} if required_inputs else {}
         if self.fresh_software or (self.sequential and number == 1):
             minutes = [round(self.stage_seconds * f / 60, 2) for f in (.15, .4, .6, .8, 1)]
-            guidance = (f"Time budget: {self.stage_seconds} seconds. Minute {minutes[0]}: register the primary task; "
-                        f"{minutes[1]}: publish a reviewable candidate and the result of one representative check; "
-                        f"{minutes[2]}: first review; {minutes[3]}: any rework; {minutes[4]}: close if accepted. "
-                        "Assign production and review early. Share the same candidate with the reviewer. "
-                        "Publish and submit the first checkable outcome before optional refinements. ")
+            guidance = (f"Plan for formal closure within {self.stage_seconds} seconds. By minute {minutes[0]} "
+                        f"register the primary task and start companion work. By {minutes[1]} publish a requester-visible "
+                        f"main draft and submit its checked version for review. Aim for a first decision by {minutes[2]}, "
+                        f"rework by {minutes[3]}, and close by {minutes[4]} when all required outputs are accepted. ")
             if self.fresh_software and number == 1:
                 guidance += (
                     "Publish the runnable candidate as t1-app.zip with launch instructions for Lead, Developer, QA and Release. "
