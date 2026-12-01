@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -13,6 +14,7 @@ from dotenv import dotenv_values
 from .model import PROJECT_ENV
 
 EXA_SEARCH_URL = "https://api.exa.ai/search"
+EXA_CONTENTS_URL = "https://api.exa.ai/contents"
 
 
 class SearchError(Exception):
@@ -108,6 +110,35 @@ class SearchClient:
             results.degraded = True
             results.fallback_reason = fallback_reason
         return results
+
+    async def cached_contents(self, url: str) -> dict:
+        """Read one cached Exa result; never request a live crawl."""
+        if self._exa_headers is None:
+            raise SearchError("Exa cached contents is not configured")
+        data = await self._request("Exa contents", "POST", EXA_CONTENTS_URL, 10,
+                                   headers=self._exa_headers,
+                                   json={"urls": [url], "text": True, "maxAgeHours": -1})
+        results, statuses = data["results"], data.get("statuses")
+        if (len(results) != 1 or not isinstance(results[0], dict)
+                or results[0].get("url") != url or not isinstance(statuses, list)
+                or len(statuses) != 1 or not isinstance(statuses[0], dict)
+                or statuses[0].get("id") != url or statuses[0].get("status") != "success"
+                or statuses[0].get("source") != "cached"):
+            raise SearchError("Exa cached contents unavailable or response did not match the requested URL")
+        item = results[0]
+        content = item.get("text")
+        if not isinstance(content, str) or not content.strip():
+            raise SearchError("Exa cached contents contained no source text")
+        from .pdf_worker import MAX_TEXT_CHARS
+        text = content[:MAX_TEXT_CHARS]
+        result = {"url": url, "final_url": url, "redirect_chain": [url],
+                  "content_type": "text/plain", "text": text, "truncated": len(content) > len(text),
+                  "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                  "content_provider": "exa", "content_origin": "cached", "freshness": "unknown",
+                  "hash_scope": "exa_returned_text_utf8"}
+        if isinstance(item.get("publishedDate"), str) and len(item["publishedDate"]) <= 100:
+            result["published_at"] = item["publishedDate"]
+        return result
 
     async def _request(self, provider: str, method: str, url: str, timeout: float, **options) -> dict:
         try:

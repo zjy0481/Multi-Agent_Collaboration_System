@@ -4,6 +4,7 @@ from html.parser import HTMLParser
 import http.client
 import ipaddress
 import json
+import re
 import os
 from pathlib import Path
 import socket
@@ -17,7 +18,8 @@ from .search import SearchError
 
 
 class SourceReadError(SearchError):
-    def __init__(self, code, message, next_action):
+    def __init__(self, code, message, next_action, *, fallback_eligible=False):
+        self.fallback_eligible = fallback_eligible
         self.code = code
         self.next_action = next_action
         super().__init__(message)
@@ -72,6 +74,28 @@ class PinnedHTTPS(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
+def cache_fallback_url_allowed(url):
+    """Allow only ordinary public DNS names, never IP literals or local names."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+        if (len(url) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in url)
+                or parts.scheme != 'https' or not host or parts.username is not None
+                or parts.password is not None or parts.port not in (None, 443)):
+            return False
+        try:
+            ipaddress.ip_address(host)
+            return False
+        except ValueError:
+            pass
+        labels = host.rstrip('.').lower().split('.')
+        return (len(labels) >= 2 and labels[-1] not in {'local', 'localhost', 'internal', 'lan', 'home', 'test', 'invalid', 'example'}
+                and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)
+                and not labels[-1].isdigit())
+    except ValueError:
+        return False
+
+
 def fetch_public_source(url):
     """Follow at most five redirects, validating and pinning every destination."""
     try:
@@ -90,12 +114,15 @@ def fetch_public_source(url):
                 raise SourceReadError(
                     'source_dns_failed', 'Source DNS lookup failed',
                     'Choose another public result or ask the operator to check DNS on the runtime host.',
+                    fallback_eligible=(hop == 0),
                 ) from None
             if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
                 raise SourceReadError(
                     'source_non_public_address', 'Source resolves to a non-public address',
                     'Choose another public result. If known public sites also fail, ask the operator to check '
                     'whether host DNS is returning proxy-generated addresses. Search excerpts are not source text.',
+                    fallback_eligible=(hop == 0 and bool(addresses) and all(
+                        ipaddress.ip_address(a) in ipaddress.ip_network('198.18.0.0/15') for a in addresses)),
                 )
             connection = PinnedHTTPS(parts.hostname, 443, sorted(addresses)[0])
             try:
