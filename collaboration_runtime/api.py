@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Annotated
 
@@ -43,7 +43,7 @@ from .goal_lifecycle import (
 )
 from .local_auth import LocalAuth, Principal, SESSION_COOKIE, operator_credential
 from .model import ChatCompletionsModel, ModelPaused, load_model, read_llm_config
-from .roles import ROLE_ID_PATTERN, RoleDefinition, RoleFileError
+from .roles import ROLE_ID_PATTERN, RoleDefinition, RoleFileError, parse_roles, roster_name
 from .runtime import DEFAULT_MAX_STEPS, RETRY_EVENT_TYPES, ROLES, Runtime, TurnConflict
 from .sandbox import DockerSandbox
 from .scheduler import DeliveryScheduler
@@ -60,19 +60,18 @@ class TurnInput(BaseModel):
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12_000)]
 
 
-class TeamInput(BaseModel):
-    request_id: RequestId
-    roster: Annotated[str, StringConstraints(min_length=1, max_length=250_000)]
-    name: DisplayName | None = None
+Roster = Annotated[str, StringConstraints(min_length=1, max_length=250_000)]
+
+
+class PreviewInput(BaseModel):
+    roster: Roster
 
 
 class LoginInput(BaseModel):
     token: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 
 
-class MemberInput(BaseModel):
-    request_id: RequestId
-    expected_version: Annotated[int, Field(ge=1)]
+class RoleInput(BaseModel):
     role_id: Annotated[str, StringConstraints(pattern=f"^{ROLE_ID_PATTERN}$")]
     name: DisplayName
     prompt: Annotated[str, StringConstraints(min_length=1, max_length=12_000)]
@@ -83,6 +82,33 @@ class MemberInput(BaseModel):
         if not value.strip():
             raise ValueError("Role prompt must contain text")
         return value
+
+    def definition(self):
+        return RoleDefinition(self.role_id, self.name, self.prompt)
+
+
+class MemberInput(RoleInput):
+    request_id: RequestId
+    expected_version: Annotated[int, Field(ge=1)]
+
+
+class TeamInput(BaseModel):
+    request_id: RequestId
+    name: DisplayName | None = None
+    roster: Roster | None = None
+    roles: Annotated[list[RoleInput], Field(min_length=1)] | None = None
+    observe_collaboration: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def validate_roster(self):
+        if (self.roster is None) == (self.roles is None):
+            raise ValueError("Provide exactly one of roster and roles")
+        if self.roles:
+            if len({r.role_id for r in self.roles}) != len(self.roles):
+                raise ValueError("Duplicate role ID")
+            if sum(len(r.prompt) + len(r.name) + len(r.role_id) for r in self.roles) > 250_000:
+                raise ValueError("Role list exceeds 250000 characters")
+        return self
 
 
 async def _local_operator(request: Request):
@@ -305,9 +331,15 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
     async def collaboration_invalid(_request, exc):
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
+    @app.post("/v1/teams/preview", dependencies=[Depends(_require_operator)])
+    async def preview_roster(body: PreviewInput):
+        return {"name": roster_name(body.roster), "roles": parse_roles(body.roster)}
+
     @app.post("/v1/teams", status_code=201, dependencies=[Depends(_require_operator)])
     async def create_team(body: TeamInput):
-        return await app.state.teams.create(body.request_id, body.roster, body.name)
+        roster = body.roster if body.roster is not None else tuple(role.definition() for role in body.roles)
+        return await app.state.teams.create(body.request_id, roster, body.name,
+                                            observe_collaboration=body.observe_collaboration)
 
     @app.get("/v1/teams")
     async def list_teams(actor: Identity):
@@ -317,6 +349,10 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
     async def get_team(team_id: str, actor: Identity):
         return app.state.collaboration.team(team_id, actor)
 
+    @app.get("/v1/teams/{team_id}/activity", dependencies=[Depends(_require_operator)])
+    async def team_activity(team_id: str):
+        return app.state.collaboration.activity(team_id)
+
     @app.get("/v1/teams/{team_id}/contracts/{version}", dependencies=[Depends(_team_identity)])
     async def get_contract(team_id: str, version: int):
         return app.state.teams.get_contract(team_id, version)
@@ -324,7 +360,7 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
     @app.post("/v1/teams/{team_id}/members", status_code=201, dependencies=[Depends(_require_operator)])
     async def add_member(team_id: str, body: MemberInput):
         return await app.state.teams.add_member(
-            team_id, body.request_id, body.expected_version, RoleDefinition(body.role_id, body.name, body.prompt),
+            team_id, body.request_id, body.expected_version, body.definition(),
         )
 
     @app.post("/v1/teams/{team_id}/members/{member_id}/credential", dependencies=[Depends(_require_operator)])

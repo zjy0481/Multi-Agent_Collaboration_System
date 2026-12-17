@@ -1,13 +1,13 @@
 """Idempotent team formation and member workspace preparation for T001."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 from uuid import UUID, uuid4, uuid5
 
 from .model import ModelError, complete_model
-from .roles import RoleDefinition, parse_roles
+from .roles import RoleDefinition, parse_roles, roster_name
 from .sandbox import SandboxError
 
 
@@ -87,6 +87,12 @@ class TeamService:
                 team_id TEXT NOT NULL REFERENCES teams(team_id),
                 type TEXT NOT NULL,
                 contract_version INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS team_observation (
+                team_id TEXT PRIMARY KEY REFERENCES teams(team_id),
+                mode TEXT NOT NULL CHECK (mode IN ('off', 'future', 'all')),
+                after_seq INTEGER NOT NULL,
+                revision INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS team_requests (
                 scope TEXT NOT NULL,
@@ -186,10 +192,19 @@ class TeamService:
                 f"Workspace for {member['role_id']} could not be prepared. Check Docker and retry with the same request ID."
             ) from exc
 
-    async def create(self, request_id: str, roster: str, name: str | None):
-        roles = parse_roles(roster)
-        title = next((line[2:].strip() for line in roster.splitlines() if line.startswith("# ")), "")
-        name = name or title[:120] or "Imported team"
+    async def create(self, request_id: str, roster: str | tuple[RoleDefinition, ...], name: str | None,
+                     *, observe_collaboration: bool = False):
+        if isinstance(roster, str):
+            roles = parse_roles(roster)
+            name = name or roster_name(roster) or "Imported team"
+            # Preserve the digest used by existing import requests.
+            payload = {"roster": roster, "name": name}
+        else:
+            roles = roster
+            name = name or "新团队"
+            payload = {"roles": [asdict(role) for role in roles], "name": name}
+        if observe_collaboration:
+            payload["observe_collaboration"] = True
 
         async def work(row, key):
             team_id = row["team_id"]
@@ -206,11 +221,13 @@ class TeamService:
                 await self._prepare(member)
             with self.db:
                 self.db.execute("INSERT INTO teams VALUES (?, ?, 1)", (team_id, _json(details)))
+                if observe_collaboration:
+                    self.db.execute("INSERT INTO team_observation VALUES (?, 'all', 0, 1)", (team_id,))
                 for member in members:
                     self._insert_member(team_id, member)
                 return self._publish(team_id, 1, "team.ready", key)
 
-        return await self._once("create:local-operator", request_id, {"roster": roster, "name": name}, work)
+        return await self._once("create:local-operator", request_id, payload, work)
 
     async def _plan(self, team_id, name, roles):
         try:

@@ -227,6 +227,48 @@ class CollaborationService:
             {"id": member["member_id"], "name": member["name"]} for member in team["members"]
         ]
 
+    def activity(self, team_id):
+        """Report work state without exposing a member's input, turn or workspace."""
+        team = self.teams.get(team_id)
+        current = dict(self.db.execute("""
+            SELECT session_id, CASE
+                WHEN EXISTS (SELECT 1 FROM turns WHERE role=m.session_id AND status='running') THEN 'running'
+                WHEN EXISTS (SELECT 1 FROM message_deliveries d
+                    JOIN scheduled_turns s USING (event_id, session_id, purpose)
+                    JOIN turns t ON t.id=s.turn_id
+                    WHERE d.session_id=m.session_id AND d.status IN ('blocked','waiting_approval')
+                    AND t.status='waiting_approval') THEN 'waiting_approval'
+                WHEN EXISTS (SELECT 1 FROM human_questions q WHERE q.session_id=m.session_id
+                    AND q.answer_message_id IS NULL AND q.closed_at IS NULL) THEN 'waiting_human'
+                WHEN EXISTS (SELECT 1 FROM message_deliveries d WHERE d.session_id=m.session_id
+                    AND d.status='pending') THEN 'queued'
+                WHEN EXISTS (SELECT 1 FROM message_deliveries d WHERE d.session_id=m.session_id
+                    AND d.status IN ('running','blocked')) THEN 'paused'
+                ELSE 'idle' END
+            FROM members m WHERE team_id=?
+        """, (team_id,)))
+        assignments = dict(self.db.execute("""
+            SELECT m.id, CASE WHEN f.outcome='cancelled' THEN 'cancelled'
+                WHEN MAX(d.status='running') THEN 'running'
+                WHEN MAX(d.status='waiting_approval' OR
+                    (d.status='blocked' AND t.status='waiting_approval')) THEN 'waiting_approval'
+                WHEN MAX(d.status='blocked') THEN 'blocked'
+                WHEN MAX(d.status='pending') THEN 'pending'
+                WHEN MAX(d.status='failed') THEN 'failed'
+                WHEN MAX(d.status='cancelled') THEN 'cancelled'
+                ELSE 'delivered' END
+            FROM team_messages m LEFT JOIN message_deliveries d ON d.event_id=m.seq
+            LEFT JOIN scheduled_turns s USING (event_id, session_id, purpose)
+            LEFT JOIN turns t ON t.id=s.turn_id
+            LEFT JOIN goal_terminal_facts f ON f.source_message_id=m.id
+            WHERE m.team_id=? AND m.sender_id=? AND m.kind='assignment'
+                AND NOT EXISTS (SELECT 1 FROM team_goals g WHERE g.source_message_id=m.id)
+            GROUP BY m.id
+        """, (team_id, OPERATOR_ID)))
+        members = [{"id": m["member_id"], "name": m["name"], "role_id": m["role_id"],
+                    "status": current[m["session_id"]]} for m in team["members"]]
+        return {"version": team["contract"]["version"], "members": members, "assignments": assignments}
+
     def _event(self, team_id, event_type, object_id):
         return self.db.execute(
             "INSERT INTO collaboration_events(team_id, type, object_id) VALUES (?, ?, ?)",

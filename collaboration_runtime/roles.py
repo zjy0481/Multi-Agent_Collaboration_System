@@ -25,6 +25,10 @@ class RoleFileError(ValueError):
         super().__init__(f"Line {line}: {message}")
 
 
+def roster_name(markdown: str) -> str:
+    return next((line[2:].strip()[:120] for line in markdown.splitlines() if line.startswith("# ")), "")
+
+
 def parse_roles(markdown: str) -> tuple[RoleDefinition, ...]:
     """Read one ID/name table and matching level-two fenced role prompts.
 
