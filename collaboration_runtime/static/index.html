@@ -1,97 +1,206 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>协作工作台</title>
-    <link rel="stylesheet" href="/static/workbench.css" />
-  </head>
-  <body>
-    <header>
-      <div><h1>协作工作台</h1></div>
-      <div class="header-actions">
-        <span id="connection" role="status">未连接</span
-        ><button id="refresh" type="button">刷新</button
-        ><button id="logout" type="button">退出</button>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>协作工作台</title>
+  <link rel="icon" href="/static/mark.svg" />
+  <link rel="stylesheet" href="/static/workbench.css" />
+  <script defer src="/static/workbench.js"></script>
+  <script defer src="/static/results.js"></script>
+  <script defer src="/static/chat.js"></script>
+  <script defer src="/static/team-editor.js"></script>
+  <script defer src="/static/observation.js"></script>
+</head>
+<body>
+  <main id="login" class="landing" hidden>
+    <section class="login-panel">
+      <div class="brand"><img src="/static/mark.svg" alt="" width="34" height="34" />协作工作台</div>
+      <img src="/static/team.svg" class="illustration" alt="" />
+      <h1>连接工作台</h1>
+      <p>使用本机访问令牌登录，继续与团队协作。</p>
+      <form id="login-form">
+        <label for="token">访问令牌</label>
+        <input id="token" type="password" autocomplete="current-password" placeholder="输入 operator-token 或成员令牌" required />
+        <button class="primary">进入工作台 <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow"/></svg></button>
+      </form>
+      <small><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#lock"/></svg> 操作者令牌保存在服务状态目录的 operator-token 文件中。</small>
+    </section>
+  </main>
+  <main id="workspace" hidden>
+    <button id="scrim" aria-label="收起导航" hidden></button>
+    <aside class="sidebar" id="sidebar" aria-label="团队导航">
+      <div class="brand"><img src="/static/mark.svg" alt="" width="34" height="34" />协作工作台</div>
+      <div class="team-select">
+        <label for="teams"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#layers"/></svg><span class="sr-only">切换团队</span></label>
+        <select id="teams" aria-label="切换团队"></select><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#down"/></svg>
+        <button id="new-team" type="button" class="icon-btn" aria-label="新建团队" title="新建团队"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#plus"/></svg></button>
       </div>
-    </header>
-    <main>
-      <section id="login" class="card login" hidden>
-        <h2>连接工作台</h2>
-        <p>输入本机访问令牌以继续。</p>
-        <form id="login-form">
-          <label for="token">访问令牌</label
-          ><input
-            id="token"
-            type="password"
-            autocomplete="current-password"
-            required
-          /><button class="primary">登录</button>
-        </form>
-      </section>
-      <div id="workspace" class="layout" hidden>
-        <aside class="card sidebar">
-          <label for="teams">团队</label
-          ><select id="teams"></select>
-          <h2>会话</h2>
-          <nav id="conversations" aria-label="会话"></nav>
-        </aside>
-        <section class="card chat">
-          <div class="section-head">
-            <div><h2 id="conversation-title">群聊</h2></div>
+      <nav class="nav" id="nav" aria-label="工作台">
+        <button id="group"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chat"/></svg>团队群聊</button>
+        <button id="observe"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#agents"/></svg>Agent 协作</button>
+        <button id="tasks-tab"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#folder"/></svg>任务与成果<span id="attention" class="unread" hidden></span></button>
+      </nav>
+      <div class="sidebar-label"><span id="member-title">团队成员</span><button id="add-agent" type="button" class="icon-btn" aria-label="添加 Agent" title="添加 Agent"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#plus"/></svg></button></div>
+      <nav id="conversations" aria-label="私聊"></nav>
+      <footer>
+        <div class="identity"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#user"/></svg><div><strong id="identity">本机用户</strong>
+          <small><span class="dot"></span><span id="connection" role="status">未连接</span></small></div>
+        </div>
+        <button id="refresh" type="button" class="icon-btn" aria-label="刷新" title="刷新"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#refresh"/></svg></button><button id="logout" type="button" class="icon-btn" aria-label="退出登录" title="退出登录"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#logout"/></svg></button>
+      </footer>
+    </aside>
+    <section class="stage">
+      <header class="topbar">
+        <button id="menu" type="button" class="icon-btn" aria-label="展开导航" title="展开导航"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#menu"/></svg></button>
+        <div class="heading"><h1 id="conversation-title">团队空间</h1><p id="subtitle"></p></div>
+        <div id="facepile" aria-hidden="true"></div>
+        <button id="manage-members" class="secondary"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#users"/></svg><span>成员管理</span></button>
+      </header>
+      <section id="welcome" class="landing" hidden>
+        <div class="welcome-body">
+          <img src="/static/team.svg" class="illustration" alt="" />
+          <h2>组建你的第一个团队</h2>
+          <p>为 Agent 编写角色提示词，或导入已有的角色清单。</p>
+          <div class="actions">
+            <button class="primary" id="start-team"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#plus"/></svg>新建团队</button>
+            <button class="secondary" id="start-import"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#upload"/></svg>导入角色文件</button>
           </div>
-          <div id="messages" class="messages" aria-live="polite"></div>
+        </div>
+      </section>
+      <section id="chat" class="chat" hidden>
+        <button id="inbox" hidden></button>
+        <div id="messages" role="log" aria-label="消息记录" aria-live="polite"></div>
+        <div class="compose-wrap">
           <form id="composer">
-            <div id="reply" class="reply" hidden></div>
-            <label for="text">消息</label
-            ><textarea
-              id="text"
-              rows="3"
-              required
-              placeholder="输入消息，按发送提交"
-            ></textarea>
-            <div class="compose-options">
-              <label
-                >类型
-                <select id="kind">
-                  <option value="chat">聊天</option>
-                  <option value="progress">进展</option>
-                  <option value="assignment">布置</option>
-                  <option value="supplement">补充</option>
-                </select></label
-              ><label
-                >点名
-                <select
-                  id="mentions"
-                  multiple
-                  aria-label="点名成员"
-                ></select></label
-              ><label><input type="checkbox" id="steer-active"> 在活动回合安全边界应用补充</label><button class="primary" id="send">发送</button>
+            <div id="reply" class="quote" hidden></div>
+            <div id="mention-tags" class="tags" hidden></div>
+            <textarea id="text" rows="2" aria-label="消息" placeholder="发送消息，输入 @ 点名成员"></textarea>
+            <div id="mention-menu" role="group" aria-label="点名成员" hidden></div>
+            <div class="compose-controls">
+              <button id="assign" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#task"/></svg>布置任务</button>
+              <label id="kind-choice"><select id="kind" aria-label="消息类型">
+                <option value="chat">聊天</option><option value="progress">进展</option>
+                <option value="assignment" hidden>布置</option><option value="supplement" hidden>补充</option>
+              </select><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#down"/></svg></label>
+              <button id="mention" type="button" class="icon-btn" aria-label="点名成员" title="点名成员"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#at"/></svg></button>
+              <button id="import-task" type="button" class="icon-btn" aria-label="导入任务文件（.md 或 .txt）" title="导入任务文件（.md 或 .txt）"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#clip"/></svg></button>
+              <input type="file" id="task-file" accept=".md,.txt" hidden />
+              <button id="send" class="primary"><span>发送</span><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#send"/></svg></button>
             </div>
-            <small>按住 Ctrl 或 Command 可选择多个点名成员。</small>
+            <label id="steer-option" hidden><input type="checkbox" id="steer-active" /> 在当前工具操作完成后立即应用补充</label>
           </form>
-        </section>
-        <aside class="card goals">
-          <section id="approval-section" hidden>
-            <h2>待审批推送</h2>
-            <div id="approvals"></div>
+          <div class="composer-hint"><span id="route"></span><span>Enter 发送 · Shift + Enter 换行</span></div>
+        </div>
+      </section>
+      <section id="observation" hidden>
+        <div class="landing" id="observe-intro" hidden>
+          <div class="welcome-body">
+            <img src="/static/team.svg" class="illustration" alt="" />
+            <h2>旁观 Agent 协作</h2>
+            <p>仅本机操作者可以查看正式成员之间的私聊和协作事件。旁观页只读，不会改变成员之间的可见范围。</p>
+            <div class="actions">
+              <button id="observe-future" class="primary">从现在开始旁观</button>
+              <button id="observe-history" class="secondary">开启并查看历史</button>
+            </div>
+          </div>
+        </div>
+        <div id="observe-filters" hidden>
+          <div class="filter-head">
+            <div class="segments" role="group" aria-label="记录类型">
+              <button data-filter="all" aria-pressed="true">全部</button>
+              <button data-filter="chat" aria-pressed="false">聊天</button>
+              <button data-filter="event" aria-pressed="false">协作事件</button>
+            </div>
+            <button id="observe-settings" class="subtle"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#setting"/></svg>旁观设置</button>
+          </div>
+          <div class="filter-row">
+            <select id="filter-member" aria-label="按成员筛选"></select>
+            <select id="filter-pair" aria-label="双方会话"></select>
+            <select id="filter-task" aria-label="关联任务"></select>
+            <button class="subtle" id="clear-filters">重置</button>
+          </div>
+        </div>
+        <div class="timeline-scroll" id="timeline-scroll">
+          <button id="load-earlier" class="secondary" hidden>加载更早记录</button>
+          <div id="timeline" role="log" aria-label="协作记录"></div>
+        </div>
+        <div class="observe-foot" id="observe-foot" hidden><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#eye"/></svg><span id="observe-state"></span></div>
+      </section>
+      <section id="results" hidden>
+        <div class="result-grid">
+          <div>
+            <section class="block"><h2><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#task"/></svg>目标与最终成果</h2><div id="goals"></div></section>
+            <section class="block"><h2><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#folder"/></svg>任务交付</h2><div id="task-results"></div></section>
+          </div>
+          <div>
+            <section class="block"><h2><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#help"/></svg>待答问题</h2><div id="questions"></div></section>
+            <section class="block" id="approval-section" hidden><h2><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#shield"/></svg>待审批推送</h2><div id="approvals"></div></section>
+            <section class="block" id="delivery-section" hidden>
+              <h2><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#send"/></svg>送审当前稿<button id="delivery-refresh" type="button" class="icon-btn" aria-label="刷新送审状态" title="刷新送审状态"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#refresh"/></svg></button></h2>
+              <div id="delivery-list"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+  <dialog id="members" aria-labelledby="members-title">
+    <header><h2 id="members-title">成员管理</h2><button id="close-members" type="button" class="icon-btn" aria-label="关闭成员管理" title="关闭成员管理"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#close"/></svg></button></header>
+    <div class="modal-body"><p id="lead-info"></p><div id="member-list"></div></div>
+    <footer><button class="primary" id="add-member"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#plus"/></svg>添加 Agent</button></footer>
+  </dialog>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="editor-form" novalidate>
+      <header><h2 id="editor-title">新建团队</h2><button id="close-editor" type="button" class="icon-btn" aria-label="关闭编辑器" title="关闭编辑器"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#close"/></svg></button></header>
+      <div class="editor-scroll">
+      <fieldset id="editor-fields">
+        <div id="team-fields">
+          <label for="team-name">团队名称</label>
+          <div class="row"><input id="team-name" maxlength="120" placeholder="例如，产品研发组" autocomplete="off" />
+            <button type="button" id="import-roles" class="secondary"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#upload"/></svg>导入角色文件</button>
+            <input type="file" id="roster-file" accept=".md" hidden />
+          </div>
+          <small>可将角色清单 .md 拖入这里。导入后可编辑每个角色。</small>
+        </div>
+        <div class="role-grid">
+          <section id="role-picker">
+            <div class="label" id="role-count">团队成员</div>
+            <div id="role-list"></div>
+            <button id="append-role" type="button" class="subtle"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#plus"/></svg>添加角色</button>
           </section>
-          <section id="delivery-section" hidden>
-            <h2>送审当前稿</h2>
-            <p>可提供已知稿件或核验文件的工作区相对路径，每行一条；路径可留空。</p>
-            <button id="delivery-refresh" type="button">刷新送审状态</button>
-            <div id="delivery-list"></div>
+          <section class="role-fields">
+            <div class="row">
+              <label>角色名称<input id="role-name" maxlength="120" placeholder="例如，项目经理" autocomplete="off" /></label>
+              <label>角色 ID<input id="role-id" maxlength="64" placeholder="project_manager" spellcheck="false" autocomplete="off" /></label>
+            </div>
+            <small>角色 ID 以小写字母开头，可含小写字母、数字、下划线和短横线。</small>
+            <label for="role-prompt">角色提示词<span id="prompt-count"></span></label>
+            <textarea id="role-prompt" rows="8" placeholder="描述角色的职责、工作边界，以及需要交付的成果…"></textarea>
+            <button type="button" id="remove-role" class="subtle danger"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#trash"/></svg>移除此角色</button>
           </section>
-          <h2>待答问题</h2>
-          <div id="questions"></div>
-          <h2>目标与最终成果</h2>
-          <div id="goals"></div>
-          <h2>任务交付</h2>
-          <div id="task-results"></div>
-        </aside>
+        </div>
+        <label id="observe-option"><input type="checkbox" id="observe-new" checked /> 允许本机操作者只读旁观 Agent 间私聊与协作事件</label>
+      </fieldset>
       </div>
-      <p id="notice" role="alert"></p>
-    </main>
-    <script src="/static/workbench.js" defer></script>
-  </body>
+      <div id="editor-error" role="alert"></div>
+      <footer><small id="setup-status" role="status"></small>
+        <button id="cancel-editor" type="button" class="secondary">取消</button>
+        <button class="primary" id="save-team">创建团队</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <header><h2 id="settings-title">旁观设置</h2><button id="close-settings" type="button" class="icon-btn" aria-label="关闭设置" title="关闭设置"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#close"/></svg></button></header>
+    <div class="modal-body">
+      <p id="setting-description"></p>
+      <p>关闭后，工作台会清空当前旁观视图。成员的原始聊天记录仍保留。</p>
+      <div class="actions">
+        <button id="observe-all" class="secondary">允许查看全部历史</button>
+        <button id="observe-off" class="secondary danger">关闭旁观</button>
+      </div>
+    </div>
+  </dialog>
+  <div id="notice" role="status"></div>
+</body>
 </html>

@@ -1,0 +1,333 @@
+"use strict";
+
+function resetDeliveries(preserve = false) {
+  state.deliveryTasks = [];
+  if (!preserve) state.deliveryDrafts.clear();
+  state.deliveryFetch++;
+  $("delivery-section").hidden = true;
+  $("delivery-list").replaceChildren();
+}
+async function refreshDeliveries(team, generation) {
+  if (!team || state.actor !== "local-operator") return;
+  const fetchId = ++state.deliveryFetch;
+  try {
+    const result = await api(`/v1/teams/${encodeURIComponent(team)}/delivery-requests`);
+    if (generation !== state.generation || team !== state.team || fetchId !== state.deliveryFetch || state.actor !== "local-operator") return;
+    state.deliveryTasks = result.tasks || [];
+    renderDeliveries();
+  } catch (error) {
+    if (generation === state.generation && team === state.team && fetchId === state.deliveryFetch)
+      notice(`送审状态加载失败：${error.message}`);
+  }
+}
+const requestLabel = {queued: "排队中", running: "准备中", submitted: "已送审", approved: "已通过", returned: "已退回", stale: "已过期", cancelled: "已取消", blocked: "受阻"};
+function renderDeliveries() {
+  const section = $("delivery-section"), list = $("delivery-list");
+  section.hidden = state.actor !== "local-operator";
+  list.replaceChildren();
+  if (section.hidden) return;
+  if (!state.deliveryTasks.length) list.append(element("p", "暂无可显示的任务", "empty"));
+  for (const task of state.deliveryTasks) {
+    const row = element("div", null, "delivery-row");
+    row.append(element("strong", `任务 ${task.id.slice(0, 8)} · 修订 ${task.revision} · ${taskStatus[task.status] || task.status}`));
+    row.append(element("p", `目标 ${task.goal_id.slice(0, 8)} · 负责人 ${nameOf(task.owner_id)} · 主审 ${nameOf(task.reviewer_id)}`));
+    if (task.request) {
+      const r = task.request;
+      row.append(element("p", `请求 ${r.id.slice(0, 8)} · ${requestLabel[r.status] || r.status}${r.submission_id ? ` · 提交 ${r.submission_id}` : ""}${r.review_id ? ` · 审查 ${r.review_id}` : ""}${r.review_decision ? ` · ${r.review_decision}` : ""}${r.reason ? ` · ${r.reason}` : ""}`));
+    }
+    let draft = state.deliveryDrafts.get(task.id);
+    if (!draft || draft.revision !== task.revision) {
+      draft = {revision: task.revision, paths: "", note: "", pending: null, busy: false};
+      state.deliveryDrafts.set(task.id, draft);
+    }
+    const paths = element("textarea"); paths.rows = 2; paths.placeholder = "相对路径，每行一条（可留空）"; paths.value = draft.paths;
+    paths.setAttribute("aria-label", `任务 ${task.id.slice(0, 8)} 文件路径`);
+    paths.oninput = () => { draft.paths = paths.value; };
+    const note = element("input"); note.placeholder = "补充说明（可留空）"; note.value = draft.note;
+    note.setAttribute("aria-label", `任务 ${task.id.slice(0, 8)} 送审说明`);
+    note.oninput = () => { draft.note = note.value; };
+    const button = element("button", draft.busy ? "正在请求…" : "送审当前稿");
+    button.type = "button";
+    button.disabled = draft.busy || task.goal_status !== "active"
+      || !["ready", "assigned", "returned"].includes(task.status)
+      || ["queued", "running"].includes(task.request?.status);
+    button.onclick = () => submitDelivery(task, draft);
+    row.append(paths, note, button); list.append(row);
+  }
+}
+async function submitDelivery(task, draft) {
+  const team = state.team, generation = state.generation;
+  const body = {expected_revision: task.revision, paths: draft.paths.split(/\r?\n/).map(x => x.trim()).filter(Boolean)};
+  if (draft.note.trim()) body.note = draft.note.trim();
+  const signature = JSON.stringify(body);
+  if (!draft.pending || draft.pending.signature !== signature) draft.pending = {signature, request_id: key()};
+  draft.busy = true; renderDeliveries();
+  try {
+    const result = await api(`/v1/teams/${encodeURIComponent(team)}/tasks/${encodeURIComponent(task.id)}/delivery-requests`, {
+      method: "POST", body: JSON.stringify({...body, request_id: draft.pending.request_id}),
+    });
+    if (generation !== state.generation || team !== state.team) return;
+    const current = state.deliveryTasks.find(item => item.id === task.id && item.revision === task.revision);
+    if (current) current.request = result;
+    state.deliveryFetch++;
+    draft.pending = null;
+    notice("送审请求已接收；请查看任务回执状态。");
+    refreshDeliveries(team, generation);
+  } catch (error) {
+    if (generation !== state.generation || team !== state.team) return;
+    if (error.status === 409 || error.status === 404 || error.status === 422) draft.pending = null;
+    notice(`送审请求未确认：${error.message}；请刷新状态，修订变化后重新填写。`);
+    refreshDeliveries(team, generation);
+  } finally {
+    if (generation === state.generation && team === state.team) { draft.busy = false; renderDeliveries(); }
+  }
+}
+
+
+const taskStatus = {
+  assigned: "已指派",
+  ready: "就绪",
+  waiting_dependencies: "等待依赖",
+  pending_review: "待验",
+  returned: "已退回",
+  accepted: "已通过",
+  needs_recheck: "待复核",
+};
+
+function resetTaskResults() {
+  state.tasks = [];
+  state.openTask = null;
+  state.taskFetch++;
+  $("task-results").replaceChildren();
+}
+
+function renderTaskResults() {
+  const list = $("task-results");
+  list.replaceChildren();
+  if (!state.tasks.length) list.append(element("p", "暂无可读任务", "empty"));
+  for (const task of state.tasks) {
+    const row = element("div", null, "goal");
+    const button = element("button", `${task.terms.deliverables[0]} · ${taskStatus[task.status] || task.status}`);
+    button.type = "button";
+    button.setAttribute("aria-expanded", "false");
+    button.setAttribute("aria-controls", `task-detail-${task.id}`);
+    button.onclick = () => {
+      if (state.openTask === task.id) {
+        state.openTask = null;
+        state.taskFetch++;
+        renderTaskResults();
+      } else {
+        renderTaskResults();
+        openTaskResult(task.id);
+      }
+    };
+    const detail = element("div");
+    detail.id = `task-detail-${task.id}`;
+    row.append(button, detail);
+    list.append(row);
+  }
+}
+
+function addResultNotes(parent, title, notes) {
+  if (!notes.length) return;
+  const list = element("ul");
+  for (const note of notes) list.append(element("li", note));
+  parent.append(element("strong", title), list);
+}
+
+function resultVersionList(versions) {
+  const list = element("ul");
+  for (const version of versions) {
+    const link = element("a", `${version.source_path} · v${version.version}`);
+    link.href = `/v1/artifacts/${encodeURIComponent(version.artifact_id)}/versions/${encodeURIComponent(version.version)}`;
+    link.download = version.source_path.split(/[\\/]/).pop();
+    const item = element("li");
+    item.append(link, element("div", `版本 ID：${version.version_id}`));
+    list.append(item);
+  }
+  return list;
+}
+
+async function openTaskResult(taskId) {
+  const detail = $(`task-detail-${taskId}`);
+  if (!detail) return;
+  state.openTask = taskId;
+  const request = ++state.taskFetch;
+  detail.previousElementSibling.setAttribute("aria-expanded", "true");
+  detail.textContent = "正在读取交付详情";
+  try {
+    const task = await api(`/v1/teams/${encodeURIComponent(state.team)}/tasks/${encodeURIComponent(taskId)}`);
+    if (request !== state.taskFetch) return;
+    const result = task.result;
+    detail.replaceChildren(element("p", `任务修订 ${task.revision} · ${taskStatus[task.status] || task.status}`));
+    if (result.stale_input_versions.length)
+      detail.append(element("strong", "需复核的旧输入版本"), resultVersionList(result.stale_input_versions));
+    if (!result.submissions.length) detail.append(element("p", "暂无可读提交", "empty"));
+    for (const submission of result.submissions) {
+      const entry = element("details");
+      const current = submission.id === result.current_submission_id;
+      entry.open = current;
+      entry.append(element("summary", `${current ? "当前提交" : "历史提交"} · 修订 ${submission.task_revision} · ${formatTime(submission.created_at)}`));
+      entry.append(element("p", `提交 ${submission.id} · 负责人 ${nameOf(submission.owner_id)}`));
+      if (submission.previous_return_id) entry.append(element("p", `关联退回决定 ${submission.previous_return_id}`));
+      entry.append(resultVersionList(submission.versions));
+      addResultNotes(entry, "验证证据", submission.evidence);
+      addResultNotes(entry, "遗留问题", submission.open_issues);
+      const review = submission.review;
+      if (review) {
+        entry.append(element("p", `${review.decision === "approved" ? "通过" : "退回"} · 主审 ${nameOf(review.reviewer_id)} · ${formatTime(review.created_at)}`));
+        entry.append(element("p", `审查决定 ${review.id}`));
+        addResultNotes(entry, "审查依据", review.findings.map((finding) =>
+          `${finding.requirement}：${finding.met ? "通过" : "未通过"}；${finding.evidence}`));
+        if (review.expected) entry.append(element("p", `退回预期：${review.expected}`));
+        addResultNotes(entry, "复验项", review.recheck_items);
+      } else {
+        entry.append(element("p", "尚无审查决定"));
+      }
+      detail.append(entry);
+    }
+  } catch (error) {
+    if (request === state.taskFetch) detail.textContent = error.message;
+  }
+}
+async function refreshApprovals(team, generation) {
+  const request = ++state.approvalFetch;
+  try {
+    const approvals = await api(`/v1/teams/${encodeURIComponent(team)}/approvals`);
+    if (generation !== state.generation || team !== state.team || request !== state.approvalFetch || state.actor !== "local-operator") return;
+    state.approvals = approvals.filter((a) => a.status === "awaiting_approval");
+    renderApprovals();
+  } catch (e) {
+    if (generation === state.generation && team === state.team && request === state.approvalFetch) notice(`审批列表加载失败：${e.message}`);
+  }
+}
+function safeRepository(value) {
+  // Display only a sanitized address; the original remains in the signed decision body.
+  return String(value).replace(/(\w+:\/\/)[^/@\s]+@/g, "$1[已隐藏]@").replace(/^[^/@\s]+@/, "[已隐藏]@").replace(/[?#].*$/, "?[已隐藏]");
+}
+function renderApprovals() {
+  renderAttention();
+  const section = $("approval-section");
+  section.hidden = state.actor !== "local-operator";
+  const list = $("approvals");
+  list.replaceChildren();
+  if (section.hidden) return;
+  if (!state.approvals.length) list.append(element("p", "暂无待审批推送", "empty"));
+  for (const approval of state.approvals) {
+    const row = element("div", null, "approval");
+    row.append(element("strong", "推送请求"),
+      element("div", `仓库：${safeRepository(approval.remote_repository ?? approval.repository)}`),
+      element("div", `目标 ref：${approval.ref}`),
+      element("div", `提交 SHA：${approval.sha}`),
+      element("div", `摘要：${approval.digest}`));
+    if (approval.member_id) row.append(element("div", `申请人：${nameOf(approval.member_id)}`));
+    for (const [decision, label] of [["approve", "批准此提交"], ["reject", "拒绝"]]) {
+      const button = element("button", label);
+      button.type = "button";
+      button.disabled = !!state.approvalRequests.get(approval.approval_id)?.busy;
+      button.onclick = () => decideApproval(approval, decision);
+      row.append(button);
+    }
+    list.append(row);
+  }
+}
+async function decideApproval(approval, decision) {
+  const team = state.team, generation = state.generation;
+  let pending = state.approvalRequests.get(approval.approval_id);
+  if (pending?.busy) return;
+  if (pending && pending.decision !== decision) {
+    notice("上次决定的结果尚未确认，请重试相同决定或刷新审批列表。");
+    return;
+  }
+  if (!pending) pending = {request_id: key(), decision, busy: false};
+  pending.busy = true;
+  state.approvalRequests.set(approval.approval_id, pending);
+  renderApprovals();
+  try {
+    await api(`/v1/approvals/${encodeURIComponent(approval.approval_id)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({request_id: pending.request_id, decision, action: approval.action,
+        repository: approval.repository, ref: approval.ref, sha: approval.sha, digest: approval.digest}),
+    });
+    if (generation !== state.generation || team !== state.team) return;
+    state.approvals = state.approvals.filter((a) => a.approval_id !== approval.approval_id);
+    state.approvalRequests.delete(approval.approval_id);
+    notice(decision === "approve" ? "已批准该提交的推送" : "已拒绝该推送");
+    await refreshApprovals(team, generation);
+  } catch (e) {
+    if (generation === state.generation && team === state.team) notice(`审批结果未确认：${e.message}；可重试相同决定`);
+  } finally {
+    pending.busy = false;
+    if (generation === state.generation && team === state.team) renderApprovals();
+  }
+}
+
+function renderGoals() {
+  const goals = $("goals");
+  goals.replaceChildren();
+  const opening = state.messages.filter(m => m.kind === "assignment" && !state.goals.some(g => g.source_message_id === m.id));
+  if (!state.goals.length && !opening.length) goals.append(element("p", "布置任务后，在这里查看进展与成果。", "empty"));
+  for (const message of opening.reverse()) {
+    const row = element("div", null, "goal");
+    row.append(element("strong", assignmentStatus(message)), element("div", messageSummary(message.id)));
+    goals.append(row);
+  }
+  for (const g of [...state.goals].reverse()) {
+    const row = element("div", null, "goal");
+    row.append(
+      element(
+        "strong",
+        ({active: "活动中", queued: "排队中", completed: "已完成", failed: "未完成", cancelled: "已取消", timed_out: "已超时"})[g.status] || g.status,
+      ),
+      element("div", `来源：${messageSummary(g.source_message_id)}`),
+      element("div", `修订 ${g.revision}`),
+    );
+    const finalVersions = g.status === "completed" ? g.terminal?.frozen?.final_versions || [] : [];
+    const finalIds = new Set(finalVersions.map((version) => version.version_id));
+    const previews = state.actor === "local-operator"
+      ? (g.candidate_previews || []).filter((version) => !finalIds.has(version.version_id))
+      : [];
+    if (previews.length) {
+      row.append(element("strong", "候选预览（未验收）"), resultVersionList(previews));
+    }
+    if (finalVersions.length) {
+      row.append(element("strong", "最终成果"), resultVersionList(finalVersions));
+    }
+    goals.append(row);
+  }
+}
+function renderQuestions() {
+  const list = $("questions");
+  list.replaceChildren();
+  const pending = state.questions.filter((q) => !q.answer_message_id);
+  if (!pending.length) list.append(element("p", "暂无待答问题", "empty"));
+  for (const q of pending) {
+    const message = state.messages.find((m) => m.id === q.question_id);
+    if (!message) continue;
+    const row = element("div", null, "question");
+    row.append(
+      element("strong", nameOf(q.asker_id)),
+      element("div", message.text.slice(0, 120)),
+      element("small", message.recipient_id ? `私聊 · ${nameOf(q.asker_id)}` : "群聊"),
+    );
+    if (state.actor === "local-operator") {
+      const answer = element("button", "答复");
+      answer.type = "button";
+      answer.onclick = () => {
+        openConversation(peerOf(message));
+        setReply(message);
+      };
+      row.append(answer);
+    }
+    list.append(row);
+  }
+}
+
+function renderAttention() {
+  const count = state.questions.filter(q => !q.answer_message_id).length + state.approvals.length;
+  const label = count ? String(count) : "";
+  $("attention").hidden = !count;
+  $("attention").textContent = label;
+  $("inbox").hidden = !count || !operator();
+  $("inbox").textContent = count ? `有 ${count} 项提问或审批待处理　查看 →` : "";
+}

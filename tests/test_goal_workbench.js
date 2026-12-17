@@ -1,10 +1,12 @@
-const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const vm = require('vm'), assert = require('assert');
 class E {
   constructor(tag = 'div') { this.tag = tag; this.children = []; this.textContent = ''; this.value = ''; this.selectedOptions = []; }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = [...items]; }
   setAttribute() {}
   addEventListener() {}
+  querySelector() { return this.children[0] || new E(); }
+  remove() {}
   querySelectorAll() { return []; }
 }
 const nodes = new Map();
@@ -12,7 +14,7 @@ const document = {getElementById(id) { if (!nodes.has(id)) nodes.set(id, new E()
 let stream, requests = 0;
 class EventSource { constructor() { this.handlers = {}; stream = this; } addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); } emit(type, data) { for (const fn of this.handlers[type] || []) fn({data: JSON.stringify(data)}); } }
 const context = vm.createContext({document, EventSource, fetch: async () => { requests++; throw Error('unexpected fetch'); }, crypto: {randomUUID: () => 'id'}, console, Map, Set, URL});
-vm.runInContext(fs.readFileSync('collaboration_runtime/static/workbench.js', 'utf8').replace('loadTeams().catch((e) => notice(e.message));', ''), context);
+require('./workbench_scripts.cjs')(context);
 vm.runInContext(`state.team='team'; state.actor='member'; state.generation=1; state.goals=[{id:'g',source_message_id:'m',status:'queued',revision:1}]; connect('',1); render();`, context);
 const goal = (status, extra = {}) => ({id:'g', source_message_id:'m', revision:2, status, ...extra});
 stream.emit('goal.activated', {goal: goal('active')});

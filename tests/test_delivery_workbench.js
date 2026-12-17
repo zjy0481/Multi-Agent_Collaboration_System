@@ -1,4 +1,4 @@
-const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const vm = require('vm'), assert = require('assert');
 class E {
   constructor(tag='div') { this.tag=tag; this.children=[]; this.value=''; this.hidden=false; this.disabled=false; this.textContent=''; }
   append(...items) { this.children.push(...items); }
@@ -11,8 +11,7 @@ const document={getElementById(id){ if(!nodes.has(id)) nodes.set(id,new E()); re
 let requests=[];
 const fetch=async (url, options={}) => { requests.push({url,options}); return {ok:true,status:200,json:async()=>options.method==='POST'?{id:'request-1',status:'queued'}:{tasks:[]}}; };
 const context=vm.createContext({document,fetch,crypto:{randomUUID:()=> 'unique-id'},console,Map,Set,URL,EventSource:function(){}});
-let source=fs.readFileSync('collaboration_runtime/static/workbench.js','utf8').replace('loadTeams().catch((e) => notice(e.message));','');
-vm.runInContext(source, context);
+require('./workbench_scripts.cjs')(context);
 (async()=>{
   await vm.runInContext(`(async()=>{
     state.team='team'; state.actor='local-operator'; state.generation=1;
