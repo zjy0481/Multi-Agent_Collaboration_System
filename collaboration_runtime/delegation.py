@@ -125,13 +125,16 @@ class DelegationService:
             );
             CREATE TABLE IF NOT EXISTS delegation_events (
                 seq INTEGER PRIMARY KEY REFERENCES collaboration_events(seq),
-                data TEXT NOT NULL
+                data TEXT NOT NULL,
+                occurred_at TEXT
             );
             CREATE TABLE IF NOT EXISTS delegation_notifications (
                 message_id TEXT PRIMARY KEY REFERENCES team_messages(id),
                 event_id INTEGER NOT NULL REFERENCES delegation_events(seq)
             );
         """)
+        if "occurred_at" not in {row["name"] for row in self.db.execute("PRAGMA table_info(delegation_events)")}:
+            self.db.execute("ALTER TABLE delegation_events ADD COLUMN occurred_at TEXT")
         self.results = TaskResults(self)
 
     def proposal_team(self, proposal_id):
@@ -416,7 +419,8 @@ class DelegationService:
 
     def _emit(self, team_id, event_type, record):
         seq = self.collaboration._event(team_id, event_type, record["id"])
-        self.db.execute("INSERT INTO delegation_events VALUES (?, ?)", (seq, json.dumps(record)))
+        self.db.execute("INSERT INTO delegation_events(seq, data, occurred_at) VALUES (?, ?, ?)",
+                        (seq, json.dumps(record), _now()))
         return seq
 
     def _notify(self, team_id, actor, event_id, *, recipient, targets, text, mentions, purpose, completed_targets=()):

@@ -43,6 +43,7 @@ from .goal_lifecycle import (
 )
 from .local_auth import LocalAuth, Principal, SESSION_COOKIE, operator_credential
 from .model import ChatCompletionsModel, ModelPaused, load_model, read_llm_config
+from .observation import ObservationInput, ObservationService, message_filter
 from .roles import ROLE_ID_PATTERN, RoleDefinition, RoleFileError, parse_roles, roster_name
 from .runtime import DEFAULT_MAX_STEPS, RETRY_EVENT_TYPES, ROLES, Runtime, TurnConflict
 from .sandbox import DockerSandbox
@@ -237,6 +238,7 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
             app.state.workspace = workspace
             app.state.auth = auth
             app.state.collaboration = collaboration
+            app.state.observation = ObservationService(collaboration)
             app.state.delegation = delegation
             app.state.experience = experience
             app.state.experience_tools = experience_tools
@@ -497,6 +499,45 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
     @app.get("/v1/teams/{team_id}/snapshot")
     async def team_snapshot(team_id: str, actor: Identity):
         return app.state.collaboration.snapshot(team_id, actor)
+
+    @app.get("/v1/teams/{team_id}/observation", dependencies=[Depends(_require_operator)])
+    async def observation(team_id: str, actor: Identity, token: Credential,
+                          before: int | None = Query(None, ge=1, lt=2**63),
+                          limit: int = Query(100, ge=1, le=200)):
+        return app.state.observation.snapshot(team_id, actor, before, limit,
+                                              display=message_filter(token, configured_host_token))
+
+    @app.put("/v1/teams/{team_id}/observation", dependencies=[Depends(_require_operator)])
+    async def configure_observation(team_id: str, body: ObservationInput):
+        return app.state.observation.configure(team_id, body)
+
+    @app.get("/v1/teams/{team_id}/observation/events", dependencies=[Depends(_require_operator)],
+             response_class=EventSourceResponse)
+    async def observation_events(team_id: str, actor: Annotated[Principal, Depends(_team_identity)],
+                                 token: Credential, after: str | None = None,
+                                 last_event_id: Annotated[str | None, Header()] = None, follow: bool = True):
+        service = app.state.observation
+        display = message_filter(token, configured_host_token)
+        settings = service.settings(team_id)
+        scope = service.scope(settings)
+        position = service.chat.resume_position(team_id, actor, last_event_id if last_event_id is not None else after,
+                                                scope=scope)
+        while app.state.auth.resolve(token) == actor:
+            if position is None or settings != service.settings(team_id):
+                yield ServerSentEvent(event="stream.reset", data={"reason": "snapshot_required"})
+                return
+            head = service.chat._head(team_id)
+            if position < head:
+                items = service.read(team_id, settings, position, 100, display=display)
+                position = items[-1]["seq"] if len(items) == 100 else head
+                if items:
+                    yield ServerSentEvent(event="observation.batch", data={"items": items},
+                                          id=service.chat.cursor(team_id, actor, position, scope=scope))
+                if position < head:
+                    continue
+            if not follow:
+                return
+            await asyncio.sleep(0.5)
 
     @app.get("/v1/teams/{team_id}/approvals", dependencies=[Depends(_require_operator)])
     async def pending_approvals(team_id: str, actor: Identity):

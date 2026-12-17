@@ -740,12 +740,12 @@ class CollaborationService:
         return self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM collaboration_events WHERE team_id = ?",
                                (team_id,)).fetchone()[0]
 
-    def cursor(self, team_id, actor, seq):
-        data = f"{team_id}:{actor.id}:{seq}".encode("utf-8")
+    def cursor(self, team_id, actor, seq, *, scope=""):
+        data = f"{team_id}:{actor.id}:{seq}{scope}".encode("utf-8")
         signature = hmac.digest(self.auth.cursor_key, data, "sha256").hex()
         return f"{seq}.{signature}"
 
-    def resume_position(self, team_id, actor, token):
+    def resume_position(self, team_id, actor, token, *, scope=""):
         self.team(team_id, actor)
         if not token or len(token) > 84 or not token.isascii():
             return None
@@ -753,7 +753,7 @@ class CollaborationService:
             seq = int(token.partition(".")[0])
         except ValueError:
             return None
-        if seq < 0 or not hmac.compare_digest(self.cursor(team_id, actor, seq), token):
+        if seq < 0 or not hmac.compare_digest(self.cursor(team_id, actor, seq, scope=scope), token):
             return None
         lower = self.db.execute("""
             SELECT seq FROM collaboration_events WHERE team_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?
