@@ -1,32 +1,56 @@
+import os
+import subprocess
 import sys
 
-from collaboration_runtime.sandbox import DockerSandbox
+import pytest
+
+from collaboration_runtime.sandbox import DockerSandbox, MUTATE_WORKSPACE_FILE, SandboxError
+
+
+def simulate_docker(monkeypatch, program):
+    """Keep real pipes and process timing while substituting the Docker CLI."""
+    container = "3" * 64
+    popen = subprocess.Popen
+    calls = []
+
+    def create_or_remove(args, **kwargs):
+        if args[:2] == ["docker", "create"]:
+            calls.append("create")
+            return subprocess.CompletedProcess(args, 0, (container + "\n").encode(), b"")
+        assert args == ["docker", "rm", "-f", container]
+        calls.append("remove")
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    def start(args, **kwargs):
+        assert args == ["docker", "start", "-a", container]
+        calls.append("start")
+        return popen([sys.executable, "-c", program], **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", create_or_remove)
+    monkeypatch.setattr(subprocess, "Popen", start)
+    return calls
 
 
 def test_run_timings_are_opt_in_and_measure_cli_wall_time(tmp_path, monkeypatch):
     sandbox = DockerSandbox(tmp_path)
-    # Substitute a local process for Docker; no daemon or additional process is needed.
-    monkeypatch.setattr(sandbox, "_base", lambda *args: [sys.executable, "-c", "print('ok')"])
+    calls = simulate_docker(monkeypatch, "print('ok')")
     plain = sandbox.run("developer", "ignored")
     measured = sandbox.run("developer", "ignored", measure_timings=True)
     assert "timings" not in plain
     assert measured["stdout"].strip() == "ok"
     assert 0 <= measured["timings"]["docker_cli_seconds"] <= measured["timings"]["wall_seconds"]
-
-import os
-import subprocess
-import pytest
-from collaboration_runtime.sandbox import MUTATE_WORKSPACE_FILE, SandboxError
+    assert calls == ["create", "start", "remove"] * 2
 
 
 def test_missing_curl_suggests_local_python_and_host_search(tmp_path, monkeypatch):
     sandbox = DockerSandbox(tmp_path)
     program = "import sys; print('/bin/sh: curl: not found', file=sys.stderr); sys.exit(127)"
-    monkeypatch.setattr(sandbox, "_base", lambda *args: [sys.executable, "-c", program])
+    calls = simulate_docker(monkeypatch, program)
 
     with pytest.raises(SandboxError) as exc:
         sandbox.run("developer", "curl http://127.0.0.1:8000")
 
+    assert calls == ["create", "start", "remove"]
     message = str(exc.value)
     assert "exit 127" in message and "curl: not found" in message
     assert "urllib.request" in message and "search_web and read_source" in message

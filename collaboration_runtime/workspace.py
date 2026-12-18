@@ -1,17 +1,20 @@
 """Workspace authorization and tool handlers shared by turns and artifact views."""
 
 import asyncio
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from .artifacts import ArtifactError, ArtifactNotFound, ArtifactStore
-from .sandbox import SandboxError
+from .sandbox import SandboxError, container_call
+from .validation_runner import MAX_EXPANDED, distinct_paths
+from .validation_tools import ASSERTION_FORMAT
 from .validation_feedback import validation_feedback
 from .search import SearchError
 from .source_fetch import SourceHTTPError, SourceReadError, cache_fallback_url_allowed, fetch_public_source
@@ -58,10 +61,71 @@ class WriteArgs(PathArgs):
     content: str
 
 
+class PatchArgs(PathArgs):
+    operation: Literal["replace", "append"] = "replace"
+    old_text: str | None = Field(default=None, max_length=12_000)
+    new_text: str = Field(max_length=12_000)
+    expected_sha256: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
+
+    @model_validator(mode="after")
+    def check_operation(self):
+        if self.operation == "replace" and not self.old_text:
+            raise ValueError("replace requires a nonempty exact old_text")
+        if self.operation == "append" and (self.old_text is not None or not self.expected_sha256 or not self.new_text):
+            raise ValueError("append requires expected_sha256 and nonempty new_text; omit old_text")
+        return self
+
+
 class CommandArgs(ToolArgs):
     command: Text
     artifact_version_ids: list[Identifier] = Field(default_factory=list, max_length=16)
     measure_timings: bool = False
+
+
+AssertionId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")]
+ExitCode = Annotated[int, Field(ge=0, le=255)]
+
+
+class ValidationInput(ToolArgs):
+    version_id: Identifier
+    path: Annotated[str, StringConstraints(min_length=1, max_length=512)] | None = Field(
+        default=None, description="Destination relative path; defaults to the published source_path.")
+    executable: bool = Field(default=False, description="Materialize with execute permission, or require owner execute permission in a ZIP.")
+
+
+class ValidationCommandArgs(ToolArgs):
+    browser: bool = Field(default=False, strict=True)
+    command: Text | None = None
+    mode: Literal["test", "probe"] = "test"
+    assertion_ids: list[AssertionId] = Field(default_factory=list, max_length=256)
+    expected_exit_codes: list[ExitCode] = Field(default_factory=lambda: [0], min_length=1, max_length=16)
+
+    @model_validator(mode="after")
+    def check_expectations(self):
+        if len(set(self.expected_exit_codes)) != len(self.expected_exit_codes):
+            raise ValueError("expected_exit_codes must be distinct")
+        if len(set(self.assertion_ids)) != len(self.assertion_ids):
+            raise ValueError("assertion_ids must be distinct")
+        if self.command is None:
+            if self.browser or self.assertion_ids or self.expected_exit_codes != [0]:
+                raise ValueError("command is required when declaring execution expectations")
+        elif "\x00" in self.command:
+            raise ValueError("command must not contain NUL")
+        elif self.mode == "test" and (not self.assertion_ids or self.expected_exit_codes != [0]):
+            raise ValueError("test mode requires nonempty assertion_ids and expected_exit_codes=[0]")
+        elif self.mode == "probe" and self.assertion_ids:
+            raise ValueError("probe mode declares expected exit codes; omit assertion_ids")
+        return self
+
+
+class RunValidationArgs(ValidationCommandArgs):
+    command: Text
+    inputs: list[ValidationInput] = Field(max_length=16)
+
+
+class VerifyPackageArgs(ValidationCommandArgs):
+    version_id: Identifier
+    manifest: list[ValidationInput] = Field(min_length=1, max_length=128)
 
 
 class PublishArgs(PathArgs):
@@ -101,16 +165,36 @@ class SourceRecordArgs(TextWindowArgs):
 
 
 TOOLS = {
-    "read_file": (PathArgs, "Read a UTF-8 file from your private workspace using a workspace-relative POSIX path "
+    "read_file": (PathArgs, "Read a UTF-8 file and its current sha256 from your private workspace using a workspace-relative POSIX path "
                    "without the /workspace/ prefix."),
     "create_file": (WriteArgs, "Create a new UTF-8 file in your private workspace. It fails if the path exists. "
                     "Use an existing draft when restarting or revising; use read_file and update_file to continue it."),
     "update_file": (WriteArgs, "Replace an existing UTF-8 file in your private workspace."),
+    "apply_patch": (PatchArgs, "Atomically edit part of an existing UTF-8 workspace file. Replace one exact unique "
+                    "old_text with new_text, optionally pinning the current expected_sha256 from read_file. "
+                    "For operation=append, pin expected_sha256 and supply only the new_text. Fragments retain whitespace "
+                    "and are limited to 12,000 characters. On conflict read the latest file before retrying."),
     "delete_file": (PathArgs, "Delete a regular file in your private workspace."),
     "run_command": (CommandArgs, "Run a command or tests in your workspace. Pass exact artifact version IDs to import them read-only. "
-                    "The sandbox has no external network. Use Python urllib.request for local HTTP tests. "
+                    "Every call starts a fresh /bin/sh container with no external network and a 20-second limit. "
+                    "Use workspace-relative paths, /inputs/<version_id>/artifact for versions explicitly listed in artifact_version_ids, "
+                    "and the private workspace to retain files across calls. /tmp is fresh and noexec. "
+                    "Use POSIX shell syntax or Python; use Python urllib.request for local HTTP tests. "
                     "Use Python zipfile to inspect or extract ZIP archives. "
+                    "Use run_validation for version-pinned integration checks and verify_package for clean ZIP verification. "
                     "Set measure_timings only when diagnosing sandbox latency."),
+    "run_validation": (RunValidationArgs, "Run a declared check in a clean disposable workspace with no network. "
+                       "Supply exact authorized inputs as {version_id,path?,executable?}; each is verified and materialized "
+                       "at its relative path, defaulting to source_path. No private role files carry over. "
+                       "The relative input tree is read-only throughout execution; use /scratch for temporary files and writable copies. "
+                       "Set browser=true only for a UI check when the host offers a browser image. "
+                       "The total container deadline is 70 seconds and /tmp remains noexec. For a probe, set mode=probe "
+                       "and declare expected_exit_codes. For a test declare assertion_ids and use the following report. " + ASSERTION_FORMAT),
+    "verify_package": (VerifyPackageArgs, "Verify an authorized ZIP version against a complete manifest of authorized file versions "
+                        "as {version_id,path?,executable?}. List every expected file and set executable=true for executable scripts. "
+                        "Checks safe paths, file sizes, exact SHA-256 content and executable permissions before extracting into a "
+                        "fresh read-only workspace. Use /scratch for temporary files and writable copies. Optionally provide an acceptance command with test assertion_ids, or mode=probe "
+                        "with expected_exit_codes. The optional browser profile follows run_validation. The same 70-second isolated limit applies. " + ASSERTION_FORMAT),
     "list_workspace_readers": (ToolArgs, "List eligible participants for your artifact publication."),
     "publish_artifact": (PublishArgs, "Publish by workspace path to eligible reader session or member IDs. For a first edition omit artifact_id; "
                          "for a revision reuse the artifact_id from your publication receipt. An unchanged operator preview may reuse its existing version unless force_new_version=true. "
@@ -263,7 +347,7 @@ class WorkspaceService:
         details = self.assistant_details(parent_session_id=parent_session_id, session_id=session_id,
                                          scope_id=scope_id, prompt=prompt, version_ids=version_ids,
                                          allowed_tools=allowed_tools)
-        await asyncio.to_thread(self.sandbox.prepare, details["workspace_id"])
+        await self._container_call(self.actor(parent_session_id), "prepare", self.sandbox.prepare, details["workspace_id"])
         with self.db:
             self.install_assistant(details)
         return self.actor(session_id)
@@ -297,6 +381,22 @@ class WorkspaceService:
         if any(item["version_id"] == version_id for item in self._own_versions(actor)):
             return self.artifacts.resolve(actor.team_id, actor.session_id, version_id)
         raise ArtifactNotFound("Artifact version not found")
+
+    def _validation_inputs(self, actor: Actor, requested: list[ValidationInput]) -> tuple[list[dict], dict[str, Path]]:
+        manifest = []
+        mounts = {}
+        for item in requested:
+            metadata, source = self._resolve(actor, item.version_id)
+            manifest.append({"version_id": item.version_id, "path": item.path or metadata["source_path"],
+                             "sha256": metadata["sha256"], "size": metadata["size"], "executable": item.executable})
+            mounts[item.version_id] = source
+        try:
+            distinct_paths((item["path"], False) for item in manifest)
+        except ValueError as exc:
+            raise SandboxError(str(exc)) from None
+        if sum(item["size"] for item in manifest) > MAX_EXPANDED:
+            raise SandboxError("validation input set exceeds 16 MiB")
+        return manifest, mounts
 
     def _own_versions(self, actor: Actor) -> list[dict]:
         return [
@@ -349,13 +449,14 @@ class WorkspaceService:
                 readers.append(session)
         return readers
 
-    async def execute(self, session_id: str, name: str, raw_arguments: str, *, work_message_id=None) -> dict:
+    async def execute(self, session_id: str, name: str, raw_arguments: str, *, work_message_id=None,
+                      prior_version=None) -> dict:
         try:
             actor = self.actor(session_id)
             if name not in TOOLS or not self._has_tool(actor, name):
                 return {"ok": False, "error": "Tool not available for this execution session"}
             args = TOOLS[name][0].model_validate_json(raw_arguments)
-            result = await self._execute(actor, name, args, work_message_id=work_message_id)
+            result = await self._execute(actor, name, args, work_message_id=work_message_id, prior_version=prior_version)
             self.actor(session_id)
             return {"ok": True, "result": result}
         except ValidationError as exc:
@@ -371,7 +472,7 @@ class WorkspaceService:
                 return {"ok": False, "error": str(exc),
                         "next_action": "For a first edition, omit artifact_id. For a revision, copy artifact_id "
                                        "from your previous publication receipt or your own entry in list_artifacts."}
-            if name in {"read_artifact", "run_command"}:
+            if name in {"read_artifact", "run_command", "run_validation", "verify_package"}:
                 return {"ok": False, "error": (
                     "Artifact version not found. Check the ID with list_artifacts. Ask an authorized publisher "
                     "to use publish_artifact with your session in reader_session_ids and send you the new version_id. "
@@ -393,26 +494,74 @@ class WorkspaceService:
             if name == "create_file" and isinstance(exc, SandboxError) and str(exc) == "workspace file already exists":
                 result["next_action"] = ("Reuse the existing draft. Call read_file if needed and use update_file "
                                          "for a replacement only if changes are required. Keep published versions pinned.")
+            if name == "apply_patch" and isinstance(exc, SandboxError):
+                result["next_action"] = "Read the current file with read_file and use its exact text and sha256 before retrying."
             return result
 
-    async def _execute(self, actor: Actor, name: str, args, *, work_message_id=None):
+    def _recover_publication(self, actor, args, version_id, readers, data, can_reuse):
+        """Verify the current file, audience and latest intact edition before reuse."""
+        row = self.db.execute("""
+            SELECT 1 FROM artifact_versions v WHERE v.version_id=? AND v.team_id=? AND v.author_session_id=?
+            AND NOT EXISTS (SELECT 1 FROM artifact_versions newer
+                            WHERE newer.artifact_id=v.artifact_id AND newer.version>v.version)
+        """, (version_id, actor.team_id, actor.session_id)).fetchone()
+        if not row:
+            return None
+        version = self._resolve(actor, version_id)[0]
+        if (version["scope_id"] != actor.scope_id or version["source_path"] != args.path
+                or set(readers) != set(version["reader_session_ids"])
+                or hashlib.sha256(data).hexdigest() != version["sha256"]
+                or (args.artifact_id and args.artifact_id != version["artifact_id"])
+                or (can_reuse and not can_reuse(version_id))):
+            return None
+        result = {**self._artifact_view(version), "reused": True}
+        if args.share_with_operator:
+            result["shared_with_operator"] = True
+        return result
+
+    async def _container_call(self, actor, name, function, *args, **kwargs):
+        """Keep authorization checks on the event loop and wait for hard cleanup."""
+        def check_scope():
+            current = self.actor(actor.session_id)
+            if current != actor or not self._has_tool(current, name):
+                raise WorkspaceNotFound("Execution session scope changed")
+
+        return await container_call(function, *args, check_scope=check_scope, **kwargs)
+
+    async def _execute(self, actor: Actor, name: str, args, *, work_message_id=None, prior_version=None):
         workspace = actor.workspace_id
         if name == "read_file":
             if args.path.startswith("/workspace/"):
                 raise SandboxError("Use a workspace-relative path without the /workspace/ prefix for read_file.")
-            content = await asyncio.to_thread(self.sandbox.read_bytes, workspace, args.path)
-            return {"path": args.path, "content": content.decode("utf-8")}
+            content = await self._container_call(actor, name, self.sandbox.read_bytes, workspace, args.path)
+            return {"path": args.path, "content": content.decode("utf-8"), "sha256": hashlib.sha256(content).hexdigest()}
         if name in {"create_file", "update_file"}:
             mode = "create" if name == "create_file" else "update"
-            await asyncio.to_thread(self.sandbox.write_bytes, workspace, args.path, args.content.encode("utf-8"), mode=mode)
+            await self._container_call(actor, name, self.sandbox.write_bytes, workspace, args.path, args.content.encode("utf-8"), mode=mode)
             return {"path": args.path}
+        if name == "apply_patch":
+            return await self._container_call(actor, name, self.sandbox.apply_patch, workspace, args.path,
+                                           operation=args.operation, old_text=args.old_text,
+                                           new_text=args.new_text, expected_sha256=args.expected_sha256)
         if name == "delete_file":
-            await asyncio.to_thread(self.sandbox.delete_file, workspace, args.path)
+            await self._container_call(actor, name, self.sandbox.delete_file, workspace, args.path)
             return {"path": args.path}
         if name == "run_command":
             inputs = {version_id: self._resolve(actor, version_id)[1] for version_id in args.artifact_version_ids}
             timing = {"measure_timings": True} if args.measure_timings else {}
-            return await asyncio.to_thread(self.sandbox.run, workspace, args.command, inputs=inputs, **timing)
+            return await self._container_call(actor, name, self.sandbox.run, workspace, args.command, inputs=inputs, **timing)
+        if name in {"run_validation", "verify_package"}:
+            package = None
+            if name == "run_validation":
+                manifest, mounts = self._validation_inputs(actor, args.inputs)
+            else:
+                metadata, source = self._resolve(actor, args.version_id)
+                package = {key: metadata[key] for key in ("version_id", "sha256", "size", "source_path")}
+                manifest, _ = self._validation_inputs(actor, args.manifest)
+                mounts = {args.version_id: source}
+            return await self._container_call(actor, name, self.sandbox.run_validation, workspace, inputs=mounts, manifest=manifest,
+                                           package=package, command=args.command, mode=args.mode, browser=args.browser,
+                                           assertion_ids=args.assertion_ids, expected_exit_codes=args.expected_exit_codes)
         if name == "list_workspace_readers":
             return self._readers(actor)
         if name == "publish_artifact":
@@ -425,8 +574,12 @@ class WorkspaceService:
                 on_published, can_reuse = self.goal_lifecycle.operator_preview_publisher(
                     actor.team_id, actor.session_id, work_message_id,
                 )
-            data = await asyncio.to_thread(self.sandbox.read_bytes, workspace, args.path)
+            data = await self._container_call(actor, name, self.sandbox.read_bytes, workspace, args.path)
             self.actor(actor.session_id)
+            if prior_version and not args.force_new_version:
+                reused = self._recover_publication(actor, args, prior_version, readers, data, can_reuse)
+                if reused:
+                    return reused
             result = self._artifact_view(self.artifacts.publish(
                 team_id=actor.team_id, author_session_id=actor.session_id,
                 source_path=args.path, content=data, reader_session_ids=readers,
