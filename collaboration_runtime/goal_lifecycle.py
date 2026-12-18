@@ -358,6 +358,8 @@ class GoalLifecycle:
             "effective_task_ids": frozen["effective_task_ids"],
             "accepted_task_ids": frozen["accepted_task_ids"],
             "task_acceptance": authorized_acceptances,
+            **({"validation_summary": frozen["validation_summary"]}
+               if "validation_summary" in frozen and outcome == "completed" and actor.is_operator else {}),
             "final_versions": final_versions,
             "open_question_ids": frozen["open_question_ids"],
             "closed_proposal_ids": frozen["closed_proposal_ids"],
@@ -416,6 +418,10 @@ class GoalLifecycle:
         mismatch = set(item.get("expected_version_ids", [])) - approved
         return [f"Expected {sorted(mismatch)}; approved {sorted(approved)}"] if mismatch else []
 
+    def approval_digest(self, goal_id, acceptance, approvals):
+        return self.collaboration._digest(
+            {"goal_id": goal_id, "revision": acceptance["revision"], "approvals": approvals})
+
     def _close_preview(self, team, goal, acceptance, scope):
         actor = self._lead_principal(team)
         team_id = team["team_id"]
@@ -438,8 +444,7 @@ class GoalLifecycle:
             blockers.append({"reason": "Goal acceptance has no required deliverables"})
         if any(not q["answer_message_id"] and not q["closed_at"] for q in scope["questions"]):
             blockers.append({"reason": "Related human questions remain open"})
-        confirmation = None if blockers else self.collaboration._digest(
-            {"goal_id": goal["id"], "revision": acceptance["revision"], "approvals": approvals})
+        confirmation = None if blockers else self.approval_digest(goal["id"], acceptance, approvals)
         return {"approvals": approvals, "final_version_ids": sorted(ids), "blockers": blockers, "confirmation": confirmation}
 
     def get_goal(self, team_id, actor, goal_id):
@@ -600,8 +605,9 @@ class GoalLifecycle:
                    ("version_id", "artifact_id", "version", "source_path", "sha256")},
                 "download_url": f"/v1/artifacts/{version['artifact_id']}/versions/{version['version']}"}
 
-    def _thread_message_ids(self, team_id, seeds):
-        message_ids = list(dict.fromkeys(seeds))
+    def _thread_message_ids(self, team_id, seeds, *, excluded=(), historical=()):
+        excluded = set(excluded)
+        message_ids = [message_id for message_id in dict.fromkeys(seeds) if message_id not in excluded]
         seen = set(message_ids)
         frontier = message_ids
         while frontier:
@@ -613,20 +619,114 @@ class GoalLifecycle:
                     ORDER BY seq
                 """, (team_id, *frontier))
             ]
-            frontier = [message_id for message_id in children if message_id not in seen]
+            frontier = [message_id for message_id in children if message_id not in seen and message_id not in excluded]
             seen.update(frontier)
             message_ids.extend(frontier)
-        return message_ids
+        history_until = {}
+        for root_id, cutoff in historical:
+            if root_id in seen:
+                continue
+            root = self.db.execute(
+                "SELECT seq FROM team_messages WHERE id = ? AND team_id = ?",
+                (root_id, team_id),
+            ).fetchone()
+            if root is None or root["seq"] >= cutoff:
+                continue
+            message_ids.append(root_id)
+            history_until[root_id] = cutoff
+            seen.add(root_id)
+            frontier = [root_id]
+            while frontier:
+                placeholders = ",".join("?" for _ in frontier)
+                children = [
+                    row["id"] for row in self.db.execute(f"""
+                        SELECT id FROM team_messages
+                        WHERE team_id = ? AND reply_to IN ({placeholders}) AND seq < ?
+                        ORDER BY seq
+                    """, (team_id, *frontier, cutoff))
+                ]
+                frontier = [
+                    message_id for message_id in children
+                    if message_id not in seen and message_id not in excluded
+                ]
+                seen.update(frontier)
+                message_ids.extend(frontier)
+                history_until.update(dict.fromkeys(frontier, cutoff))
+        return message_ids, history_until
 
-    def _scope_objects(self, team_id, goal_id, source_message_id):
-        questions = [dict(row) for row in self.db.execute(f"""
+    def _question_source_scope(self, team_id, message_id, anchors, excluded,
+                               promotion_cutoffs, report_event_id):
+        current = message_id
+        seen = set()
+        while current is not None and current not in seen:
+            if current in anchors:
+                return True, None
+            if current in excluded:
+                cutoff = promotion_cutoffs.get(current)
+                if report_event_id is not None and cutoff is not None:
+                    return True, cutoff
+                return False, None
+            seen.add(current)
+            row = self.db.execute(
+                "SELECT reply_to FROM team_messages WHERE id = ? AND team_id = ?",
+                (current, team_id),
+            ).fetchone()
+            if row is None:
+                break
+            current = row["reply_to"]
+        return True, None
+
+    def _scope_objects(self, team_id, goal_id, source_message_id, *, report_event_id=None):
+        # A question that was unassigned at goal closure may gain an assignment
+        # in a later promotion. It cannot exclude historical thread executions.
+        assigned_questions = [dict(row) for row in self.db.execute(f"""
             {QUESTION_ASSIGNMENTS}
             SELECT q.question_id, q.source_message_id, q.answer_message_id, q.closed_at, q.session_id,
-                   q.work_event_id, q.work_purpose
+                   q.work_event_id, q.work_purpose, a.assignment_id
             FROM question_assignments a JOIN human_questions q USING (question_id)
-            WHERE a.assignment_id = :assignment
+            JOIN team_messages m ON m.id = q.question_id
+            JOIN team_messages assignment_message ON assignment_message.id = a.assignment_id
+                AND assignment_message.team_id = m.team_id
+            WHERE (:report_event IS NULL OR (m.seq < :report_event AND assignment_message.seq < :report_event))
             ORDER BY q.rowid
-        """, {"team": team_id, "question_id": None, "assignment": source_message_id})]
+        """, {"team": team_id, "question_id": None, "report_event": report_event_id})]
+        questions = [question for question in assigned_questions if question["assignment_id"] == source_message_id]
+        excluded = {question["question_id"] for question in assigned_questions
+                    if question["assignment_id"] != source_message_id}
+        excluded.update(row["message_id"] for row in self.db.execute("""
+            SELECT s.message_id FROM message_goal_scopes s JOIN team_goals g ON g.id = s.goal_id
+            WHERE g.team_id = ? AND s.goal_id IS NOT ?
+        """, (team_id, goal_id)))
+        # A promotion made after a goal ended changes operational scope, but
+        # must not remove execution that was attributed to its historical report.
+        promotions = self.db.execute("""
+            SELECT p.source_id, p.assignment_id, a.seq AS assignment_seq FROM assignment_promotions p
+            JOIN team_messages m ON m.id = p.source_id
+            JOIN team_messages a ON a.id = p.assignment_id AND a.team_id = m.team_id
+            WHERE m.team_id = :team AND (:report_event IS NULL OR a.seq < :report_event)
+        """, {"team": team_id, "report_event": report_event_id}).fetchall()
+        promoted_source = [p["source_id"] for p in promotions if p["assignment_id"] == source_message_id]
+        excluded.update(p["source_id"] for p in promotions if p["assignment_id"] != source_message_id)
+        promotion_cutoffs = {
+            p["source_id"]: p["assignment_seq"] for p in promotions if p["assignment_id"] != source_message_id
+        }
+        scoped_messages = [row["message_id"] for row in self.db.execute(
+            "SELECT message_id FROM message_goal_scopes WHERE goal_id = ?", (goal_id,)
+        )]
+        anchors = {source_message_id, *promoted_source, *scoped_messages}
+        question_sources = []
+        historical_sources = []
+        for question in questions:
+            source_id = question["source_message_id"]
+            include, cutoff = self._question_source_scope(
+                team_id, source_id, anchors, excluded, promotion_cutoffs, report_event_id,
+            )
+            if not include:
+                continue
+            if cutoff is None:
+                question_sources.append(source_id)
+            else:
+                historical_sources.append((source_id, cutoff))
         corrections = []
         if questions:
             placeholders = ",".join("?" for _ in questions)
@@ -673,23 +773,43 @@ class GoalLifecycle:
             ]
         message_ids = list(dict.fromkeys([
             source_message_id,
-            *[row["message_id"] for row in self.db.execute(
-                "SELECT message_id FROM message_goal_scopes WHERE goal_id = ?", (goal_id,)
-            )],
+            *promoted_source,
+            *scoped_messages,
             *notification_messages,
             *[question["question_id"] for question in questions],
-            *[question["source_message_id"] for question in questions],
+            *question_sources,
             *[question["answer_message_id"] for question in questions if question["answer_message_id"]],
             *corrections,
             *assistant_messages,
         ]))
+        messages, history_until = self._thread_message_ids(
+            team_id, message_ids, excluded=excluded, historical=historical_sources,
+        )
         return {
             "questions": questions,
             "proposal_ids": proposal_ids,
             "forks": forks,
             "assistant_ids": sorted(assistant_ids),
-            "message_ids": self._thread_message_ids(team_id, message_ids),
+            "message_ids": messages,
+            "history_until": history_until,
         }
+
+    @staticmethod
+    def _validation_summary(task_acceptance, final_versions):
+        """Count only host checks attached to the accepted editions of final files."""
+        final_ids = {version["version_id"] for version in final_versions}
+        checked, proofs = set(), {}
+        # An approved independent QA task can verify upstream final files
+        # before it writes its own report. The report itself is not covered.
+        for accepted in task_acceptance.values():
+            for fact in (accepted or {}).get("validation_facts", []):
+                covered = final_ids.intersection(fact["version_ids"])
+                if covered:
+                    proofs[fact["receipt_sha256"]] = fact
+                    checked.update(covered)
+        return {"checks": len(proofs), "covered_versions": len(checked),
+                "assertions": sum(len(f["assertion_ids"]) for f in proofs.values()),
+                "browser_checks": sum(bool(f.get("browser")) for f in proofs.values())}
 
     def _freeze(self, team, goal, acceptance, evidence, final_version_ids, scope):
         goal_id = goal["id"] if goal is not None else None
@@ -731,6 +851,7 @@ class GoalLifecycle:
             "effective_task_ids": task_ids,
             "accepted_task_ids": accepted_task_ids,
             "task_acceptance": task_acceptance,
+            "validation_summary": self._validation_summary(task_acceptance, final_versions),
             "final_versions": final_versions,
             "open_question_ids": [
                 question["question_id"] for question in scope["questions"]
@@ -751,10 +872,12 @@ class GoalLifecycle:
         now = _now()
         active_tasks = []
         for question in scope["questions"]:
-            self.db.execute("""
+            closed = self.db.execute("""
                 UPDATE human_questions SET closed_at = ?
                 WHERE question_id = ? AND answer_message_id IS NULL AND closed_at IS NULL
             """, (now, question["question_id"]))
+            if closed.rowcount:
+                self.collaboration._event(team_id, "question.closed", question["question_id"])
             self.db.execute("""
                 UPDATE message_deliveries SET status = 'cancelled'
                 WHERE event_id = ? AND session_id = ? AND purpose = ? AND status = 'blocked'
@@ -841,6 +964,7 @@ class GoalLifecycle:
     def _insert_terminal(self, team_id, goal, source_message_id, outcome, actor_id, actor_kind,
                          reason, evidence, frozen, event_id, host_event_key=None):
         terminal_id = uuid4().hex
+        self.collaboration.mark_execution_limit(event_id)
         server_time = _now()
         self.db.execute("""
             INSERT INTO goal_terminal_facts
@@ -958,6 +1082,12 @@ class GoalLifecycle:
             evidence = body.evidence
             final_version_ids = sorted(set(body.final_version_ids))
             if body.outcome == "completed":
+                # An answer may arrive while a model is already deciding to
+                # close. Only its own delivery can act on it before it exits.
+                active = self.runtime.recovery.scheduled(close_call.turn.id) if close_call else None
+                if self.runtime.recovery.awaiting_answer_processing(
+                        actor, goal_id, active["event_id"] if active else -1):
+                    raise TeamConflict("Process the pending user response before closing this goal")
                 preview = self._close_preview(team, goal, acceptance, scope)
                 if preview["blockers"]:
                     raise TeamConflict("; ".join(b["reason"] for b in preview["blockers"]))
@@ -1152,6 +1282,11 @@ class GoalLifecycle:
                     raise TeamConflict("An earlier eligible goal must be activated first")
             self.db.execute("UPDATE team_goals SET status = 'active' WHERE id = ?", (goal_id,))
             event_id = self.collaboration._event(team_id, "goal.activated", goal_id)
+            # Registration may have completed long ago. Give the Lead the full brief
+            # under this activation event, without creating another chat message.
+            self.collaboration._deliver(
+                {"message_id": goal["source_message_id"], "event_id": event_id}, (actor.session_id,), "goal.active",
+            )
             receipt = {"goal_id": goal_id, "status": "active", "revision": goal["revision"],
                        "event_id": event_id}
             self.collaboration._save_receipt(key, digest, receipt)

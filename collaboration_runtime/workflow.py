@@ -1,0 +1,133 @@
+"""A safe, role-aware view of execution. No tool payloads, provider errors, or private text."""
+from collections import defaultdict
+from datetime import datetime, timezone
+import json
+
+
+def iso(at):
+    return datetime.fromtimestamp(at, timezone.utc).isoformat() if at is not None else None
+
+
+DETAIL = {
+    "started": "正在处理任务。",
+    "queued": "已保存进度，等待执行。",
+    "unfinished": "本阶段尚未交付，系统将接续处理。",
+    "waiting_human": "正在等待你回答问题。",
+    "waiting_approval": "正在等待你决定是否授权。",
+    "waiting_dependencies": "上游成果通过验收后，下游会自动开始。",
+    "uncertain": "操作结果需要核对，系统已暂停重复执行。",
+    "transient": "请求暂时中断，已保存进度，系统将自动继续。",
+    "incomplete": "审核尚未完成，系统将安排原审核人继续。",
+    "resuming": "已从上次进度继续。",
+    "blocked": "自动恢复已暂停，已保留现有成果。需要维护人员检查。",
+    "finished": "本阶段已处理。",
+    "superseded": "工作状态已变化，已跳过旧操作。",
+    "publication": "已保存一个交付版本。",
+    "verified": "已完成版本验证。",
+    "checked_change": "已检查工作区改动。",
+    "finding": "发现新的验证问题。",
+    "transition": "已更新协作进度。",
+    "reviewing": "审核人正在核对提交版本与验收条件。",
+    "refocused": "已收窄本轮工作范围。",
+    "stalled": "当前步骤缺少新进展，已暂停重复尝试。",
+    "paused": "模型服务已暂停，进度已保存。",
+}
+PRIORITY = ("waiting_human", "waiting_approval", "blocked", "retrying", "reviewing", "running", "queued",
+            "waiting_dependencies")
+
+
+def _records(db, source_id, team_id):
+    result = []
+    for row in db.execute("""SELECT m.role_id, e.type, e.payload FROM work_recovery r
+        JOIN members m USING(session_id) JOIN events e ON e.turn_id=r.turn_id
+        WHERE r.source_id=? AND m.team_id=? AND e.type IN ('work.transition','work.progress','work.stalled','work.narrowed')
+        ORDER BY e.seq DESC LIMIT 12""", (source_id, team_id)):
+        data = json.loads(row["payload"])
+        reason = {"work.stalled": "stalled", "work.narrowed": "refocused"}.get(
+            row["type"], data.get("reason", data.get("kind")))
+        if reason in DETAIL:
+            result.append({"at": data.get("occurred_at"), "role_id": row["role_id"],
+                           "kind": reason, "detail": DETAIL[reason]})
+    return result
+
+
+def activity(runtime, team_id, members):
+    db = runtime.db
+    by_source = defaultdict(list)
+    by_role = {m["role_id"]: m for m in members}
+    for row in db.execute("""SELECT r.*, m.role_id FROM work_recovery r
+            JOIN members m USING(session_id)
+            LEFT JOIN goal_terminal_facts f ON f.source_message_id=r.source_id
+            WHERE m.team_id=? AND f.source_message_id IS NULL AND r.state!='finished'
+            ORDER BY r.updated_at DESC""", (team_id,)):
+        state, reason = row["state"], row["reason"]
+        if state == "running" and row["action_key"] and json.loads(row["action_key"])[1] == "review":
+            state = reason = "reviewing"
+        if getattr(runtime.model, "paused_reason", None) and state in ("running", "queued", "retrying", "reviewing"):
+            state, reason = "blocked", "paused"
+        member = by_role[row["role_id"]]
+        if member["status"] in ("idle", "paused", "retrying") and state in ("retrying", "blocked"):
+            member["status"] = state
+        by_source[row["source_id"]].append({
+            "role_id": row["role_id"], "status": state, "detail": DETAIL[reason],
+            "updated_at": iso(row["updated_at"]),
+            "next_attempt_at": iso(row["next_at"]) if state == "retrying" else None,
+        })
+
+    result = {}
+    for source, items in by_source.items():
+        first = min(items, key=lambda i: (PRIORITY.index(i["status"]), i["next_attempt_at"] or ""))
+        result[source] = {**first, "records": _records(db, source, team_id)}
+    for row in db.execute("""SELECT id, source_message_id, created_at, status FROM team_goals
+            WHERE team_id=? AND status IN ('queued','active')""", (team_id,)):
+        source = row["source_message_id"]
+        if source in result:
+            continue
+        status = None
+        if row["status"] == "queued":
+            status = "queued"
+        else:
+            service = runtime.collaboration.delegation
+            tasks = [json.loads(r[0]) for r in db.execute("""SELECT v.data FROM delegation_tasks t
+                JOIN delegation_revisions v ON v.task_id=t.id AND v.revision=t.revision
+                WHERE t.goal_id=?""", (row["id"],))]
+            if any(service.results.status(t) == "waiting_dependencies" for t in tasks):
+                status = "waiting_dependencies"
+        if status:
+            result[source] = {"status": status, "detail": DETAIL[status], "next_attempt_at": None,
+                              "updated_at": row["created_at"], "records": _records(db, source, team_id)}
+    for row in db.execute("""SELECT DISTINCT r.source_id FROM work_recovery r
+            JOIN members m USING(session_id)
+            JOIN goal_terminal_facts f ON f.source_message_id=r.source_id
+            WHERE m.team_id=?""", (team_id,)):
+        records = _records(db, row["source_id"], team_id)
+        if records:
+            for record in records:
+                record["detail"] = {
+                    "started": "曾开始处理任务。",
+                    "queued": "曾保存进度并等待执行。",
+                    "transient": "曾发生请求中断，进度已保存。",
+                    "unfinished": "该阶段曾未交付。",
+                    "waiting_human": "曾等待答复。",
+                    "waiting_approval": "曾等待授权。",
+                    "waiting_dependencies": "曾等待上游成果。",
+                    "incomplete": "审核曾未完成。",
+                    "blocked": "自动恢复曾暂停。",
+                    "retrying": "曾尝试恢复。",
+                    "resuming": "曾从上次进度继续。",
+                    "uncertain": "操作结果曾等待核对。",
+                    "finished": "该阶段曾处理结束。",
+                    "superseded": "曾跳过旧操作。",
+                    "publication": "曾保存交付版本。",
+                    "verified": "曾完成版本验证。",
+                    "checked_change": "曾检查工作区改动。",
+                    "finding": "曾发现验证问题。",
+                    "transition": "曾更新协作进度。",
+                    "reviewing": "曾审核提交版本。",
+                    "refocused": "曾收窄工作范围。",
+                    "stalled": "曾暂停缺少进展的步骤。",
+                    "paused": "模型服务曾暂停，进度已保存。",
+                }.get(record["kind"], "曾记录运行状态变化。")
+            result[row["source_id"]] = {"status": "finished", "detail": "历史运行记录。",
+                                        "updated_at": None, "next_attempt_at": None, "records": records}
+    return result

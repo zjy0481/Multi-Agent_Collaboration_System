@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -91,6 +92,7 @@ class GitApprovals:
                 ref TEXT NOT NULL,
                 sha TEXT NOT NULL,
                 target_identity TEXT NOT NULL,
+                work_scope TEXT,
                 PRIMARY KEY (turn_id, repository, ref, sha)
             );
             CREATE TABLE IF NOT EXISTS git_actions (
@@ -113,10 +115,20 @@ class GitApprovals:
                 decision TEXT,
                 decision_request_id TEXT,
                 attempt TEXT,
+                work_scope TEXT,
+                verify_attempts INTEGER NOT NULL DEFAULT 0,
+                verify_after REAL,
                 UNIQUE (session_id, request_id)
             );
             CREATE INDEX IF NOT EXISTS git_actions_status ON git_actions(status);
         """)
+        for table, columns in (("git_commits", {"work_scope": "TEXT"}),
+                               ("git_actions", {"work_scope": "TEXT", "verify_attempts": "INTEGER NOT NULL DEFAULT 0",
+                                                "verify_after": "REAL"})):
+            existing = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+            for column, definition in columns.items():
+                if column not in existing:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def _view(self, row):
         fields = ("action_id", "approval_id", "member_id", "turn_id", "call_id", "status", *BINDING_FIELDS)
@@ -157,7 +169,7 @@ class GitApprovals:
             WHERE s.turn_id = ?
         """, (turn_id,)).fetchone()
 
-    def _task_target(self, actor, delivery):
+    def _thread_scope(self, actor, delivery):
         # A task notification wins over its goal. Ordinary follow-ups use their
         # source assignment or root message. Git result notices resume the same scope.
         scope = self.db.execute("""
@@ -168,13 +180,18 @@ class GitApprovals:
                 LEFT JOIN git_actions a ON a.notice_id = thread.id AND a.team_id = :team
                 LEFT JOIN scheduled_turns s ON s.turn_id = a.turn_id
                 LEFT JOIN message_deliveries d USING (event_id, session_id, purpose)
-                JOIN team_messages parent ON parent.id = COALESCE(thread.reply_to, d.message_id)
+                LEFT JOIN human_questions q ON q.question_id = thread.id
+                LEFT JOIN message_deliveries original ON original.event_id = q.work_event_id
+                    AND original.session_id = q.session_id AND original.purpose = q.work_purpose
+                JOIN team_messages parent ON parent.id = COALESCE(original.message_id, thread.reply_to, d.message_id)
                     AND parent.team_id = :team AND parent.seq < thread.seq
             )
-            SELECT COALESCE(task.id, goal.source_message_id, thread.id) AS scope FROM thread
+            SELECT COALESCE(task.id, goal.source_message_id, thread.id) AS scope, task.id AS task_id,
+                   json_extract(de.data, '$.revision') AS task_revision FROM thread
             LEFT JOIN delegation_notifications n ON n.message_id = thread.id
             LEFT JOIN collaboration_events e ON e.seq = n.event_id AND e.type LIKE 'task.%'
             LEFT JOIN delegation_tasks task ON task.id = e.object_id AND task.team_id = :team
+            LEFT JOIN delegation_events de ON de.seq = e.seq
             LEFT JOIN message_goal_scopes g ON g.message_id = thread.id
             LEFT JOIN team_goals goal ON goal.id = g.goal_id AND goal.team_id = :team
             ORDER BY task.id IS NOT NULL DESC, goal.source_message_id IS NOT NULL DESC,
@@ -184,7 +201,54 @@ class GitApprovals:
         """, {"team": actor.team_id, "message": delivery["message_id"]}).fetchone()
         if scope is None:
             raise CollaborationForbidden("No task scope is associated with the current work")
+        return scope
+
+    def _task_target(self, actor, delivery):
+        scope = self._thread_scope(actor, delivery)
         return {"repository": self.task_repository, "ref": TASK_BRANCH_PREFIX + scope["scope"]}
+
+    def _work_scope(self, actor, turn_id, delivery):
+        """Bind Git work to the revision selected by its real message ancestry."""
+        work = self.runtime.recovery.scheduled(turn_id)
+        checkpoint = self.runtime.journal.checkpoint(turn_id)
+        if (not work or work["team_id"] != actor.team_id or work["role"] != actor.session_id
+                or self.chat.auth.member(actor.session_id) != actor or not checkpoint or not checkpoint["history"]):
+            raise CollaborationForbidden("The execution scope is no longer active")
+        payload = json.loads(checkpoint["history"][0]["content"])
+        if not self.runtime.recovery.current(work, payload):
+            raise CollaborationForbidden("The task or permission changed")
+
+        scope = self._thread_scope(actor, delivery)
+        bound = {"source": scope["scope"], "actor": actor.id, "task_id": scope["task_id"]}
+        task = payload.get("task")
+        if task and (task["id"] != scope["task_id"] or task["revision"] != scope["task_revision"]):
+            raise CollaborationForbidden("The work has a different task revision")
+        if scope["task_id"] is not None:
+            delegation = self.chat.delegation
+            live = delegation._visible_task(actor.team_id, actor, scope["task_id"])
+            status = delegation.results.status(live)
+            may_replace = (status == "needs_recheck"
+                           and delegation.results.recheck_action(live) == (actor.id, "replace_result"))
+            if (live["revision"] != scope["task_revision"] or actor.id != live["terms"]["owner_id"]
+                    or (status not in {"assigned", "ready", "returned"} and not may_replace)
+                    or not self.chat.goal_lifecycle.scope_is_open(live["goal_id"])):
+                raise CollaborationForbidden("Only the current task owner may write Git in the implementation phase")
+            latest = delegation.results._latest(live["id"], live["revision"])
+            bound.update(revision=live["revision"], phase=status,
+                         submission_id=latest["id"] if latest else None,
+                         review_id=latest["review"]["id"] if latest and latest["review"] else None,
+                         dependencies=self.chat._digest(delegation.results._owner_outputs(live)))
+        return json.dumps(bound, sort_keys=True)
+
+    def _scope_matches(self, stored, current):
+        # Old task actions cannot prove which revision/phase was authorized.
+        # Legacy unscoped chat work retains its original replay contract.
+        return stored == current or (stored is None and json.loads(current)["task_id"] is None)
+
+    def _binding_digest(self, binding, scope):
+        if scope is not None:
+            binding = {**binding, "work_scope": json.loads(scope)}
+        return self.chat._digest(binding)
 
     async def execute(self, role, turn_id, generation, call_id, name, raw_arguments):
         actor = self.chat.auth.member(role)
@@ -201,8 +265,10 @@ class GitApprovals:
                 if self.task_repository is not None:
                     binding = self._task_target(actor, delivery)
                     if name == "prepare_git_branch":
-                        self._require_active_work(turn_id, generation, delivery)
+                        scope = self._require_active_work(actor, turn_id, generation)
                         sha = await asyncio.to_thread(self.executor.prepare_branch, role, **binding)
+                        if self._require_active_work(actor, turn_id, generation) != scope:
+                            raise CollaborationForbidden("The task scope changed during branch preparation")
                         result = {**binding, "sha": sha or None}
                         return {"ok": True, "result": result}
                     schema = PushInput if name == "request_push" else CommitInput
@@ -218,23 +284,27 @@ class GitApprovals:
                 WorkspaceNotFound, GitActionError) as exc:
             return {"ok": False, "error": str(exc)}
 
-    def _require_active_work(self, turn_id, generation, delivery):
-        if delivery["status"] != "running" or not self.runtime.journal.current(turn_id, generation):
+    def _require_active_work(self, actor, turn_id, generation):
+        delivery = self._delivery(turn_id)
+        if (delivery is None or delivery["session_id"] != actor.session_id or delivery["status"] != "running"
+                or not self.runtime.journal.current(turn_id, generation)):
             raise CollaborationForbidden("The work is no longer active")
+        return self._work_scope(actor, turn_id, delivery)
 
     async def _create_commit(self, actor, turn_id, generation, delivery, args):
-        self._require_active_work(turn_id, generation, delivery)
+        scope = self._require_active_work(actor, turn_id, generation)
         workspace = self.workspace.actor(actor.session_id)
         if len(set(args.paths)) != len(args.paths):
             raise CollaborationInvalid("Duplicate commit paths")
         files = {}
         for path in args.paths:
             try:
-                files[path] = await asyncio.to_thread(self.workspace.sandbox.read_bytes, workspace.workspace_id, path)
+                files[path] = await self.workspace._container_call(workspace, "read_file", self.workspace.sandbox.read_bytes,
+                                                                 workspace.workspace_id, path)
             except (ValueError, OSError, SandboxError) as exc:
                 raise GitActionError("Could not read the selected workspace file") from exc
-        if not self.runtime.journal.current(turn_id, generation):
-            raise CollaborationForbidden("The execution generation changed")
+        if self._require_active_work(actor, turn_id, generation) != scope:
+            raise CollaborationForbidden("The task scope changed during file collection")
         target = self.executor.target_identity(args.repository)
         sha = await asyncio.to_thread(self.executor.create_commit, actor.session_id, args.repository, args.ref,
                                       files, args.message)
@@ -242,15 +312,15 @@ class GitApprovals:
             raise GitActionError("The configured Git repository changed during commit creation")
         self.workspace.actor(actor.session_id)
         with self.db:
-            if not self.runtime.journal.current(turn_id, generation):
-                raise CollaborationForbidden("The execution generation changed")
-            self.db.execute("INSERT OR IGNORE INTO git_commits VALUES (?, ?, ?, ?, ?)",
-                            (turn_id, args.repository, args.ref, sha, target))
+            if self._require_active_work(actor, turn_id, generation) != scope:
+                raise CollaborationForbidden("The task scope changed during commit creation")
+            self.db.execute("""INSERT OR IGNORE INTO git_commits
+                (turn_id, repository, ref, sha, target_identity, work_scope) VALUES (?, ?, ?, ?, ?, ?)""",
+                (turn_id, args.repository, args.ref, sha, target, scope))
         return {"repository": args.repository, "ref": args.ref, "sha": sha}
 
     def _request(self, actor, turn_id, generation, call_id, delivery, args):
         binding = {"action": "push", **args.model_dump(exclude={"request_id"})}
-        digest = self.chat._digest(binding)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if not self.runtime.journal.current(turn_id, generation):
@@ -258,13 +328,16 @@ class GitApprovals:
             existing = self.db.execute("SELECT * FROM git_actions WHERE session_id = ? AND request_id = ?",
                                        (actor.session_id, args.request_id)).fetchone()
             if existing:
-                if existing["digest"] != digest:
+                if existing["digest"] != self._binding_digest(binding, existing["work_scope"]):
                     raise TeamConflict("The request ID already binds different Git parameters")
                 return {**self._view(existing), "pause": existing["turn_id"] == turn_id}
+            scope = self._require_active_work(actor, turn_id, generation)
+            digest = self._binding_digest(binding, scope)
             commit = self.db.execute("""
-                SELECT target_identity FROM git_commits WHERE turn_id = ? AND repository = ? AND ref = ? AND sha = ?
+                SELECT target_identity, work_scope FROM git_commits
+                WHERE turn_id = ? AND repository = ? AND ref = ? AND sha = ?
             """, (turn_id, args.repository, args.ref, args.sha)).fetchone()
-            if delivery["status"] != "running" or commit is None:
+            if commit is None or not self._scope_matches(commit["work_scope"], scope):
                 raise CollaborationForbidden("Use a commit created for this repository and ref in the active work")
 
             action_id, approval_id = uuid4().hex, uuid4().hex
@@ -274,10 +347,10 @@ class GitApprovals:
             )
             self.db.execute("""
                 INSERT INTO git_actions(action_id, approval_id, team_id, member_id, session_id, turn_id, call_id,
-                    request_id, action, repository, ref, sha, target_identity, digest, status, notice_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'push', ?, ?, ?, ?, ?, 'awaiting_approval', ?)
+                    request_id, action, repository, ref, sha, target_identity, digest, status, notice_id, work_scope)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'push', ?, ?, ?, ?, ?, 'awaiting_approval', ?, ?)
             """, (action_id, approval_id, actor.team_id, actor.id, actor.session_id, turn_id, call_id, args.request_id,
-                  args.repository, args.ref, args.sha, commit["target_identity"], digest, notice["message_id"]))
+                  args.repository, args.ref, args.sha, commit["target_identity"], digest, notice["message_id"], scope))
             self.db.execute("""UPDATE message_deliveries SET status = 'blocked'
                                WHERE (event_id, session_id, purpose) = (?, ?, ?)""",
                             (delivery["event_id"], delivery["session_id"], delivery["purpose"]))
@@ -285,6 +358,52 @@ class GitApprovals:
 
     def _action(self, action_id):
         return self.db.execute("SELECT * FROM git_actions WHERE action_id = ?", (action_id,)).fetchone()
+
+    def _current_scope(self, row):
+        work = self.runtime.recovery.scheduled(row["turn_id"])
+        if not work or work["delivery_status"] != "blocked" or work["team_id"] != row["team_id"]:
+            return False
+        actor = self.chat.auth.member(row["session_id"])
+        if not actor or actor.id != row["member_id"] or work["role"] != actor.session_id:
+            return False
+        delivery = self._delivery(row["turn_id"])
+        try:
+            scope = self._work_scope(actor, row["turn_id"], delivery)
+        except (CollaborationForbidden, CollaborationInvalid, TeamNotFound):
+            return False
+        if not self._scope_matches(row["work_scope"], scope):
+            return False
+        if self.task_repository is not None:
+            target = self._task_target(actor, delivery)
+            if any(row[key] != value for key, value in target.items()):
+                return False
+        binding = {key: row[key] for key in ("action", "repository", "ref", "sha")}
+        if self._binding_digest(binding, row["work_scope"]) != row["digest"]:
+            return False
+        commit = self.db.execute("""
+            SELECT work_scope FROM git_commits WHERE turn_id=? AND repository=? AND ref=? AND sha=? AND target_identity=?
+        """, (row["turn_id"], row["repository"], row["ref"], row["sha"], row["target_identity"])).fetchone()
+        return bool(commit and self._scope_matches(commit["work_scope"], scope))
+
+    def _supersede(self, row):
+        changed = self.db.execute("""UPDATE git_actions SET status='superseded'
+            WHERE action_id=? AND status IN ('awaiting_approval','approved')""", (row["action_id"],))
+        if not changed.rowcount:
+            return
+        delivery = self._delivery(row["turn_id"])
+        if delivery:
+            key = (delivery["event_id"], delivery["session_id"], delivery["purpose"])
+            self.runtime.recovery.resolve_wait(*key)
+            self.db.execute("""UPDATE message_deliveries SET status='cancelled'
+                WHERE event_id=? AND session_id=? AND purpose=? AND status='blocked'""", key)
+        self.db.execute("UPDATE turns SET status='interrupted' WHERE id=? AND status='waiting_approval'",
+                        (row["turn_id"],))
+        self.runtime._event(row["turn_id"], "approval.superseded", action_id=row["action_id"])
+
+    def expire_obsolete(self):
+        for row in self.db.execute("SELECT * FROM git_actions WHERE status='awaiting_approval'").fetchall():
+            if not self._current_scope(row):
+                self._supersede(row)
 
     def decide(self, approval_id, args):
         with self.db:
@@ -297,17 +416,24 @@ class GitApprovals:
             if row["decision"] is not None:
                 if row["decision"] != args.decision:
                     raise TeamConflict("This push already has a different decision")
+                if row["status"] == "approved" and not self._current_scope(row):
+                    self._supersede(row)
+                    row = self._action(row["action_id"])
+                if row["status"] == "superseded":
+                    return self._view(row)
                 return {**self._view(row), "status": "approved" if args.decision == "approve" else "rejected"}
-            # Validate the scope again immediately before this approval becomes executable.
-            delivery = self._delivery(row["turn_id"])
-            if delivery is None or delivery["status"] != "blocked":
+            if row["status"] != "awaiting_approval":
                 raise TeamConflict("This work is no longer waiting for approval")
-            status = "approved" if args.decision == "approve" else "rejected"
-            self.db.execute("""UPDATE git_actions SET status = ?, decision = ?, decision_request_id = ?
-                               WHERE action_id = ?""", (status, args.decision, args.request_id, row["action_id"]))
-            if status == "rejected":
-                self._notify(row, status)
-            return self._view(self._action(row["action_id"]))
+            if self._current_scope(row):
+                status = "approved" if args.decision == "approve" else "rejected"
+                self.db.execute("""UPDATE git_actions SET status = ?, decision = ?, decision_request_id = ?
+                                   WHERE action_id = ?""", (status, args.decision, args.request_id, row["action_id"]))
+                if status == "rejected":
+                    self._notify(row, status)
+                return self._view(self._action(row["action_id"]))
+            self._supersede(row)
+        # Keep the cancellation even though this decision was rejected.
+        raise TeamConflict("The task or permission changed. This approval is obsolete.")
 
     def _notify(self, row, status):
         principal = self.chat.auth.member(row["session_id"])
@@ -321,7 +447,16 @@ class GitApprovals:
         notice = self.chat._create_message(row["team_id"], Principal(OPERATOR_ID), recipient=principal.id,
                                            text="Git push outcome: " + json.dumps(data), kind="approval",
                                            mentions=[], reply_to=row["notice_id"])
+        goal_id = self.chat.goal_for_message(row["team_id"], delivery["message_id"])
+        if goal_id:
+            self.db.execute("INSERT OR IGNORE INTO message_goal_scopes VALUES (?, ?)",
+                            (notice["message_id"], goal_id))
+        # An uncertain result may have already resumed the original work. A
+        # later observation updates the visible facts without a second wake.
+        if delivery["status"] != "blocked":
+            return
         self.chat._deliver(notice, (row["session_id"],), "git.result")
+        self.runtime.recovery.resolve_wait(delivery["event_id"], delivery["session_id"], delivery["purpose"])
         self.db.execute("""UPDATE message_deliveries SET status = 'resolved'
                            WHERE (event_id, session_id, purpose) = (?, ?, ?) AND status = 'blocked'""",
                         (delivery["event_id"], delivery["session_id"], delivery["purpose"]))
@@ -330,6 +465,17 @@ class GitApprovals:
         action_id = row["action_id"]
         attempt = uuid4().hex
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            # Re-read the committed decision in the claim transaction. An uncertain
+            # push is only observed, never resent even if its task subsequently changed.
+            row = self._action(action_id)
+            if not row or (not observe and (row["status"] != "approved" or row["decision"] != "approve")):
+                return
+            if observe and row["status"] not in ("executing", "pending_verification"):
+                return
+            if not observe and not self._current_scope(row):
+                self._supersede(row)
+                return
             claim = self.db.execute("""UPDATE git_actions SET status = 'executing', attempt = ?
                                        WHERE action_id = ? AND status = ? AND attempt IS ?""",
                                     (attempt, action_id, row["status"], row["attempt"]))
@@ -357,21 +503,34 @@ class GitApprovals:
         if status not in {"failed", "succeeded", "pending_verification"}:
             status = "pending_verification"
         with self.db:
-            updated = self.db.execute("""UPDATE git_actions SET status = ?
+            verify_attempts = row["verify_attempts"]
+            verify_after = None
+            if status == "pending_verification":
+                verify_attempts += 1
+                verify_after = time.time() + min(60, 2 ** min(verify_attempts - 1, 6))
+            updated = self.db.execute("""UPDATE git_actions SET status = ?, verify_attempts = ?, verify_after = ?
                                         WHERE action_id = ? AND status = 'executing' AND attempt = ?""",
-                                     (status, action_id, attempt))
+                                     (status, verify_attempts, verify_after, action_id, attempt))
             if updated.rowcount == 1 and status != row["status"]:
                 self._notify(row, status)
 
     async def run(self):
-        # After restart verify actions that might have reached the remote. Never push them again.
-        uncertain = self.db.execute("""SELECT * FROM git_actions
-                                      WHERE status IN ('executing', 'pending_verification') ORDER BY rowid""").fetchall()
-        for row in uncertain:
-            await self._process(row, observe=True)
+        # An in-flight action found after restart is only observed. Other
+        # uncertain actions keep their durable backoff across worker restarts.
+        prefer_approved = False
         while True:
-            row = self.db.execute("SELECT * FROM git_actions WHERE status = 'approved' ORDER BY rowid LIMIT 1").fetchone()
-            if row is None:
-                await asyncio.sleep(0.10)
+            observation = self.db.execute("""SELECT * FROM git_actions
+                WHERE status = 'executing' OR (status = 'pending_verification'
+                    AND (verify_after IS NULL OR verify_after <= ?))
+                ORDER BY verify_after, rowid LIMIT 1""", (time.time(),)).fetchone()
+            approved = self.db.execute("SELECT * FROM git_actions WHERE status = 'approved' ORDER BY rowid LIMIT 1").fetchone()
+            # Alternate between both classes while they have work. A slow
+            # observation may make others due, but cannot indefinitely defer approvals.
+            if approved is not None and (prefer_approved or observation is None):
+                await self._process(approved, observe=False)
+                prefer_approved = False
+            elif observation is not None:
+                await self._process(observation, observe=True)
+                prefer_approved = True
             else:
-                await self._process(row, observe=False)
+                await asyncio.sleep(0.10)

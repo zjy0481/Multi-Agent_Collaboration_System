@@ -18,22 +18,45 @@ from .local_auth import OPERATOR_ID
 
 
 logger = logging.getLogger(__name__)
+_RESELECT = object()
 
 
 def _delivery_guidance(payload, actor_id=None, sandbox=None):
     """Give short, event-specific suggestions without making acceptance decisions."""
-    purpose = payload['delivery']['purpose']
+    purpose = payload.get('work_purpose', payload['delivery']['purpose'])
+    browser = ''
+    if isinstance(sandbox, DockerSandbox) and sandbox.browser_image:
+        browser = (' For a required UI flow use browser=true on run_validation or verify_package, '
+                   'with Python Playwright, /usr/bin/chromium, HOME and TMPDIR set to /scratch, '
+                   'and --no-sandbox --single-process --no-zygote --disable-gpu --disable-dev-shm-usage. '
+                   'Drive the controls and assert outcomes.')
+    if payload.get('assignment_observer'):
+        return {'notice': 'The Lead registers the assignment. Read the brief and wait for formal delegation.'}
+    if purpose == 'goal.active':
+        return {'activation': ('This queued goal is now active. Read the original assignment and use get_goal. '
+                               'Continue with formal proposals, required deliveries and acceptance.')}
     if purpose == 'goal.terminal':
         return {'activation': ('Use next_goal_activation to activate the earliest eligible queued goal. '
                                'Finish this notification after the tool receipt so the next delivery can run.')}
     if purpose == 'message.correction':
         return {'correction': ('Apply the verified change to the referenced work, then yield for the pending task. '
                                'Use the existing candidate and record any effect on its review.')}
-    if purpose == 'task.model_unavailable':
-        return {'recovery': ('Check the failure reason in the notice and the current task status. '
-                             'Coordinate an operator retry from the saved checkpoint if the work is still needed, '
-                             'or use the normal task revision process to agree on a different owner or reviewer. '
-                             'Keep the published versions and prior tool receipts.')}
+    if purpose == 'task.needs_recheck' and payload.get('recheck'):
+        return {'recheck': {
+            'return_submission': 'Check get_current_work. Upstream inputs changed. Use review_result to return '
+                                 'the current submission with findings and recheck items. Approval is unavailable.',
+            'replace_result': 'Use get_current_work and update the returned draft against current inputs. '
+                              'Verify the replacement, then use prepare_delivery and submit_with_evidence.',
+            'revise_task': 'Use check_task_handoff to inspect the change. Propose a revision against the '
+                           'current terms. Wait for the required confirmations before updating the task.',
+        }[payload['recheck']['action']]}
+    if purpose == 'task.replan':
+        return {'replan': ('Check get_goal and the visible task. Reuse valid evidence. If needed propose a '
+                           'smaller revision or reassign it by normal confirmation. Keep all required criteria. '
+                           'Do not ask the user for technical retries or approve work on another member’s behalf.')}
+    if payload.get('acceptance_needed'):
+        return {'acceptance': ('Use get_goal to check all required outputs and update_goal_acceptance for the '
+                               'original assignment. Close only when the complete current scope has passed review.')}
     if purpose == 'task.submitted':
         request = payload.get('review_request')
         if not request:
@@ -49,7 +72,9 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                          'start with the listed rechecks and check any other criterion affected by changed files. '
                          'Independently reconcile computed claims with their source figures and assumptions. If evidence '
                          'is still missing after a targeted check, record the gap, expected correction and recheck items. '
-                         'Call review_result with one evidenced finding per criterion before optional work.'),
+                         'For executable checks use run_validation on pinned versions or verify_package on the ZIP. '
+                         'Inspect exit codes, assertion results, and actual coverage. '
+                         'Call review_result with one evidenced finding per criterion before optional work.' + browser),
         }}
     if purpose == 'message' and payload.get('message', {}).get('kind') == 'assignment':
         environment = ''
@@ -65,7 +90,8 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                                'request or assignment_guidance, carry it into relevant task terms as a soft target, '
                                'not a host-enforced deadline, and prioritize formal first review. Register the main '
                                'task and prepare required companion outputs alongside it; align dependencies, '
-                               'output_grants and evidence_versions using check_task_handoff. ' + environment)}
+                               'output_grants and evidence_versions using check_task_handoff. Set update_goal_acceptance '
+                               'for all required deliveries. Never ask the user to resume or retry. ' + environment + browser)}
     if purpose == 'delegation.proposal':
         if action := payload.get('proposal_action'):
             return {'proposal': (f'All parties confirmed the current open version. Call {action} '
@@ -76,7 +102,9 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
     if purpose in ('task.assigned', 'task.ready', 'task.updated', 'task.returned'):
         task = payload.get('task', {})
         if actor_id is not None and task.get('terms', {}).get('owner_id') == actor_id:
-            return {'delivery': ('Choose a representative acceptance check for the smallest reviewable version. '
+            return {'delivery': ('Use get_current_work for the active revision, authorized inputs and next action. '
+                                 'Use apply_patch for small edits. Choose a representative acceptance check for the '
+                                 'smallest reviewable version. '
                                  'Use any time budget or stage target in the task terms as soft guidance; prioritize '
                                  'formal first review and coordinate required companion work and dependencies. '
                                  'Report a missing input to its dispatcher once and continue independent work. '
@@ -88,14 +116,18 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                                  'source URL, publication or retrieval date and relevant excerpts in a reviewable '
                                  'evidence note for claims that need verification. Start the main draft after a few '
                                  'focused searches. Mark unsourced claims as gaps and continue targeted checks. '
-                                 'When the representative check passes, '
-                                 'publish the exact result and evidence to the required readers and call submit_result '
-                                 'for this task and revision before running optional checks or polishing. '
+                                 'When ready, publish the exact result and evidence to required readers. For executable '
+                                 'checks, use run_validation '
+                                 'or verify_package on these versions and inspect passed and assertion coverage. '
+                                 'Use prepare_delivery if needed, then submit_with_evidence with verification_receipt_ids '
+                                 'or submit_result for this revision before running optional checks. '
                                  'When the requester asked for a visible draft, use share_with_operator when publishing '
                                  'or preview_version_ids when submitting. Choose only the files intended for the requester. '
-                                 'Disclose any remaining acceptance gaps and yield to the reviewer.')}
-    if purpose == 'task.approved' and payload.get('goal_close_ready'):
-        return {'closure': ('Use get_goal.close_preview; if still ready, call close_goal with its confirmation. '
+                                 'Disclose any remaining acceptance gaps and yield to the reviewer.' + browser)}
+    if purpose in ('task.approved', 'goal.close_ready') and payload.get('goal_close_ready'):
+        return {'closure': ('Address any user answers before closing. If they require more work, update the '
+                            'acceptance and arrange that work. Otherwise use get_goal.close_preview and, '
+                            'if still ready, call close_goal with its confirmation. '
                             'Yield the turn while waiting on others.')}
     return None
 
@@ -104,7 +136,7 @@ def _add_assignment_guidance(payload, actor, collaboration):
     """Attach original operator guidance only to authorized task participants."""
     task = payload.get('task') or {}
     terms = task.get('terms') or {}
-    purpose = payload['delivery']['purpose']
+    purpose = payload.get('work_purpose', payload['delivery']['purpose'])
     eligible = (purpose in ('task.assigned', 'task.ready', 'task.updated', 'task.returned')
                 and actor.id == terms.get('owner_id')) or (
                     purpose == 'task.submitted' and payload.get('review_request')
@@ -135,9 +167,15 @@ class DeliveryScheduler:
         self.assistant_first = False
 
     def _claim_one(self):
-        """Claim one eligible record; no asynchronous work runs in transaction."""
+        """Retiring a stale lease may unblock another delivery in the same session."""
+        while (claim := self._select_one()) is _RESELECT:
+            pass
+        return claim
+
+    def _select_one(self):
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
+            self.runtime.recovery.pump()
             candidates = self.db.execute('''
                 WITH waiting AS (
                     SELECT t.role, json_extract(e.payload, '$.queued_through') AS queued_through,
@@ -164,6 +202,8 @@ class DeliveryScheduler:
                       AND (s.turn_id IS NULL OR live.id != s.turn_id)
                   )
                 ORDER BY CASE WHEN t.status = 'recoverable' THEN 0
+                              WHEN d.purpose IN ('clarification.resume','clarification.correction')
+                                   AND s.turn_id IS NULL THEN 0
                               WHEN d.purpose = 'task.delivery_requested' AND (w.queued_through IS NULL
                                    OR d.event_id <= w.queued_through) THEN 1
                               WHEN w.yielded_kind = 'assignment' AND s.turn_id IS NULL AND d.event_id = w.target_event THEN 1
@@ -199,31 +239,12 @@ class DeliveryScheduler:
                         version_ids = self.runtime.fork_messages.authorize_message(session, fork_message_id)
                     if delivery['turn_id'] is not None:
                         self.collaboration.get_message(delivery['team_id'], principal, delivery['message_id'])
+                        if self.runtime.recovery.retire_obsolete(delivery['turn_id']):
+                            return _RESELECT
                         self.runtime.reopen_turn(delivery['turn_id'])
                         turn_id = delivery['turn_id']
                     else:
                         payload = self.collaboration.execution_input(delivery, principal)
-                        review_delivery = delivery['purpose'] == 'task.submitted' or 'review_delivery_message_id' in payload
-                        review_notice = review_delivery and not payload.get('review_request')
-                        stale_return = delivery['purpose'] == 'task.returned' and not payload.get('current_return')
-                        stale_assignment = False
-                        if delivery['purpose'] in ('task.assigned', 'task.updated', 'task.ready'):
-                            row = self.db.execute(
-                                'SELECT event_id FROM delegation_notifications WHERE message_id = ?',
-                                (delivery['message_id'],)).fetchone()
-                            if row is not None:
-                                _, recorded = self.collaboration.delegation._event_record(delivery['team_id'], row['event_id'])
-                                if recorded is not None:
-                                    current = self.collaboration.delegation._task(delivery['team_id'], recorded['id'])
-                                    stale_assignment = (recorded['revision'] != current['revision']
-                                                        or principal.id != current['terms']['owner_id'])
-                        if review_notice or stale_return or stale_assignment:
-                            # Preserve the visible message but consume FYI and stale updates
-                            # without launching a model turn.
-                            self.db.execute("""UPDATE message_deliveries SET status = 'completed'
-                                WHERE event_id = ? AND session_id = ? AND purpose = ? AND status = 'pending'""",
-                                (delivery['event_id'], session, delivery['purpose']))
-                            continue
                         if delivery['purpose'] == 'goal.terminal':
                             activation = self.collaboration.goal_lifecycle.next_eligible_queued_goal(delivery['team_id'])
                             if activation is None:
@@ -233,6 +254,16 @@ class DeliveryScheduler:
                                 """, (delivery['event_id'], session, delivery['purpose']))
                                 continue
                             payload['next_goal_activation'] = activation
+                        key = self.runtime.recovery.prepare(delivery, payload, principal)
+                        if key is False:
+                            self.db.execute("""INSERT OR IGNORE INTO consumed_notices VALUES (?,?,?)""",
+                                            (delivery['event_id'], session, delivery['purpose']))
+                            # Preserve the visible message but consume FYI and stale updates
+                            # without launching a model turn.
+                            self.db.execute("""UPDATE message_deliveries SET status = 'completed'
+                                WHERE event_id = ? AND session_id = ? AND purpose = ? AND status = 'pending'""",
+                                (delivery['event_id'], session, delivery['purpose']))
+                            continue
                         if version_ids is not None:
                             self.runtime.fork_messages.add_delivery_versions(payload, fork_message_id, version_ids)
                         _add_assignment_guidance(payload, principal, self.collaboration)
@@ -248,6 +279,7 @@ class DeliveryScheduler:
                                            WHERE event_id = ? AND session_id = ? AND purpose = ?
                                              AND status = 'pending' ''',
                                         (delivery['event_id'], session, delivery['purpose']))
+                        self.runtime.recovery.claim(key, turn_id, payload)
                         if delivery['purpose'] == 'task.delivery_requested':
                             self.collaboration.delivery_requests.started(delivery['message_id'], principal.team_id)
                     return session, turn_id, actor.prompt, actor.workspace_id
@@ -312,7 +344,10 @@ class DeliveryScheduler:
             try:
                 if self.collaboration.goal_lifecycle is not None:
                     self.collaboration.goal_lifecycle.expire_due_goals()
-                while (not self.runtime.closing and len(self.runtime.active) < self.max_parallel
+                with self.db:
+                    self.runtime.recovery.maintain()
+                while (not self.runtime.closing
+                       and len(self.runtime.active) < self.runtime.pressure.capacity(self.max_parallel)
                        and getattr(self.runtime.model, "paused_reason", None) is None):
                     claimed = ((self._claim_assistant() or self._claim_one()) if self.assistant_first
                                else (self._claim_one() or self._claim_assistant()))

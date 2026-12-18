@@ -13,7 +13,7 @@ from test_scheduler import Sandbox, application, current_delivery, tool, turns, 
 from test_task_results import decision, publish, register, submission, submit
 
 
-def test_formal_failure_notifies_operator_and_lead_and_retries_saved_tool(tmp_path):
+def test_formal_failure_reports_safe_status_and_retries_saved_tool(tmp_path):
     class Model:
         recovered = False
         notified = Event()
@@ -39,10 +39,13 @@ def test_formal_failure_notifies_operator_and_lead_and_retries_saved_tool(tmp_pa
         register(client, base, lead["member_id"], tokens, goal, terms(owner["member_id"], reviewer["member_id"]))
         failure = wait_until(lambda: next((t for t in turns(client, owner["session_id"], tokens[owner["member_id"]])
                                           if t["status"] == "failed"), None))
-        assert model.notified.wait(8)
+        assert not model.notified.is_set()
         endpoint = f"/v1/sessions/{owner['session_id']}/turns/{failure['turn_id']}/retry"
         operator = [message for message in snapshot(client, base, OPERATOR)["messages"] if endpoint in message["text"]]
-        assert len(operator) == 1
+        assert operator == []
+        state = ok(client.get(f"{base}/activity", headers=auth(OPERATOR)))["workflow"]
+        assert any(item["status"] == "retrying" for item in state.values())
+        assert failure["turn_id"] not in json.dumps(state)
         assert not any("平台执行通知" in message["text"]
                        for message in snapshot(client, base, tokens[reviewer["member_id"]])["messages"])
         model.recovered = True
@@ -79,9 +82,9 @@ def test_review_failure_reopens_the_same_frozen_submission(tmp_path):
         failure = wait_until(lambda: next((t for t in turns(client, reviewer["session_id"], tokens[reviewer_id])
                                           if t["status"] == "failed"), None))
         endpoint = f"/v1/sessions/{reviewer['session_id']}/turns/{failure['turn_id']}/retry"
-        notice = wait_until(lambda: next((m for m in snapshot(client, base, OPERATOR)["messages"]
-                                         if endpoint in m["text"]), None))
-        assert "正式审查" in notice["text"]
+        assert not any(endpoint in m["text"] for m in snapshot(client, base, OPERATOR)["messages"])
+        state = ok(client.get(f"{base}/activity", headers=auth(OPERATOR)))["workflow"]
+        assert any(item["status"] == "retrying" for item in state.values())
         model.recovered = True
         assert client.post(endpoint, headers=auth(OPERATOR)).status_code == 202
         status_url = f"{base}/tasks/{task_id}"

@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from .progress import OWNER_DELIVERIES
+from .workflow import activity as workflow_activity
 from .local_auth import OPERATOR_ID, Principal
 from .teams import TeamConflict, TeamNotFound
 from .validation_feedback import validation_feedback
@@ -74,22 +76,29 @@ class QuestionInput(Command):
 
 
 READABLE_MESSAGE = "(m.recipient_id IS NULL OR m.sender_id = :actor OR m.recipient_id = :actor)"
-QUESTION_FIELDS = "q.question_id, q.asker_id, q.source_message_id, q.answer_message_id"
-# An explicit assignment thread takes precedence over the active-goal fallback
-# stored when an agent asked the question.
+QUESTION_FIELDS = "q.question_id, q.asker_id, q.source_message_id, q.answer_message_id, q.closed_at"
+# Assignment threads and explicit message scopes identify the original work.
+# Keep earlier persisted associations stable if an unrelated chat is promoted.
 QUESTION_ASSIGNMENTS = """
-    WITH RECURSIVE question_sources(question_id, goal_id, message_id, reply_to, kind) AS (
-        SELECT q.question_id, q.goal_id, source.id, source.reply_to, source.kind
+    WITH RECURSIVE question_sources(question_id, goal_id, message_id, reply_to, kind, scoped_goal) AS (
+        SELECT q.question_id, q.goal_id, source.id, source.reply_to, source.kind, scope.goal_id
         FROM human_questions q JOIN team_messages source ON source.id = q.source_message_id
+        LEFT JOIN message_goal_scopes scope ON scope.message_id = source.id
         WHERE source.team_id = :team AND (:question_id IS NULL OR q.question_id = :question_id)
         UNION ALL
-        SELECT s.question_id, s.goal_id, parent.id, parent.reply_to, parent.kind
+        SELECT s.question_id, s.goal_id, parent.id, parent.reply_to, parent.kind, scope.goal_id
         FROM question_sources s JOIN team_messages parent ON parent.id = s.reply_to
-        WHERE s.kind <> 'assignment' AND parent.team_id = :team
+        LEFT JOIN message_goal_scopes scope ON scope.message_id = parent.id
+        WHERE s.kind <> 'assignment' AND s.scoped_goal IS NULL AND parent.team_id = :team
     ), question_assignments(question_id, assignment_id) AS (
-        SELECT s.question_id, CASE WHEN s.kind = 'assignment' THEN s.message_id ELSE g.source_message_id END
+        SELECT s.question_id, COALESCE(pinned.assignment_id,
+            CASE WHEN s.kind = 'assignment' THEN s.message_id
+                 ELSE COALESCE(explicit.source_message_id, p.assignment_id, g.source_message_id) END)
         FROM question_sources s LEFT JOIN team_goals g ON g.id = s.goal_id AND g.team_id = :team
-        WHERE s.kind = 'assignment' OR s.reply_to IS NULL
+        LEFT JOIN team_goals explicit ON explicit.id = s.scoped_goal AND explicit.team_id = :team
+        LEFT JOIN assignment_promotions p ON p.source_id=s.message_id
+        LEFT JOIN question_assignment_owners pinned ON pinned.question_id = s.question_id
+        WHERE s.kind = 'assignment' OR s.reply_to IS NULL OR s.scoped_goal IS NOT NULL
     )
 """
 CURSOR_WINDOW = 512
@@ -115,6 +124,7 @@ class CollaborationService:
         self.delivery_requests = None
         self.delegation_tools = None
         self.goal_lifecycle = None
+        self.runtime = None
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS collaboration_events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,6 +133,10 @@ class CollaborationService:
                 object_id TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS collaboration_events_team ON collaboration_events(team_id, seq);
+            CREATE TABLE IF NOT EXISTS report_execution_limits (
+                collaboration_event_id INTEGER PRIMARY KEY REFERENCES collaboration_events(seq),
+                last_execution_seq INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS team_messages (
                 id TEXT PRIMARY KEY,
                 team_id TEXT NOT NULL REFERENCES teams(team_id),
@@ -139,6 +153,10 @@ class CollaborationService:
             CREATE TABLE IF NOT EXISTS assignment_guidance (
                 message_id TEXT PRIMARY KEY REFERENCES team_messages(id),
                 guidance TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS assignment_promotions (
+                source_id TEXT PRIMARY KEY REFERENCES team_messages(id),
+                assignment_id TEXT NOT NULL UNIQUE REFERENCES team_messages(id)
             );
             CREATE TABLE IF NOT EXISTS team_goals (
                 id TEXT PRIMARY KEY,
@@ -183,8 +201,13 @@ class CollaborationService:
                 FOREIGN KEY (work_event_id, session_id, work_purpose)
                     REFERENCES message_deliveries(event_id, session_id, purpose)
             );
+            CREATE INDEX IF NOT EXISTS human_questions_source ON human_questions(source_message_id);
             CREATE INDEX IF NOT EXISTS human_questions_work
                 ON human_questions(work_event_id, session_id, work_purpose, answer_message_id);
+            CREATE TABLE IF NOT EXISTS question_assignment_owners (
+                question_id TEXT PRIMARY KEY REFERENCES human_questions(question_id),
+                assignment_id TEXT NOT NULL REFERENCES team_messages(id)
+            );
             CREATE TABLE IF NOT EXISTS clarification_corrections (
                 message_id TEXT PRIMARY KEY REFERENCES team_messages(id),
                 question_id TEXT NOT NULL REFERENCES human_questions(question_id)
@@ -267,13 +290,29 @@ class CollaborationService:
         """, (team_id, OPERATOR_ID)))
         members = [{"id": m["member_id"], "name": m["name"], "role_id": m["role_id"],
                     "status": current[m["session_id"]]} for m in team["members"]]
-        return {"version": team["contract"]["version"], "members": members, "assignments": assignments}
+        result = {"version": team["contract"]["version"], "members": members, "assignments": assignments}
+        if promotable := self._promotable(team_id):
+            result["promotable"] = promotable
+        promotions = dict(self.db.execute("""SELECT p.source_id,p.assignment_id FROM assignment_promotions p
+                        JOIN team_messages m ON m.id=p.source_id WHERE m.team_id=?""", (team_id,)))
+        if promotions:
+            result["promotions"] = promotions
+        if self.runtime is not None:
+            workflow = workflow_activity(self.runtime, team_id, members)
+            if workflow:
+                result["workflow"] = workflow
+        return result
 
     def _event(self, team_id, event_type, object_id):
         return self.db.execute(
             "INSERT INTO collaboration_events(team_id, type, object_id) VALUES (?, ?, ?)",
             (team_id, event_type, object_id),
         ).lastrowid
+
+    def mark_execution_limit(self, event_id):
+        """Freeze the runtime log position in the same transaction as a scope change."""
+        self.db.execute("""INSERT INTO report_execution_limits
+                           SELECT ?, COALESCE(MAX(seq), 0) FROM events""", (event_id,))
 
     def _message_for(self, team_id, actor, message_id):
         row = self.db.execute(f"""
@@ -321,7 +360,7 @@ class CollaborationService:
             INSERT INTO message_deliveries(event_id, message_id, session_id, purpose, status) VALUES (?, ?, ?, ?, ?)
         """, [(message["event_id"], message["message_id"], session, purpose, status) for session in sessions])
 
-    def ask_human(self, team_id, actor, body: QuestionInput, *, work_message_id=None):
+    def ask_human(self, team_id, actor, body: QuestionInput, *, work_message_id=None, work_turn_id=None):
         if actor.session_id is None:
             raise CollaborationForbidden("Only a formal member can request a clarification")
         key = (team_id, actor.id, "ask_human", body.request_id)
@@ -336,49 +375,73 @@ class CollaborationService:
             if source["recipient_id"] and OPERATOR_ID not in {source["sender_id"], source["recipient_id"]}:
                 raise CollaborationForbidden("The user cannot read this private work message")
             work_id = work_message_id or source["id"]
-            if work_id != source["id"]:
-                context = self.delegation.execution_context(work_id, actor) if self.delegation else None
-                task = (context or {}).get("task") or {}
-                if (not (context or {}).get("review_request") or task.get("source_message_id") != source["id"]
-                        or source["kind"] != "assignment" or source["sender_id"] != OPERATOR_ID):
-                    raise CollaborationInvalid("The question must reference the current review's original assignment")
-                self._message_for(team_id, Principal(OPERATOR_ID), source["id"])
-            work = self.db.execute("""
-                SELECT event_id, purpose FROM message_deliveries
-                WHERE message_id = ? AND session_id = ? AND status IN ('pending', 'running', 'blocked')
-            """, (work_id, actor.session_id)).fetchone()
+            if work_turn_id is not None:
+                # A queued brief and its later activation share a message.
+                # Only the delivery actually running this turn may be paused.
+                work = self.db.execute("""
+                    SELECT d.event_id, d.message_id, d.session_id, d.purpose FROM scheduled_turns s
+                    JOIN message_deliveries d USING (event_id, session_id, purpose)
+                    WHERE s.turn_id=? AND d.message_id=? AND d.session_id=? AND d.status='running'
+                """, (work_turn_id, work_id, actor.session_id)).fetchone()
+            else:
+                work = self.db.execute("""
+                    SELECT event_id, message_id, session_id, purpose FROM message_deliveries
+                    WHERE message_id = ? AND session_id = ? AND status IN ('pending', 'running', 'blocked')
+                """, (work_id, actor.session_id)).fetchone()
             if work is None:
                 raise CollaborationInvalid("The clarification must reference work delivered to this session")
-            if work_id != source["id"] and work["purpose"] != "task.submitted":
-                raise CollaborationInvalid("The question must reference the current review delivery")
+            if self.db.execute("SELECT 1 FROM assignment_promotions WHERE source_id=?", (source["id"],)).fetchone():
+                raise CollaborationInvalid("The group request has become an assignment. Use the assignment delivery.")
+            if work_id != source["id"]:
+                origin = self.original_delivery(work)
+                context = self.delegation.execution_context(origin["message_id"], actor) if self.delegation else None
+                task = (context or {}).get("task") or {}
+                owner = False
+                if task and origin["purpose"] in OWNER_DELIVERIES:
+                    live = self.delegation._visible_task(team_id, actor, task["id"])
+                    owner = (live["revision"] == task["revision"] and live["terms"]["owner_id"] == actor.id
+                             and self.delegation.results.status(live) in ("assigned", "ready", "returned"))
+                review = bool(origin["purpose"] == "task.submitted" and (context or {}).get("review_request"))
+                lead = self.teams.get(team_id)["lead_member_id"] == actor.id
+                lead_brief = (lead and origin["purpose"] in ("message", "goal.active", "goal.close_ready")
+                              and origin["message_id"] == source["id"])
+                if lead and origin["purpose"] == "task.approved" and task:
+                    live = self.delegation._visible_task(team_id, actor, task["id"])
+                    lead_brief = (live["revision"] == task["revision"]
+                                  and self.delegation.results.status(live) == "accepted"
+                                  and live["source_message_id"] == source["id"])
+                recheck = (origin["purpose"] == "task.needs_recheck" and
+                           ((context or {}).get("recheck") or {}).get("action") in ("return_submission", "replace_result"))
+                task_brief = (owner or review or recheck) and task.get("source_message_id") == source["id"]
+                if (not (lead_brief or task_brief)
+                        or source["kind"] != "assignment" or source["sender_id"] != OPERATOR_ID):
+                    raise CollaborationInvalid("The question must reference the current task's original assignment")
+                self._message_for(team_id, Principal(OPERATOR_ID), source["id"])
 
+            goal_id = self.goal_for_message(team_id, source["id"])
             recipient = OPERATOR_ID if work_id != source["id"] or body.private or source["recipient_id"] else None
             posted = self._create_message(team_id, actor, recipient=recipient, text=body.text,
                                           kind="question", mentions=[], reply_to=source["id"])
             question_id = posted["message_id"]
             work_key = (work["event_id"], actor.session_id, work["purpose"])
-            active_goal = self.db.execute("""
-                SELECT id FROM team_goals WHERE team_id = ? AND status = 'active'
-            """, (team_id,)).fetchone()
             self.db.execute("""
                 INSERT INTO human_questions
                     (question_id, asker_id, source_message_id, work_event_id, session_id, work_purpose, goal_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (question_id, actor.id, source["id"], *work_key,
-                  active_goal["id"] if active_goal is not None else None))
+            """, (question_id, actor.id, source["id"], *work_key, goal_id))
             self.db.execute("""
                 UPDATE message_deliveries SET status = 'blocked'
                 WHERE event_id = ? AND session_id = ? AND purpose = ?
             """, work_key)
             question = {"question_id": question_id, "asker_id": actor.id, "source_message_id": source["id"],
-                        "answer_message_id": None}
+                        "answer_message_id": None, "closed_at": None}
             receipt = {"question": question, "message": self._message_for(team_id, actor, question_id)}
             self._save_receipt(key, digest, receipt)
             return receipt
 
     def question_waiting(self, question_id):
         return self.db.execute("""
-            SELECT 1 FROM human_questions WHERE question_id = ? AND answer_message_id IS NULL
+            SELECT 1 FROM human_questions WHERE question_id = ? AND answer_message_id IS NULL AND closed_at IS NULL
         """, (question_id,)).fetchone() is not None
 
     def _answer_question(self, team_id, question, answer):
@@ -402,6 +465,8 @@ class CollaborationService:
                 UPDATE message_deliveries SET status = 'resolved'
                 WHERE event_id = ? AND session_id = ? AND purpose = ? AND status = 'blocked'
             """, work_key)
+            if self.runtime is not None:
+                self.runtime.recovery.resolve_wait(*work_key)
             self._deliver(answer, (question["session_id"],), "clarification.resume")
 
     def _correct_answer(self, source, question, correction, members):
@@ -434,7 +499,7 @@ class CollaborationService:
         self._deliver(correction, (members[target] for target in targets if target in members),
                       "clarification.correction")
 
-    def send_message(self, team_id, actor, body: MessageInput):
+    def _message_request(self, team_id, actor, body: MessageInput):
         key = (team_id, actor.id, "send_message", body.request_id)
         mentions = sorted(set(body.mentions))
         digest_body = body.model_dump(exclude={"request_id"})
@@ -446,7 +511,20 @@ class CollaborationService:
             digest_body.pop("assignment_guidance")
         if not body.steer_active:
             digest_body.pop("steer_active")
-        digest = self._digest({**digest_body, "mentions": mentions})
+        return key, self._digest({**digest_body, "mentions": mentions}), mentions
+
+    def message_receipt(self, team_id, actor, body: MessageInput):
+        """Confirm an exact send without creating work when its outcome is unknown."""
+        self.team(team_id, actor)
+        key, digest, _ = self._message_request(team_id, actor, body)
+        receipt = self._replay(key, digest)
+        if receipt is None:
+            return {"message_id": None}
+        self._message_for(team_id, actor, receipt["message_id"])
+        return {"message_id": receipt["message_id"]}
+
+    def send_message(self, team_id, actor, body: MessageInput):
+        key, digest, mentions = self._message_request(team_id, actor, body)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             team = self.team(team_id, actor)
@@ -556,6 +634,8 @@ class CollaborationService:
                 self._correct_answer(source, decision, receipt, members)
             else:
                 targets = mentions
+                if body.kind == "assignment" and team["lead_member_id"] not in targets:
+                    targets = [*targets, team["lead_member_id"]]
                 if not targets and body.kind != "progress":
                     if recipient in members:
                         targets = [recipient]
@@ -574,6 +654,89 @@ class CollaborationService:
                         receipt['active_input'].append({'member_id': target, 'status': 'queued' if queued else 'fallback'})
             self._save_receipt(key, digest, receipt)
             return receipt
+
+    def _promotable(self, team_id, message_id=None):
+        # Question ancestry stops at an assignment or an explicit goal scope.
+        rows = self.db.execute(f"""
+            {QUESTION_ASSIGNMENTS}
+            SELECT m.id FROM team_messages m
+            WHERE m.team_id=:team AND m.kind='chat' AND m.sender_id=:operator AND m.recipient_id IS NULL
+                AND m.reply_to IS NULL AND (:source IS NULL OR m.id=:source)
+                AND NOT EXISTS (SELECT 1 FROM message_goal_scopes s WHERE s.message_id=m.id)
+                AND NOT EXISTS (SELECT 1 FROM assignment_promotions p WHERE p.source_id=m.id)
+                AND NOT EXISTS (SELECT 1 FROM question_sources s JOIN human_questions q USING(question_id)
+                                WHERE s.message_id=m.id
+                                AND q.answer_message_id IS NULL AND q.closed_at IS NULL)
+            ORDER BY m.seq
+        """, {"team": team_id, "question_id": None, "operator": OPERATOR_ID, "source": message_id})
+        return [row[0] for row in rows]
+
+    def promote(self, team_id, actor, message_id):
+        """Link one new public assignment to an operator's explicit group request."""
+        if not actor.is_operator:
+            raise CollaborationForbidden("Only the user can promote a message")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            team = self.team(team_id, actor)
+            source = self._message_for(team_id, actor, message_id)
+            prior = self.db.execute("""SELECT m.id, m.seq FROM assignment_promotions p
+                JOIN team_messages m ON m.id=p.assignment_id WHERE p.source_id=? AND m.team_id=?""",
+                (message_id, team_id)).fetchone()
+            if prior:
+                return {"message_id": prior["id"], "event_id": prior["seq"], "seq": prior["seq"]}
+            if not self._promotable(team_id, message_id):
+                raise TeamConflict("只能将自己的独立群聊消息转为任务，请先回答相关问题。")
+            lead = next(m for m in team["members"] if m["member_id"] == team["lead_member_id"])
+            receipt = self._create_message(team_id, actor, recipient=None, text=source["text"],
+                                           kind="assignment", mentions=[], reply_to=None)
+            # Older questions can already have an assignment recorded by the
+            # former active-goal fallback. Preserve their attribution when
+            # promoting the chat, including the report of an ended goal.
+            self.db.execute(f"""
+                {QUESTION_ASSIGNMENTS}
+                INSERT OR IGNORE INTO question_assignment_owners(question_id, assignment_id)
+                SELECT a.question_id, a.assignment_id FROM question_assignments a
+                JOIN question_sources s ON s.question_id = a.question_id
+                WHERE s.message_id = :source AND a.assignment_id IS NOT NULL
+            """, {"team": team_id, "question_id": None, "source": message_id})
+            self.db.execute("INSERT INTO assignment_promotions VALUES (?,?)", (message_id, receipt["message_id"]))
+            self.mark_execution_limit(receipt["event_id"])
+            # The Lead receives the same authorized thread as part of the assignment.
+            # Other members and later corrections retain their independent deliveries.
+            self.db.execute(f"""
+                {QUESTION_ASSIGNMENTS}
+                UPDATE message_deliveries SET status='completed'
+                WHERE session_id=:lead AND status='pending' AND message_id IN (
+                    SELECT :source UNION ALL
+                    SELECT q.answer_message_id FROM human_questions q JOIN question_assignments a
+                        USING(question_id) WHERE a.assignment_id=:assignment UNION ALL
+                    SELECT c.message_id FROM clarification_corrections c JOIN question_assignments a
+                        USING(question_id) WHERE a.assignment_id=:assignment)
+            """, {"team": team_id, "question_id": None, "lead": lead["session_id"],
+                  "source": message_id, "assignment": receipt["message_id"]})
+            self._deliver(receipt, (lead["session_id"],), "message")
+            return receipt
+
+    def _promotion_context(self, actor, assignment_id):
+        prior = self.db.execute("SELECT source_id FROM assignment_promotions WHERE assignment_id=?",
+                                (assignment_id,)).fetchone()
+        if not prior:
+            return {}
+        source_id = prior[0]
+        rows = self.db.execute(f"""
+            {QUESTION_ASSIGNMENTS}, prior_questions AS (
+                SELECT a.question_id FROM question_assignments a
+                JOIN question_sources s ON s.question_id=a.question_id
+                WHERE a.assignment_id=:assignment AND s.message_id=:source
+            )
+            SELECT m.* FROM team_messages m
+            WHERE m.team_id=:team AND {READABLE_MESSAGE} AND m.id IN (
+                SELECT question_id FROM prior_questions UNION ALL
+                SELECT answer_message_id FROM human_questions JOIN prior_questions USING(question_id) UNION ALL
+                SELECT c.message_id FROM clarification_corrections c JOIN prior_questions USING(question_id))
+            ORDER BY m.seq""", {"team": actor.team_id, "question_id": None, "actor": actor.id,
+                                 "source": source_id, "assignment": assignment_id})
+        return {"promoted_from": source_id, "prior_clarifications": [_message(m) for m in rows]}
 
     def pending_deliveries(self, team_id, actor):
         self.team(team_id, actor)
@@ -606,8 +769,19 @@ class CollaborationService:
         delivery["source_message_id"] = answers[0]["source_message_id"]
         delivery["answer_message_ids"] = [row["answer_message_id"] for row in answers]
 
-    def fork_message_for_delivery(self, delivery):
-        while delivery["purpose"] in {"clarification.resume", "clarification.correction"}:
+    def original_delivery(self, delivery):
+        while delivery["purpose"] in {"clarification.resume", "clarification.correction", "git.result"}:
+            if delivery["purpose"] == "git.result":
+                delivery = self.db.execute("""
+                    SELECT d.event_id, d.message_id, d.session_id, d.purpose
+                    FROM team_messages m JOIN git_actions a ON a.notice_id=m.reply_to AND a.team_id=m.team_id
+                    JOIN scheduled_turns s ON s.turn_id=a.turn_id
+                    JOIN message_deliveries d USING(event_id,session_id,purpose)
+                    WHERE m.id=? AND d.session_id=? AND d.event_id<?
+                """, (delivery["message_id"], delivery["session_id"], delivery["event_id"])).fetchone()
+                if delivery is None:
+                    raise CollaborationInvalid("The Git result has no recorded source delivery")
+                continue
             delivery = self.db.execute("""
                 SELECT work.event_id, work.message_id, work.session_id, work.purpose
                 FROM team_messages message
@@ -623,6 +797,10 @@ class CollaborationService:
             """, {key: delivery[key] for key in ("message_id", "session_id", "event_id", "purpose")}).fetchone()
             if delivery is None:
                 raise CollaborationInvalid("The clarification has no recorded source delivery")
+        return delivery
+
+    def fork_message_for_delivery(self, delivery):
+        delivery = self.original_delivery(delivery)
         if delivery["purpose"] == "fork.message":
             return delivery["message_id"]
 
@@ -635,6 +813,7 @@ class CollaborationService:
         if delivery["purpose"] == "task.delivery_requested" and self.delivery_requests is not None:
             payload["candidate_delivery"] = self.delivery_requests.context(message["id"], actor, include_checks=True)
         if message["kind"] == "assignment" and message["sender_id"] == OPERATOR_ID:
+            payload.update(self._promotion_context(actor, message["id"]))
             guidance = self.db.execute("""
                 SELECT g.guidance FROM assignment_guidance g JOIN message_deliveries d ON d.message_id = g.message_id
                 WHERE d.message_id = ? AND d.session_id = ? AND d.event_id = ? AND d.purpose = ?
@@ -648,20 +827,43 @@ class CollaborationService:
             payload["source_message"] = self.get_message(actor.team_id, actor, delivery["source_message_id"])
             payload["answers"] = [self.get_message(actor.team_id, actor, answer_id)
                                   for answer_id in delivery["answer_message_ids"]]
-            review_work = self.db.execute("""
-                SELECT work.message_id FROM human_questions q
-                JOIN message_deliveries work ON work.event_id=q.work_event_id
-                    AND work.session_id=q.session_id AND work.purpose=q.work_purpose
-                WHERE q.answer_message_id=? AND q.session_id=? AND q.work_purpose='task.submitted'
-            """, (delivery["message_id"], actor.session_id)).fetchone()
-            if review_work and self.delegation is not None:
-                payload["review_delivery_message_id"] = review_work["message_id"]
-                context = self.delegation.execution_context(review_work["message_id"], actor) or {}
-                if context.get("review_request"):
+        if delivery["purpose"] in {"clarification.resume", "git.result"}:
+            origin = self.original_delivery(delivery)
+            if delivery["purpose"] == "clarification.resume" and origin["purpose"] in ("message", "goal.active"):
+                # A second question can reference the first answer. Keep the
+                # immediate answer in message, and the original brief as source.
+                brief = self.get_message(actor.team_id, actor, origin["message_id"])
+                if brief["kind"] == "assignment" and brief["sender_id"] == OPERATOR_ID:
+                    payload["source_message"] = brief
+                    payload.update(self._promotion_context(actor, brief["id"]))
+                    if origin["purpose"] == "goal.active":
+                        payload["work_purpose"] = "goal.active"
+            if delivery["purpose"] == "clarification.resume" and origin["purpose"] in ("goal.close_ready", "task.approved"):
+                # The answer is the new message. Only a fresh approval digest
+                # can turn it back into a close decision.
+                payload["work_message_id"] = origin["message_id"]
+                payload["work_purpose"] = "goal.close_ready"
+                if origin["purpose"] == "task.approved":
+                    context = self.delegation.execution_context(origin["message_id"], actor) or {}
+                    if not context.get("goal_close_ready"):
+                        payload["work_purpose"] = "task.approved"
+                        payload.update(context)
+            if origin["purpose"] in (*OWNER_DELIVERIES, "task.submitted", "task.needs_recheck") and self.delegation is not None:
+                payload["work_purpose"] = origin["purpose"]
+                payload["work_message_id"] = origin["message_id"]
+                context = self.delegation.execution_context(origin["message_id"], actor) or {}
+                if origin["purpose"] == "task.submitted":
+                    payload["review_delivery_message_id"] = origin["message_id"]
+                if context.get("review_request") or context.get("recheck") or origin["purpose"] in OWNER_DELIVERIES:
                     payload.update(context)
         elif delivery["purpose"] == "message.correction":
             payload["source_message"] = self.get_message(actor.team_id, actor, message["reply_to"])
-        if self.delegation is not None:
+        if delivery["purpose"] == "delegation.proposal" and message["kind"] == "assignment":
+            event, record = self.delegation._event_record(actor.team_id, delivery["event_id"])
+            if not record or not event.startswith("proposal.") or record["source_message_id"] != message["id"]:
+                raise CollaborationInvalid("Proposal no longer belongs to this assignment")
+            payload.update(self.delegation.proposal_context(actor, record))
+        elif self.delegation is not None:
             context = self.delegation.execution_context(message["id"], actor)
             if context is not None:
                 payload.update(context)
@@ -781,6 +983,21 @@ class CollaborationService:
                 result.append({'member_id': by_session[row['session_id']], 'status': status})
         return result
 
+    def _annotate_notices(self, team_id, messages):
+        """Mark only public delegation notices, never infer a system event from text."""
+        if not self.delegation:
+            return
+        visible = {m["id"]: m for m in messages if m["kind"] == "progress" and m["recipient_id"] is None}
+        if not visible:
+            return
+        rows = self.db.execute("""SELECT n.message_id, e.type FROM json_each(?) ids
+            JOIN delegation_notifications n ON n.message_id=ids.value
+            JOIN collaboration_events e ON e.seq=n.event_id AND e.team_id=?
+            WHERE e.type IN ('task.assigned','task.updated','task.ready')""",
+            (json.dumps(list(visible)), team_id))
+        for message_id, kind in rows:
+            visible[message_id]["notice_kind"] = kind
+
     def snapshot(self, team_id, actor):
         parameters = {"team": team_id, "actor": actor.id}
         with self.db:
@@ -789,6 +1006,7 @@ class CollaborationService:
             messages = [_message(row) for row in self.db.execute(f"""
                 SELECT m.* FROM team_messages m WHERE m.team_id = :team AND {READABLE_MESSAGE} ORDER BY m.seq
             """, parameters)]
+            self._annotate_notices(team_id, messages)
             for message in messages:
                 if message['kind'] == 'supplement':
                     active_input = self._supplement_status(team, message['id'])
@@ -850,7 +1068,7 @@ class CollaborationService:
             revision = fields.pop("goal_revision")
             created_at = fields.pop("goal_created_at")
             question = {key: fields.pop(key) for key in
-                        ("question_id", "asker_id", "source_message_id", "answer_message_id")}
+                        ("question_id", "asker_id", "source_message_id", "answer_message_id", "closed_at")}
             if goal_id is None:
                 data = {"seq": seq, "message": _message(fields)}
                 if fields['kind'] == 'supplement':
@@ -858,7 +1076,7 @@ class CollaborationService:
                     if active_input:
                         data['message']['active_input'] = active_input
                 if question["question_id"] is not None:
-                    if question["question_id"] == fields["id"]:
+                    if event_type == "message.created" and question["question_id"] == fields["id"]:
                         question["answer_message_id"] = None
                     data["question"] = question
             else:
@@ -876,6 +1094,7 @@ class CollaborationService:
                     data['supplement_statuses'] = [{'id': r['id'], 'active_input': self._supplement_status(team, r['id'])}
                                                    for r in affected]
             visible.append((event_type, seq, data))
+        self._annotate_notices(team_id, (data["message"] for kind, _, data in visible if kind == "message.created"))
         scanned_through = rows[-1]["event_seq"] if rows else after
         return visible, scanned_through, len(rows) == EVENT_BATCH_SIZE
 
@@ -888,9 +1107,10 @@ class CollaborationService:
             "name": name, "description": description, "parameters": schema.model_json_schema(),
         }} for name, (schema, description) in TOOLS.items()]
 
-    def execute_tool(self, session_id, name, raw_arguments, *, work_message_id=None, close_call=None):
+    def execute_tool(self, session_id, name, raw_arguments, *, work_message_id=None, close_call=None,
+                     on_task_result=None, work_turn_id=None):
         if self.delegation_tools is not None and self.delegation_tools.handles(name):
-            return self.delegation_tools.execute(session_id, name, raw_arguments)
+            return self.delegation_tools.execute(session_id, name, raw_arguments, on_task_result=on_task_result)
         if self.goal_lifecycle is not None and self.goal_lifecycle.handles(name):
             return self.goal_lifecycle.execute(session_id, name, raw_arguments, close_call=close_call)
         actor = self.auth.member(session_id)
@@ -911,7 +1131,8 @@ class CollaborationService:
             elif name == "get_message":
                 result = self.get_message(actor.team_id, actor, args.message_id)
             elif name == "ask_human":
-                result = self.ask_human(actor.team_id, actor, args, work_message_id=work_message_id)
+                result = self.ask_human(actor.team_id, actor, args, work_message_id=work_message_id,
+                                        work_turn_id=work_turn_id)
             else:
                 result = self.participants(self.team(actor.team_id, actor))
             return {"ok": True, "result": result}

@@ -212,7 +212,9 @@ def test_scheduler_delivers_original_guidance_to_formal_participants(tmp_path, p
     class Capture:
         async def complete(self, messages, tools):
             if messages[-1]['role'] == 'user':
-                received.put(json.loads(messages[-1]['content']))
+                payload = json.loads(messages[-1]['content'])
+                if 'delivery' in payload:  # Exclude a review reminder that can arrive before the test reads the queue.
+                    received.put(payload)
             return {'role': 'assistant', 'content': 'Done'}
 
     with TestClient(application(tmp_path, Capture(), Sandbox())) as client:
@@ -245,3 +247,19 @@ def test_scheduler_delivers_original_guidance_to_formal_participants(tmp_path, p
             assert client.get(f"{base}/messages/{source['message_id']}", headers=auth(tokens[outsider['member_id']])).status_code == 404
             assert all(p['delivery']['session_id'] != outsider['session_id'] or
                        p.get('assignment_guidance') != brief for p in seen)
+
+
+def test_harness_paths_reflect_the_real_delivery_and_browser_availability(tmp_path):
+    task = {"id": "t", "revision": 1, "terms": {"owner_id": "owner"}}
+    resumed = {"delivery": {"purpose": "clarification.resume"}, "work_purpose": "task.assigned", "task": task}
+    plain = _delivery_guidance(resumed, "owner", DockerSandbox(tmp_path)) or {}
+    for name in ("get_current_work", "prepare_delivery", "submit_with_evidence", "apply_patch",
+                 "run_validation", "verify_package"):
+        assert name in plain.get("delivery", "")
+    assert "browser=true" not in plain["delivery"]
+    browser = DockerSandbox(tmp_path, browser_image="example:local")
+    assert "browser=true" in _delivery_guidance(resumed, "owner", browser)["delivery"]
+    review = {"delivery": {"purpose": "task.submitted"}, "review_request": {
+        "submission": {"id": "s", "task_id": "t", "task_revision": 1}}}
+    advice = _delivery_guidance(review, "reviewer", browser)["review"]["guidance"]
+    assert "browser=true" in advice and "run_validation" in advice and "review_result" in advice

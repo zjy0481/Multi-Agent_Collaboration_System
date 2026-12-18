@@ -11,9 +11,38 @@ import sqlite3
 
 GOAL_CONFIRMATION_PHASE = "goal_confirmation"
 
+# A human answer or approval has a new transport turn but the same action key.
+# Always include the current turn, including unscheduled work without a key.
+WORK_TURNS = """
+    SELECT :turn UNION ALL
+    SELECT prior.turn_id FROM work_recovery cur
+    JOIN work_recovery prior ON cur.action_key=prior.action_key
+    WHERE cur.turn_id=:turn AND prior.turn_id!=cur.turn_id
+"""
+
 
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _effect_arguments(name, arguments, readers):
+    """Validate and compare the same effective fields used by the business tools."""
+    from pydantic import ValidationError
+    from .collaboration import MemberMessageInput
+    from .workspace import PublishArgs, WorkspaceNotFound
+
+    try:
+        if name == "send_message":
+            values = dict(arguments)
+            values.setdefault("request_id", "recovery-comparison")
+            values = MemberMessageInput.model_validate(values).model_dump(exclude={"request_id"})
+            values["mentions"] = sorted(set(values["mentions"]))
+        else:
+            values = PublishArgs.model_validate(arguments).model_dump()
+            values["reader_session_ids"] = sorted(readers(values["reader_session_ids"]))
+        return values
+    except (ValidationError, TypeError, ValueError, WorkspaceNotFound):
+        return None
 
 
 class ExecutionJournal:
@@ -100,6 +129,44 @@ class ExecutionJournal:
         cursor = self.db.execute('UPDATE execution_checkpoints SET pending = ? WHERE turn_id = ? AND generation = ?',
                                  (_encode([]), turn_id, generation))
         return json.loads(row[0]) if cursor.rowcount == 1 else []
+
+    def earlier_effect(self, turn_id, generation, name, raw_arguments, *, readers):
+        """Find an acknowledged effect from an earlier attempt of this exact action."""
+        if name not in ("send_message", "publish_artifact"):
+            return None
+        try:
+            arguments = json.loads(raw_arguments)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(arguments, dict):
+            return None
+        arguments = _effect_arguments(name, arguments, readers)
+        if arguments is None:
+            return None
+        rows = self.db.execute(f"""
+            SELECT arguments, result FROM execution_receipts
+            WHERE turn_id IN ({WORK_TURNS}) AND (turn_id != :turn OR generation < :generation)
+              AND name=:name AND state='completed' AND json_extract(result,'$.ok')=1
+            ORDER BY step DESC,position DESC
+        """, {"turn": turn_id, "generation": generation, "name": name})
+        for encoded, result in rows:
+            prior = json.loads(json.loads(encoded))
+            request_id = prior.get("request_id") if name == "send_message" else None
+            normalized = _effect_arguments(name, prior, readers)
+            if normalized != arguments:
+                continue
+            if name == "send_message":
+                if request_id:
+                    return request_id
+            elif not normalized["force_new_version"]:
+                return json.loads(result)["result"]["version_id"]
+        return None
+
+    def granted_steps(self, turn_id):
+        return self.db.execute(f"""
+            SELECT COALESCE(SUM(json_extract(payload,'$.extra_steps')),0)
+            FROM events WHERE turn_id IN ({WORK_TURNS}) AND type='model.retry_requested'
+        """, {"turn": turn_id}).fetchone()[0]
 
     def receipt(self, turn_id: str, step: int, position: int) -> dict | None:
         row = self.db.execute('''SELECT state, generation, call_id, name, arguments, result

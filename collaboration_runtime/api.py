@@ -45,7 +45,8 @@ from .local_auth import LocalAuth, Principal, SESSION_COOKIE, operator_credentia
 from .model import ChatCompletionsModel, ModelPaused, load_model, read_llm_config
 from .observation import ObservationInput, ObservationService, message_filter
 from .roles import ROLE_ID_PATTERN, RoleDefinition, RoleFileError, parse_roles, roster_name
-from .runtime import DEFAULT_MAX_STEPS, RETRY_EVENT_TYPES, ROLES, Runtime, TurnConflict
+from .recovery import RetryRejected
+from .runtime import DEFAULT_MAX_STEPS, ROLES, Runtime, TurnConflict
 from .sandbox import DockerSandbox
 from .scheduler import DeliveryScheduler
 from .search import SearchClient
@@ -200,7 +201,8 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
         try:
             state.mkdir(parents=True, exist_ok=True)
             selected_sandbox = sandbox if sandbox is not None else DockerSandbox(
-                state / "sandbox", image=os.environ.get("COLLABORATION_SANDBOX_IMAGE", "collaboration-sandbox:local")
+                state / "sandbox", image=os.environ.get("COLLABORATION_SANDBOX_IMAGE", "collaboration-sandbox:local"),
+                browser_image=os.environ.get("COLLABORATION_BROWSER_IMAGE"),
             )
             runtime = Runtime(selected_model, selected_sandbox, state / "runtime.sqlite3", max_steps=max_steps)
             teams = TeamService(runtime.db, selected_model, selected_sandbox, bootstrap)
@@ -257,6 +259,8 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
             runtime.git_approvals = GitApprovals(runtime, collaboration, workspace, executor) if executor else None
             if runtime.git_approvals is not None:
                 approval_worker = asyncio.create_task(runtime.git_approvals.run())
+            with runtime.db:
+                runtime.recovery.maintain()
             if schedule:
                 scheduler = asyncio.create_task(DeliveryScheduler(runtime, collaboration, workspace).run())
             yield
@@ -377,9 +381,17 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
     async def create_delivery_request(team_id: str, task_id: str, body: DeliveryRequestInput, actor: Identity):
         return app.state.collaboration.delivery_requests.create(team_id, actor, task_id, body)
 
+    @app.post("/v1/teams/{team_id}/messages/{message_id}/promote", dependencies=[Depends(_require_operator)])
+    async def promote_message(team_id: str, message_id: str, actor: Identity):
+        return app.state.collaboration.promote(team_id, actor, message_id)
+
     @app.post("/v1/teams/{team_id}/messages", status_code=201)
     async def send_message(team_id: str, body: MessageInput, actor: Identity):
         return app.state.collaboration.send_message(team_id, actor, body)
+
+    @app.post("/v1/teams/{team_id}/messages/receipt")
+    async def message_receipt(team_id: str, body: MessageInput, actor: Identity):
+        return app.state.collaboration.message_receipt(team_id, actor, body)
 
     @app.get("/v1/teams/{team_id}/messages/{message_id}")
     async def get_message(team_id: str, message_id: str, actor: Identity):
@@ -701,69 +713,13 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
               dependencies=[Depends(_require_operator)])
     async def retry_model_turn(role: str, turn_id: str):
         runtime = app.state.runtime
-        db = runtime.db
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""
-                SELECT t.status, t.error, d.status AS delivery_status, d.message_id, m.team_id
-                FROM turns t JOIN scheduled_turns s ON s.turn_id = t.id
-                JOIN message_deliveries d USING (event_id, session_id, purpose)
-                JOIN team_messages m ON m.id = d.message_id
-                WHERE t.id = ? AND t.role = ?
-            """, (turn_id, role)).fetchone()
-            if row is None:
-                raise HTTPException(status_code=404, detail="Scheduled turn not found")
-            if row['status'] in ('recoverable', 'running', 'completed'):
-                prior = db.execute("SELECT 1 FROM events WHERE turn_id = ? AND type = 'model.retry_requested'",
-                                   (turn_id,)).fetchone()
-                if prior:
-                    return {"turn_id": turn_id, "status": row['status']}
-            if row['status'] != 'failed' or row['delivery_status'] != 'failed':
-                raise HTTPException(status_code=409, detail="Turn cannot be retried in its current state")
-            checkpoint = runtime.journal.checkpoint(turn_id)
-            failure_type = RETRY_EVENT_TYPES.get(row['error'], 'model.failed')
-            failure = db.execute("SELECT payload FROM events WHERE turn_id = ? AND type = ? ORDER BY rowid DESC LIMIT 1",
-                                 (turn_id, failure_type)).fetchone()
-            if failure is None or (failure_type == 'model.failed' and not json.loads(failure['payload']).get('transient')):
-                raise HTTPException(status_code=409, detail="Turn has no retryable model failure")
-            if checkpoint is None or json.loads(failure['payload']).get('generation') != checkpoint['generation']:
-                raise HTTPException(status_code=409, detail="Latest failure belongs to an earlier turn generation")
-            if failure_type == 'review.incomplete':
-                actor = runtime.collaboration.auth.member(role)
-                payload = json.loads(checkpoint['history'][0]['content'])
-                review_message_id = payload.get('review_delivery_message_id', row['message_id'])
-                context = runtime.collaboration.delegation.execution_context(review_message_id, actor) if actor else None
-                request = (context or {}).get('review_request')
-                if not request or request['submission']['id'] != json.loads(failure['payload'])['submission_id']:
-                    raise HTTPException(status_code=409, detail="Review request is no longer current")
-            extra_steps = 0
-            if failure_type in ('model.step_limit', 'review.incomplete'):
-                granted = db.execute("""SELECT COALESCE(SUM(CAST(json_extract(payload, '$.extra_steps') AS INTEGER)), 0)
-                                        FROM events WHERE turn_id = ? AND type = 'model.retry_requested'""",
-                                     (turn_id,)).fetchone()[0]
-                if granted >= runtime.max_steps * 4:
-                    raise HTTPException(status_code=409, detail="Turn reached its total model step budget")
-                extra_steps = runtime.max_steps
-            other = db.execute("SELECT 1 FROM turns WHERE role = ? AND id != ? AND status = 'recoverable'",
-                               (role, turn_id)).fetchone()
-            if other is not None:
-                raise HTTPException(status_code=409, detail="Another turn for this role is awaiting recovery")
-            if not runtime.journal.confirming_goal(turn_id):
-                terminal = db.execute("SELECT goal_id, source_message_id FROM goal_terminal_facts WHERE team_id = ?",
-                                      (row['team_id'],)).fetchall()
-                for goal in terminal:
-                    scope = app.state.goal_lifecycle._scope_objects(row['team_id'], goal['goal_id'],
-                                                                    goal['source_message_id'])
-                    if row['message_id'] in scope['message_ids']:
-                        raise HTTPException(status_code=409, detail="Goal has ended")
-            db.execute("UPDATE turns SET status = 'recoverable', error = NULL WHERE id = ?", (turn_id,))
-            db.execute("""
-                UPDATE message_deliveries SET status = 'running'
-                WHERE (event_id, session_id, purpose) IN (
-                    SELECT event_id, session_id, purpose FROM scheduled_turns WHERE turn_id = ?)
-            """, (turn_id,))
-            runtime._event(turn_id, 'model.retry_requested', extra_steps=extra_steps)
-        return {"turn_id": turn_id, "status": "recoverable"}
+        with runtime.db:
+            runtime.db.execute("BEGIN IMMEDIATE")
+            try:
+                status = runtime.recovery.request(role, turn_id)
+            except RetryRejected as exc:
+                raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        return {"turn_id": turn_id, "status": status}
 
     @app.post("/v1/sessions/{role}/turns/{turn_id}/steer", status_code=202)
     async def steer_turn(role: str, turn_id: str, body: TurnInput, caller: Identity):

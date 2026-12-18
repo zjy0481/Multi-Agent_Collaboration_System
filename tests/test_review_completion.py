@@ -75,7 +75,9 @@ def test_review_completion_and_retry(tmp_path, mode):
         assert row['status'] == row['delivery_status'] == 'failed'
         assert events.count('review.reminded') == 1
         assert events.count('review.incomplete') == 1
-        assert len([m for m in snapshot(client, base, OPERATOR)['messages'] if endpoint in m['text']]) == 1
+        assert not any(endpoint in m['text'] for m in snapshot(client, base, OPERATOR)['messages'])
+        state = ok(client.get(f"{base}/activity", headers=auth(OPERATOR)))['workflow']
+        assert any(item['status'] == 'retrying' for item in state.values())
         assert ok(client.get(task, headers=auth(tokens[reviewer['member_id']])))['status'] == 'pending_review'
         if mode == 'stale':
             ok(review(client, task, tokens[reviewer['member_id']], submitted['submission_id'], decision()))
