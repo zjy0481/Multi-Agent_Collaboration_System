@@ -125,6 +125,10 @@ def test_two_roles_handoff_through_runtime_api(sandbox, tmp_path, monkeypatch):
         return client_class(**kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", client_with_test_model)
+    # "course" enables the configured provider. Pin this fixture to the
+    # synthetic HKGAI transport even if the operator uses OpenCode locally.
+    monkeypatch.setattr("collaboration_runtime.api.read_llm_config", lambda: {"provider": "hkgai"})
+    monkeypatch.setattr("collaboration_runtime.model.PROJECT_ENV", tmp_path / ".env")
     monkeypatch.setenv("COLLABORATION_MODEL_MODE", "course")
     monkeypatch.setenv("COURSE_API_BASE_URL", "https://course.example/v1")
     monkeypatch.setenv("COURSE_API_MODEL", "course-test")
