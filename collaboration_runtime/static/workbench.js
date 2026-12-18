@@ -17,13 +17,16 @@ const state = {
   deliveryTasks: [],
   deliveryDrafts: new Map(),
   deliveryFetch: 0,
+  deliveryLoad: null,
+  executionDirty: false,
+  executionRefresh: null,
   view: "chat",
   peer: null,
   drafts: new Map(),
   mentions: [],
   unread: new Map(),
   assignments: {},
-  promotable: [], promotions: {}, workflow: {}, openRecords: new Set(),
+  promotable: [], promotions: {}, workflow: {}, environmentRequests: [], openRecords: new Set(),
   activityVersion: 0,
   activityFetch: 0,
   sending: false,
@@ -44,6 +47,7 @@ const nameOf = (id) => state.participants.find(p => p.id === id)?.name || "未�
 const peers = () => state.participants.filter(p => p.id !== state.actor);
 const agents = () => state.participants.filter(p => p.id !== "local-operator");
 const statusLabel = { idle: "空闲", queued: "待处理", running: "工作中", waiting_human: "等待答复",
+  waiting_environment: "等待环境", replanning: "重新规划",
   waiting_approval: "等待审批", retrying: "正在恢复", blocked: "需要维护", paused: "已暂停" };
 const goalLabel = {active: "活动中", queued: "排队中", completed: "已完成", failed: "未完成", cancelled: "已取消", timed_out: "已超时"};
 
@@ -158,7 +162,7 @@ function resetTeam() {
   state.unread.clear();
   state.approvalRequests.clear();
   Object.assign(state, {team: null, actor: null, lead: null, participants: [], messages: [],
-    goals: [], questions: [], approvals: [], assignments: {}, promotable: [], promotions: {}, workflow: {}, openRecords: new Set(), questionsDirty: false, activityVersion: 0, view: "chat", peer: null});
+    goals: [], questions: [], approvals: [], assignments: {}, promotable: [], promotions: {}, workflow: {}, environmentRequests: [], openRecords: new Set(), questionsDirty: false, activityVersion: 0, view: "chat", peer: null});
   clearDraft();
   resetTaskResults();
   resetDeliveries();
@@ -180,9 +184,9 @@ function showLogin() {
   $("workspace").hidden = true;
   $("login").hidden = false;
 }
-async function loadTeams(preferred = state.team, preserve = false) {
+async function loadTeams(preferred = state.team, preserve = false, excluded = null) {
   const request = ++state.listRequest;
-  const teams = await api("/v1/teams");
+  const teams = (await api("/v1/teams")).filter(team => team.team_id !== excluded);
   if (request !== state.listRequest) return;
   const select = $("teams");
   select.replaceChildren();
@@ -214,6 +218,23 @@ function retryTeam(generation, attempt) {
   state.reconnect = setTimeout(() => {
     if (generation === state.generation) loadTeam(state.team, true, attempt + 1);
   }, Math.min(1000 * 2 ** attempt, 15000));
+}
+function forgetMissingTeam(id) {
+  resetTeam();
+  $("composer").inert = true;
+  return recoverMissingTeam(id, state.generation);
+}
+async function recoverMissingTeam(id, generation, attempt = 0) {
+  if (generation !== state.generation) return;
+  try {
+    await loadTeams(null, false, id);
+  } catch (error) {
+    if (generation !== state.generation) return;
+    $("connection").textContent = "团队列表加载失败，正在重连";
+    clearTimeout(state.reconnect);
+    state.reconnect = setTimeout(() => recoverMissingTeam(id, generation, attempt + 1),
+      Math.min(1000 * 2 ** attempt, 15000));
+  }
 }
 async function loadTeam(id, preserve = false, attempt = 0) {
   clearTimeout(state.reconnect);
@@ -261,7 +282,8 @@ async function loadTeam(id, preserve = false, attempt = 0) {
     }
   } catch (e) {
     if (generation === state.generation) {
-      if (attempt && (!e.status || e.status >= 500 || e.status === 429)) return retryTeam(generation, attempt);
+      if (e.status === 403 || e.status === 404) return forgetMissingTeam(id);
+      if (!e.status || e.status >= 500 || e.status === 429) return retryTeam(generation, attempt);
       $("connection").textContent = "加载失败";
       notice(e.message);
     }
@@ -332,6 +354,13 @@ async function refreshActivity() {
     state.promotable = data.promotable || [];
     state.promotions = data.promotions || {};
     state.workflow = data.workflow || {};
+    if (JSON.stringify(state.environmentRequests) !== JSON.stringify(data.environment_requests || [])) {
+      state.environmentRequests = data.environment_requests || [];
+      renderAttention();
+    }
+    if (workflowChanged) state.executionDirty = true;
+    if (state.deliveryLoad === "retry") refreshDeliveries(state.team, generation);
+    else if (!state.deliveryLoad && state.executionDirty) refreshExecutionLabels();
     if (rosterChanged || statusChanged) {
       renderNavigation();
       if (state.view === "observe") renderObservation();
@@ -341,7 +370,9 @@ async function refreshActivity() {
       renderGoals();
     }
   } catch (err) {
-    if (generation === state.generation && request === state.activityFetch) notice(err.message);
+    if (generation !== state.generation || request !== state.activityFetch) return;
+    if (err.status === 403 || err.status === 404) return forgetMissingTeam(state.team);
+    notice(err.message);
   }
 }
 
@@ -433,7 +464,8 @@ function connect(cursor, generation, attempt = 0) {
       } catch (_) { notice("无法更新目标状态，请刷新工作台"); }
     });
   }
-  for (const type of ["goal.activated", "goal.acceptance_updated", "goal.preview_published"]) {
+  for (const type of ["goal.activated", "goal.acceptance_updated", "goal.preview_published",
+                      "goal.planned", "goal.plan_attention"]) {
     stream.addEventListener(type, (event) => {
       if (generation !== state.generation) return;
       try { updateGoal(JSON.parse(event.data).goal); render(); }

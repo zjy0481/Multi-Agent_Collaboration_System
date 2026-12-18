@@ -109,6 +109,10 @@ assert(output.includes('历史运行记录') && output.some(t=>t.includes('曾�
 assert(!output.includes('运行状态'), '登记前取消的布置不能显示当前运行状态');
 output=texts(run('renderMessage(msg)'));
 assert(output.includes('历史运行记录') && !output.includes('运行状态'), '聊天卡片也应显示终态历史');
+run("state.assignments.hist = 'registration_failed'");
+output = texts(run("renderMessage(msg)"));
+assert(output.some(s => s.includes("登记失败")) && output.includes("历史运行记录"), "未登记失败也应有终态和历史");
+assert(!output.includes("补充要求"), "登记已失败的布置不能继续补充");
 
 // Similar notices from different tasks must remain independently visible.
 run(`state.view='chat'; state.peer=null; state.messages=[

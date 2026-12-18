@@ -2,23 +2,41 @@
 
 function resetDeliveries(preserve = false) {
   state.deliveryTasks = [];
+  state.deliveryLoad = null;
+  $("delivery-refresh-state").hidden = true;
+  state.executionRefresh = null;
+  state.executionDirty = false;
   if (!preserve) state.deliveryDrafts.clear();
   state.deliveryFetch++;
   $("delivery-section").hidden = true;
   $("delivery-list").replaceChildren();
 }
 async function refreshDeliveries(team, generation) {
-  if (!team || state.actor !== "local-operator") return;
+  if (!team || team !== state.team || generation !== state.generation || !operator()) return;
   const fetchId = ++state.deliveryFetch;
+  const current = () => generation === state.generation && team === state.team && fetchId === state.deliveryFetch && operator();
+  state.deliveryLoad = "loading";
+  state.executionRefresh = null;
+  state.executionDirty = false;
+  let result;
   try {
-    const result = await api(`/v1/teams/${encodeURIComponent(team)}/delivery-requests`);
-    if (generation !== state.generation || team !== state.team || fetchId !== state.deliveryFetch || state.actor !== "local-operator") return;
-    state.deliveryTasks = result.tasks || [];
-    renderDeliveries();
+    result = await api(`/v1/teams/${encodeURIComponent(team)}/delivery-requests`);
   } catch (error) {
-    if (generation === state.generation && team === state.team && fetchId === state.deliveryFetch)
-      notice(`送审状态加载失败：${error.message}`);
+    if (!current()) return;
+    const transient = !error.status || error.status >= 500 || error.status === 429;
+    state.deliveryLoad = transient ? "retry" : null;
+    $("delivery-section").hidden = false;
+    $("delivery-refresh-state").hidden = false;
+    $("delivery-refresh-state").textContent = transient
+      ? "送审状态暂时无法更新，系统会自动重试。"
+      : "送审状态暂时不可用，请稍后刷新。";
+    return;
   }
+  if (!current()) return;
+  state.deliveryLoad = null;
+  $("delivery-refresh-state").hidden = true;
+  state.deliveryTasks = result.tasks || [];
+  renderDeliveries();
 }
 const requestLabel = {queued: "排队中", running: "准备中", submitted: "已送审", approved: "已通过", returned: "已退回", stale: "已过期", cancelled: "已取消", blocked: "受阻"};
 function renderDeliveries() {
@@ -29,8 +47,12 @@ function renderDeliveries() {
   if (!state.deliveryTasks.length) list.append(element("p", "暂无可显示的任务", "empty"));
   for (const task of state.deliveryTasks) {
     const row = element("div", null, "delivery-row");
-    row.append(element("strong", `任务 ${task.id.slice(0, 8)} · 修订 ${task.revision} · ${taskStatus[task.status] || task.status}`));
+    row.append(element("strong", `任务 ${task.id.slice(0, 8)} · 修订 ${task.revision}`));
     row.append(element("p", `目标 ${task.goal_id.slice(0, 8)} · 负责人 ${nameOf(task.owner_id)} · 主审 ${nameOf(task.reviewer_id)}`));
+    const execution = element("div");
+    execution.id = `execution-${task.id}`;
+    renderExecution(execution, task, task.execution);
+    row.append(execution);
     if (task.request) {
       const r = task.request;
       row.append(element("p", `请求 ${r.id.slice(0, 8)} · ${requestLabel[r.status] || r.status}${r.submission_id ? ` · 提交 ${r.submission_id}` : ""}${r.review_id ? ` · 审查 ${r.review_id}` : ""}${r.review_decision ? ` · ${r.review_decision}` : ""}${r.reason ? ` · ${r.reason}` : ""}`));
@@ -142,15 +164,60 @@ function addResultNotes(parent, title, notes) {
 }
 
 const runLabels = {
+  waiting_environment: "等待环境恢复", replanning: "重新规划",
   running: "正在处理", retrying: "正在恢复", blocked: "需要维护", waiting_dependencies: "等待依赖",
   waiting_human: "等待答复", waiting_approval: "等待审批", reviewing: "审核中", queued: "排队中",
 };
 const goalEnded = goal => ["completed", "failed", "cancelled", "timed_out"].includes(goal?.status);
+const assignmentEnded = id => ["cancelled", "registration_failed"].includes(state.assignments[id]);
+
+function renderExecution(node, task, work) {
+  const stage = taskStatus[task.status] || task.status;
+  const result = {assigned: "尚未提交", ready: "尚未提交", waiting_dependencies: "等待上游版本",
+    accepted: "已通过审核", pending_review: "已送审", returned: "等待修改", needs_recheck: "版本需复核"};
+  node.replaceChildren(element("p", `任务 · ${stage}　交付 · ${result[task.status] || stage}`));
+  if (!work || task.goal_status !== "active") return;
+  const card = element("section", null, "workflow " + work.status);
+  card.append(element("strong", `执行 · ${runLabels[work.status] || "处理中"}`));
+  if (work.detail) card.append(element("p", work.detail));
+  if (work.expires_at) card.append(element("small", `接手截止 · ${formatTime(work.expires_at)}`));
+  node.append(card);
+}
+
+async function refreshExecutionLabels() {
+  // Only the operator's delivery endpoint links execution state to task IDs.
+  // Leave open drafts and any concurrent full refresh intact.
+  if (!operator() || !state.team || !state.deliveryTasks.length || state.executionRefresh) return;
+  const generation = state.generation, delivery = state.deliveryFetch;
+  const request = {};
+  state.executionRefresh = request;
+  state.executionDirty = false;
+  try {
+    const result = await api(teamPath() + "/delivery-requests");
+    if (generation !== state.generation || state.executionRefresh !== request || state.executionDirty) return;
+    if (delivery !== state.deliveryFetch) {
+      state.executionDirty = true;
+      return;
+    }
+    for (const task of result.tasks || []) {
+      const current = state.deliveryTasks.find(row => row.id === task.id && row.revision === task.revision);
+      if (!current) continue;
+      current.execution = task.execution;
+      const node = $(`execution-${task.id}`);
+      if (node) renderExecution(node, task, task.execution);
+    }
+  } catch {
+    // The next activity poll retries even if its workflow snapshot is unchanged.
+    if (generation === state.generation && state.executionRefresh === request) state.executionDirty = true;
+  } finally {
+    if (state.executionRefresh === request) state.executionRefresh = null;
+  }
+}
 
 function appendRunStatus(parent, source, goal) {
   const work = state.workflow?.[source];
   if (!work) return;
-  const historical = goalEnded(goal) || (!goal && state.assignments[source] === 'cancelled');
+  const historical = goalEnded(goal) || (!goal && assignmentEnded(source));
   if (historical && !work.records?.length) return;
   const section = element("section", null, "workflow " + work.status);
   const title = element("div", null, "workflow-heading");
@@ -161,6 +228,10 @@ function appendRunStatus(parent, source, goal) {
   if (!historical && work.detail) section.append(element("p", work.detail));
   if (!historical && work.status === "retrying" && work.next_attempt_at)
     section.append(element("small", `下一次尝试 · ${formatTime(work.next_attempt_at)}`));
+  if (!historical && work.status === "waiting_environment" && work.next_attempt_at)
+    section.append(element("small", `下次复检 · ${formatTime(work.next_attempt_at)}`));
+  if (!historical && work.status === "replanning" && work.expires_at)
+    section.append(element("small", `接手截止 · ${formatTime(work.expires_at)}`));
   if (work.records?.length) {
     const records = element("details");
     records.append(element("summary", historical ? "历史运行记录" : "运行记录"));
@@ -369,6 +440,28 @@ async function decideApproval(approval, decision) {
   }
 }
 
+function appendDeliveryPlan(row, goal) {
+  if (goalEnded(goal)) return;
+  const items = state.workflow?.[goal.source_message_id]?.delivery_plan ?? goal.delivery_plan;
+  if (!items?.length) return;
+  const names = new Map(items.map(item => [item.key, item.name]));
+  const list = element("ol", null, "delivery-plan");
+  for (const item of items) {
+    const entry = element("li");
+    const waiting = item.depends_on.map(key => names.get(key) || key).join("、");
+    const status = {
+      confirming: "待确认",
+      needs_revision: "等待负责人调整计划",
+      waiting_registration: waiting ? `等待${waiting}登记` : "等待登记",
+      registered: item.status === "waiting_dependencies" ? "等待上游版本" : taskStatus[item.status] || "已登记",
+    }[item.state] || "处理中";
+    entry.append(element("span", `${item.name} · ${status}`));
+    entry.append(element("small", `负责人 ${nameOf(item.owner_id)} · 主审 ${nameOf(item.reviewer_id)}`));
+    list.append(entry);
+  }
+  row.append(element("strong", "交付计划"), list);
+}
+
 function renderGoals() {
   const goals = $("goals");
   goals.replaceChildren();
@@ -391,6 +484,9 @@ function renderGoals() {
       element("div", `修订 ${g.revision}`),
     );
     appendRunStatus(row, g.source_message_id, g);
+    appendDeliveryPlan(row, g);
+    if (goalEnded(g) && g.terminal?.reason && g.status !== "completed")
+      row.append(element("p", g.terminal.reason));
     appendAcceptance(row, g);
     const finalVersions = g.status === "completed" ? g.terminal?.frozen?.final_versions || [] : [];
     const finalIds = new Set(finalVersions.map((version) => version.version_id));
@@ -434,10 +530,20 @@ function renderQuestions() {
 }
 
 function renderAttention() {
-  const count = state.questions.filter(q => !q.answer_message_id && !q.closed_at).length + state.approvals.length;
+  const incidents = operator() ? state.environmentRequests || [] : [];
+  const list = $("environment-list");
+  $("environment-section").hidden = !incidents.length;
+  list.replaceChildren();
+  for (const request of incidents) {
+    const card = element("section", null, "workflow waiting_environment");
+    card.append(element("strong", request.action), element("p", `${request.affected} 项工作受影响。${request.condition}`));
+    card.append(element("small", `下次复检 · ${formatTime(request.next_check_at)}　等待至 ${formatTime(request.expires_at)}`));
+    list.append(card);
+  }
+  const count = state.questions.filter(q => !q.answer_message_id && !q.closed_at).length + state.approvals.length + incidents.length;
   const label = count ? String(count) : "";
   $("attention").hidden = !count;
   $("attention").textContent = label;
   $("inbox").hidden = !count || !operator();
-  $("inbox").textContent = count ? `有 ${count} 项提问或审批待处理　查看 →` : "";
+  $("inbox").textContent = count ? `有 ${count} 项${incidents.length ? "待办，含环境协助" : "提问或审批待处理"}　查看 →` : "";
 }

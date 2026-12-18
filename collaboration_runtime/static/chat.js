@@ -4,7 +4,21 @@ const peerOf = m => !m.recipient_id ? null : m.sender_id === state.actor ? m.rec
 const readKey = peer => `read:${state.team}:${state.actor}:${peer || "group"}`;
 const typing = { start: -1, index: 0, members: [] };
 let displayedThread, lastMessage;
-const taskSuggestion = text => /(?:请|帮我|需要|希望).{0,20}(?:开发|创建|制作|实现|完成|设计|构建|编写)/u.test(text);
+function taskSuggestion(text) {
+  const chineseAction = "(?:开发|创建|制作|实现|完成|设计|构建|编写|搭建|交付|撰写|整理|测试|验证)(?!进度|状态|情况|过程)";
+  const chinese = new RegExp(
+    "(?:^|[。！？\\n]\\s*)(?:请(?:你们?|团队|大家)?|麻烦(?:你们?|团队)?|帮我)?\\s*(?:先|尽快|共同|协作)?\\s*" +
+    chineseAction + "|(?:帮我|需要|希望|任务是|目标是).{0,20}" + chineseAction, "u");
+  const action = "(?:develop|build|create|implement|design|write|produce|deliver|complete|construct|draft|prepare|test|verify)";
+  const english = new RegExp(
+    "(?:^|[.!?\\n]\\s*)" + action + "\\b" +
+    "|\\b(?:please|kindly)\\s+(?:help\\s+(?:me\\s+)?(?:to\\s+)?)?" + action + "\\b" +
+    "|\\b(?:we|i|you|your team|the team)\\s+(?:need(?:s)?|want(?:s)?|would like|should|must)\\s+" +
+    "(?:(?:you|your team|the team)\\s+)?(?:to\\s+)?" + action + "\\b" +
+    "|\\b(?:your|the)\\s+(?:task|goal|assignment)\\s+is\\s+to\\s+" + action + "\\b" +
+    "|\\b(?:can|could|would|will)\\s+you\\s+(?:please\\s+)?" + action + "\\b", "i");
+  return chinese.test(text) || english.test(text.trim());
+}
 const canAssign = () => operator() && (!state.peer || state.peer === state.lead);
 
 function markRead(peer) {
@@ -187,15 +201,28 @@ function setReply(message, supplement = false) {
   renderComposer();
   $("text").focus();
 }
+function draftStatusRequest(message) {
+  openConversation(state.lead);
+  if ($("text").value || state.reply || state.pending || state.mentions.length) {
+    notice("已保留你和负责人的私聊草稿。请先处理草稿，再询问进度。");
+    return;
+  }
+  state.reply = message.id;
+  $("kind").value = "nudge";
+  $("text").value = "请告诉我这项任务的当前进度、遇到的问题和下一步安排。";
+  renderComposer();
+  resizeText();
+}
 function renderComposer() {
   const kind = $("kind").value;
   const assignment = kind === "assignment", supplement = kind === "supplement";
+  const nudge = kind === "nudge";
   const target = state.messages.find(m => m.id === state.reply);
   const answer = target?.kind === "question";
   $("reply").hidden = !target;
   $("reply").replaceChildren();
   if (target) {
-    $("reply").append(element("span", `${supplement ? "补充要求" : answer ? "答复" : "引用"} · ${messageSummary(target.id)}`),
+    $("reply").append(element("span", `${nudge ? "询问进度" : supplement ? "补充要求" : answer ? "答复" : "引用"} · ${messageSummary(target.id)}`),
       simpleButton("取消", "subtle", () => {
         state.reply = null;
         $("kind").value = "chat";
@@ -204,9 +231,9 @@ function renderComposer() {
   }
   $("assign").hidden = !canAssign() || !!target;
   $("assign").setAttribute("aria-pressed", String(assignment));
-  $("kind-choice").hidden = assignment || supplement || answer;
+  $("kind-choice").hidden = assignment || supplement || answer || nudge;
   $("import-task").hidden = !canAssign() || !!target;
-  $("mention").hidden = state.peer === "local-operator" || answer;
+  $("mention").hidden = state.peer === "local-operator" || answer || nudge;
   $("steer-option").hidden = !supplement || !!state.peer;
   if ($("steer-option").hidden) $("steer-active").checked = false;
   $("text").placeholder = assignment ? "描述目标、交付物和验收要求，或导入任务文件…" :
@@ -244,7 +271,7 @@ function assignmentStatus(message) {
   if (work && !goalEnded(goal) && runLabels[work.status]) return runLabels[work.status];
   if (goal) return goalLabel[goal.status] || goal.status;
   const label = {pending: "待处理", running: "处理中", blocked: "等待答复", waiting_approval: "等待审批",
-    cancelled: "已取消", failed: "执行失败", delivered: "已投递"};
+    cancelled: "已取消", registration_failed: "登记失败", failed: "执行失败", delivered: "已投递"};
   return label[state.assignments[message.id]] || "已发送";
 }
 
@@ -270,7 +297,7 @@ function renderMessage(m) {
   const body = element("div", null, "message-body"), meta = element("div", null, "meta");
   meta.append(element("strong", mine ? "我" : nameOf(m.sender_id)));
   if (m.sender_id === state.lead) meta.append(element("span", "Lead", "lead"));
-  const label = {progress: "进展", question: "提问", supplement: "任务补充", correction: "更正", approval: "审批"};
+  const label = {progress: "进展", question: "提问", supplement: "任务补充", correction: "更正", approval: "审批", nudge: "询问进度"};
   if (label[m.kind]) meta.append(element("span", label[m.kind], "kind"));
   meta.append(timeTag(m.created_at));
   const bubble = element("div", null, assignment ? "bubble assignment" : "bubble");
@@ -306,11 +333,13 @@ function renderMessage(m) {
   }
   if (assignment && operator() && mine) {
     const goal = state.goals.find(g => g.source_message_id === m.id);
-    if (goal ? ["active", "queued"].includes(goal.status) : state.assignments[m.id] !== "cancelled")
+    if (goal ? ["active", "queued"].includes(goal.status) : !assignmentEnded(m.id))
       controls.append(simpleButton("补充要求", "subtle", () => setReply(m, true)));
     if (goal) controls.append(simpleButton("查看进展", "subtle", () => navigate("results")));
+    if (goal?.status === "active") controls.append(simpleButton("询问进度", "subtle", () => draftStatusRequest(m)));
   }
-  if (assignment && state.actor === state.lead && !state.goals.some(g => g.source_message_id === m.id)) {
+  if (assignment && state.actor === state.lead && !assignmentEnded(m.id)
+      && !state.goals.some(g => g.source_message_id === m.id)) {
     const register = simpleButton("登记目标", "subtle", () => registerGoal(m.id, register));
     controls.append(register);
   }

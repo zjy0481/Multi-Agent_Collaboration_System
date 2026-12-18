@@ -198,8 +198,13 @@ async function main() {
     await button(page, "引用").click();
     await page.locator("#text").fill("稍后回复");
     await page.locator("#send").click();
-    await page.locator("#messages").getByText("稍后回复", { exact: true }).waitFor();
-    assert.equal((await request(base + "/snapshot")).messages.at(-1).recipient_id, author);
+    await page.locator("#messages p").filter({hasText: /^稍后回复$/}).waitFor();
+    await page.locator("#messages .quote").filter({hasText: /^稍后回复$/}).waitFor();
+    const thread = (await request(base + "/snapshot")).messages;
+    const originals = thread.filter(m => m.text === "稍后回复" && m.recipient_id === author);
+    assert.equal(originals.length, 1);
+    const replies = thread.filter(m => m.reply_to === originals[0].id);
+    assert.deepEqual(replies.map(m => [m.sender_id, m.recipient_id, m.text]), [[author, "local-operator", "Done"]]);
     assert.equal(await contact.locator(".unread").count(), 0);
     await page.setViewportSize({ width: 390, height: 844 });
     await capture(page, "mobile");
@@ -314,6 +319,18 @@ async function main() {
     const snap = await request(base + "/snapshot");
     assert.equal(snap.goals[0].status, "active");
     assert(snap.questions[0].answer_message_id);
+    await page.locator("#group").click();
+    await button(page, "询问进度").click();
+    assert.equal(await page.locator("#kind").inputValue(), "nudge");
+    assert((await page.locator("#route").textContent()).includes("仅双方可见"));
+    await page.locator("#text").fill("汇报这次测试的进展");
+    await page.locator("#send").click();
+    await page.locator("#messages .quote").filter({hasText:/^汇报这次测试的进展$/}).waitFor({timeout: 10000});
+    const after = await request(base + "/snapshot");
+    const nudge = after.messages.find(m => m.kind === "nudge");
+    assert.equal(nudge.recipient_id, lead);
+    assert.equal(nudge.reply_to, snap.goals[0].source_message_id);
+    assert.equal(after.goals.length, 1);
     await page.locator("#observe").click();
     await page.locator("#observe-filters").waitFor();
     const terms = {owner_id: author, reviewer_id: reviewer, commitment_ids: [],

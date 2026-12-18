@@ -150,7 +150,8 @@ input:focus:not([type=checkbox]), textarea:focus, select:focus { outline: none; 
 .status { box-sizing: content-box; border: 2px solid #f7f8fc; position: absolute; right: -2px; bottom: -2px; }
 .running, .dot { background: #26ae8a; }
 .queued { background: #7881ed; }
-.waiting_human, .waiting_approval, .paused { background: #e6a33f; }
+.waiting_human, .waiting_approval, .paused, .status.waiting_environment { background: #e6a33f; }
+.status.replanning { background: #6761c7; }
 .sidebar footer { margin: auto 1px 0; border-top: 1px solid var(--line); display: flex; align-items: center; padding: 17px 2px; }
 .identity { min-width: 0; flex: 1; gap: 9px; }
 .identity > .icon { box-sizing: content-box; background: white; border: 1px solid var(--border); padding: 7px; border-radius: 50%; }
@@ -217,7 +218,10 @@ time { color: var(--quiet); font-weight: 400; font-size: 12px; white-space: nowr
   border-radius: 10px; margin-top: 12px; padding: 11px 14px; text-align: left;
   overflow-wrap: anywhere; color: var(--ink); font-size: 13px;
 }
-.workflow.waiting_approval, .workflow.waiting_human, .workflow.blocked { --accent: #8a5309; background: #fff9ee; border-color: #f0dfbf; }
+.workflow.waiting_approval, .workflow.waiting_human, .workflow.blocked, .workflow.waiting_environment { --accent: #8a5309; background: #fff9ee; border-color: #f0dfbf; }
+.workflow.replanning { --accent: #544bb3; background: #f5f4ff; border-color: #dedbff; }
+#environment-list .workflow { margin: 0; }
+#environment-list .workflow + .workflow { margin-top: 10px; }
 .workflow.delivered, .acceptance-summary { --accent: #116958; }
 .workflow-heading { display: flex; gap: 8px; align-items: center; }
 .workflow strong, .goal .workflow strong, .acceptance-summary strong, .goal .acceptance-summary strong { color: var(--accent); }
@@ -437,3 +441,7 @@ dialog header, dialog footer { flex-shrink: 0; }
   #editor header, #editor footer { padding-block: 8px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+.delivery-plan { margin: 6px 0 0; padding-left: 1.4rem; overflow-wrap: anywhere; }
+.delivery-plan li + li { margin-top: 7px; }
+.delivery-plan small { display: block; line-height: 1.55; }
