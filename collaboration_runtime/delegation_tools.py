@@ -10,6 +10,7 @@ from .task_results import ReviewResultInput, SubmitResultInput
 from .teams import TeamConflict, TeamNotFound
 from .workspace import ASSISTANT_DRAFT_TOOLS, WorkspaceNotFound
 from .validation_feedback import validation_feedback
+from .work_tools import HANDOFF_HINT, WORK_TOOLS, WorkTools
 
 
 class ProposalCounterTool(CounterProposalInput):
@@ -59,6 +60,7 @@ class ListDelegationTool(Command):
 
 
 TOOLS = {
+    **WORK_TOOLS,
     "create_proposal": (CreateProposalInput, "Open an initial proposal with scope_id (no task_id or base_revision), or a revision with task_id and base_revision (no scope_id)."),
     "counter_proposal": (ProposalCounterTool, "Offer new terms for the current proposal version. This clears confirmations for the new version."),
     "confirm_proposal": (ProposalVersionTool, "Confirm the exact current proposal version as a required party."),
@@ -109,7 +111,7 @@ class DelegationTools:
             }} for name, (schema, description) in TOOLS.items() if name in available
         ]
 
-    def execute(self, session_id, name, raw_arguments):
+    def execute(self, session_id, name, raw_arguments, *, on_task_result=None):
         try:
             actor = self.auth.member(session_id)
             assistant = None
@@ -122,7 +124,9 @@ class DelegationTools:
                     raise CollaborationForbidden("The assistant's parent member is unavailable")
 
             args = TOOLS[name][0].model_validate_json(raw_arguments)
-            if name == "get_proposal":
+            if name in WORK_TOOLS:
+                result = WorkTools(self.service).execute(actor, name, args, on_task_result=on_task_result)
+            elif name == "get_proposal":
                 result = self.service.get_proposal(actor.team_id, actor, args.proposal_id, args.version)
             elif name == "get_task":
                 result = self.service.get_task(actor.team_id, actor, args.task_id, args.revision)
@@ -140,11 +144,12 @@ class DelegationTools:
                 result = self.service.command(actor.team_id, actor, name, args, assistant=assistant)
             elif name == "submit_result":
                 body = SubmitResultInput.model_validate(args.model_dump(exclude={"task_id"}))
-                result = self.service.results.command(actor.team_id, actor, args.task_id, body)
+                result = self.service.results.command(actor.team_id, actor, args.task_id, body,
+                                                      on_receipt=on_task_result)
             elif name == "review_result":
                 body = ReviewResultInput.model_validate(args.model_dump(exclude={"task_id", "submission_id"}))
                 result = self.service.results.command(actor.team_id, actor, args.task_id, body,
-                                                      submission_id=args.submission_id)
+                                                      submission_id=args.submission_id, on_receipt=on_task_result)
             else:
                 body = COMMAND_TYPES[name].model_validate(args.model_dump(exclude={"proposal_id"}))
                 result = self.service.command(actor.team_id, actor, name, body, proposal_id=args.proposal_id,
@@ -166,9 +171,8 @@ class DelegationTools:
             if (name == "get_proposal" or name in COMMAND_TYPES) and isinstance(exc, TeamNotFound):
                 result["next_action"] = ("Use list_delegation to find proposals visible to you. Copy the full ID "
                                          "and current version from its receipt, or ask the Lead which proposal to handle.")
-            if name == "get_task" and isinstance(exc, TeamNotFound):
-                result["next_action"] = ("Use list_delegation to find visible tasks, or ask the Lead for an authorized output handoff. "
-                                         "Repeating the same input will not help.")
+            if name in {"get_task", "get_current_work"} and isinstance(exc, TeamNotFound):
+                result["next_action"] = HANDOFF_HINT
             if name == "check_task_handoff" and isinstance(exc, TeamNotFound):
                 result["next_action"] = ("The task may be unavailable to you. If you have only an output grant, "
                                          "omit member_ids to check yourself; ask the dispatcher to check other members.")

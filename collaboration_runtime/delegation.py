@@ -367,6 +367,14 @@ class DelegationService:
         key = "proposal" if event_type.startswith("proposal.") else "task"
         return {key: self._view(record), **self.results.event_reference(actor, record)}
 
+    def proposal_context(self, actor, record):
+        version = self._visible_proposal(actor.team_id, actor, record["id"], record["version"])
+        context = {"proposal": self._view(version)}
+        action = self._proposal_action(version, actor.id)
+        if action and self._proposal(actor.team_id, record["id"])["version"] == version["version"]:
+            context["proposal_action"] = action
+        return context
+
     def execution_context(self, message_id, actor):
         row = self.db.execute(
             "SELECT event_id FROM delegation_notifications WHERE message_id = ?", (message_id,),
@@ -377,16 +385,13 @@ class DelegationService:
         if record is None or not self._can_read(actor.team_id, actor, record):
             return None
         if event_type.startswith("proposal."):
-            version = self._visible_proposal(actor.team_id, actor, record["id"], record["version"])
-            context = {"proposal": self._view(version)}
-            action = self._proposal_action(version, actor.id)
-            if action:
-                current = self._proposal(actor.team_id, record["id"])
-                if current["version"] == version["version"]:
-                    context["proposal_action"] = action
-            return context
+            return self.proposal_context(actor, record)
         context = {"task": self._view(record), **self.results.event_reference(actor, record)}
-        if event_type in {"task.assigned", "task.ready", "task.updated"}:
+        if event_type == "task.needs_recheck":
+            current = self._task(actor.team_id, record["id"])
+            if current["revision"] == record["revision"]:
+                context["recheck"] = self.results.recheck_context(current, actor)
+        if event_type in {"task.assigned", "task.ready", "task.updated", "task.returned"}:
             context.update(self.results.dependency_handoff(record, actor))
         if event_type == "task.approved" and self.collaboration.goal_lifecycle is not None:
             team = self.collaboration.teams.get(actor.team_id)

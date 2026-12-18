@@ -217,6 +217,37 @@ class TaskResults:
         return {dep: versions for dep, versions in handoff["dependency_outputs"].items()
                 if dep not in handoff["dependency_blockers"]}
 
+    def validation_dependency_scope(self, task, actor, *, submission_id=None):
+        if submission_id is not None:
+            # An idempotent retry refers to the original submission basis.
+            basis = self.db.execute("SELECT outputs FROM task_dependency_basis WHERE submission_id=?",
+                                    (submission_id,)).fetchone()
+            return json.loads(basis["outputs"]) if basis else {}, set()
+        outputs = self._owner_outputs(task)
+        # A task revision can replace or remove a dependency altogether, while
+        # its previously approved handoff remains readable as an artifact.
+        sources = set(task["terms"]["dependency_ids"])
+        history = self.db.execute("SELECT data FROM delegation_revisions WHERE task_id=? AND revision<?",
+                                  (task["id"], task["revision"]))
+        for row in history:
+            sources.update(json.loads(row["data"])["terms"]["dependency_ids"])
+        retired = set()
+        for source_id in sources:
+            current = set(outputs.get(source_id, []))
+            # A replacement may have a different artifact ID and path. Its old
+            # edition was an input only if this owner had a formal historical handoff.
+            rows = self.db.execute("""SELECT s.data AS submission, d.data AS source
+                FROM task_submissions s JOIN task_reviews r ON r.submission_id=s.id
+                JOIN delegation_revisions d ON d.task_id=s.task_id AND d.revision=s.task_revision
+                WHERE s.task_id=? AND json_extract(r.data, '$.decision')='approved'""", (source_id,))
+            for row in rows:
+                source = json.loads(row["source"])
+                paths = source["terms"].get("output_grants", {}).get(actor.id)
+                old = [v for v in json.loads(row["submission"])["versions"] if v["version_id"] not in current]
+                retired.update(v["version_id"] for v in self.visible_outputs(source, actor, old)
+                               if paths is None or v["source_path"] in paths)
+        return outputs, retired
+
     def _dependencies_ready(self, task, submission=None):
         if not task["terms"]["dependency_ids"]:
             return True
@@ -229,6 +260,39 @@ class TaskResults:
             if basis is None or json.loads(basis["outputs"]) != outputs:
                 return False
         return True
+
+    def recheck_action(self, task):
+        """Resolve the one decision required by changed inputs from current facts."""
+        if self.status(task) != "needs_recheck":
+            return None
+        latest = self._latest(task["id"], task["revision"])
+        if self._stale_inputs(task) or (latest and latest["review"] and latest["review"]["decision"] == "approved"):
+            pending = self.db.execute("""
+                SELECT 1 FROM delegation_proposals p JOIN delegation_versions v
+                ON p.id=v.proposal_id AND p.current_version=v.version
+                WHERE p.task_id=? AND json_extract(v.data,'$.base_revision')=?
+                  AND json_extract(v.data,'$.status')='open'""", (task["id"], task["revision"])).fetchone()
+            if not pending:
+                return task["dispatcher_id"], "revise_task"
+        elif latest and latest["review"] is None:
+            return task["terms"]["reviewer_id"], "return_submission"
+        elif latest and self._dependencies_ready(task):
+            return task["terms"]["owner_id"], "replace_result"
+        return None
+
+    def recheck_context(self, task, actor):
+        action = self.recheck_action(task)
+        if not action or action[0] != actor.id:
+            return None
+        latest = self._latest(task["id"], task["revision"])
+        context = {"action": action[1]}
+        if action[1] == "return_submission":
+            if not self._can_read_versions(actor.team_id, actor, latest):
+                return None
+            context["submission_id"] = latest["id"]
+        if action[1] == "replace_result":
+            context["dependency_outputs"] = self._owner_outputs(task)
+        return context
 
     def mark_ready_notice(self, task):
         basis = self.collaboration._digest(self._owner_outputs(task))
@@ -394,18 +458,13 @@ class TaskResults:
             if old_status == "needs_recheck" and old_outputs == self._owner_outputs(downstream):
                 continue
             event_id = self._event(downstream, "needs_recheck", "task.needs_recheck")
-            if self._stale_inputs(downstream) or (latest and latest["review"] and latest["review"]["decision"] == "approved"):
-                text = "前置任务已变化：使用 check_task_handoff 检查交接，协调修订本任务后重新提交并审查结果。"
-                active = {downstream["dispatcher_id"]}
-            elif latest is None:
-                text = "前置任务已变化：使用 check_task_handoff 检查交接，待前置任务通过后继续。"
-                active = set()
-            elif latest["review"] is None:
-                text = "前置任务已变化：使用 check_task_handoff 检查交接；审查者用 review_result 退回提交，负责人更新结果后用 submit_result 重新提交。"
-                active = {downstream["terms"]["reviewer_id"]}
-            else:
-                text = "前置任务已变化：使用 check_task_handoff 检查交接，负责人更新结果后用 submit_result 重新提交。"
-                active = {downstream["terms"]["owner_id"]} if self._dependencies_ready(downstream) else set()
+            action = self.recheck_action(downstream)
+            active = {action[0]} if action else set()
+            text = {
+                "revise_task": "前置任务已变化，请检查交接并协调修订，再重新提交和审查。",
+                "return_submission": "前置任务已变化，请审核人核对并退回已有提交，交由负责人更新。",
+                "replace_result": "前置任务已变化，请负责人核对最新交接并重新提交。",
+            }.get(action[1] if action else None, "等待前置任务完成复核。")
             lead = self.collaboration.teams.get(task["team_id"])["lead_member_id"]
             recipients = [downstream["terms"]["owner_id"], downstream["terms"]["reviewer_id"],
                           downstream["dispatcher_id"], lead]
@@ -459,7 +518,7 @@ class TaskResults:
                     conflicts.append("Evidence edition requires publisher action")
         return conflicts
 
-    def _submit(self, task, actor, members, lead, body):
+    def _submit(self, task, actor, members, lead, body, *, validation_facts=None):
         latest = self._latest(task["id"])
         review = latest["review"] if latest else None
         previous_ids = {version["version_id"] for version in latest["versions"]} if latest else set()
@@ -480,6 +539,10 @@ class TaskResults:
                   "owner_id": actor.id, "created_at": _now(), "versions": versions,
                   "evidence": body.evidence, "open_issues": body.open_issues,
                   "previous_return_id": review["id"] if review and review["decision"] == "returned" else None}
+        # Only the host's receipt verifier supplies these. Member-authored prose
+        # and the public SubmitResultInput schema cannot assert a trusted result.
+        if validation_facts:
+            record["validation_facts"] = validation_facts
         if body.evidence_versions:
             for source_id in body.evidence_versions:
                 try:
@@ -586,11 +649,14 @@ class TaskResults:
         return {"submission_id": submission_id, "review_id": record["id"], "event_id": event_id,
                 "notification_message_ids": notifications}
 
-    def command(self, team_id, actor, task_id, body, *, submission_id=None):
+    def command(self, team_id, actor, task_id, body, *, submission_id=None, validation_facts=None,
+                verify_validation=None, on_receipt=None):
         reviewing = isinstance(body, ReviewResultInput)
         operation = "review_result" if reviewing else "submit_result"
         key = (team_id, actor.id, operation, body.request_id)
         payload = body.model_dump(exclude={"request_id"})
+        if validation_facts:
+            payload["validation_facts"] = validation_facts
         if not payload.get("preview_version_ids"):
             payload.pop("preview_version_ids", None)
         if not payload.get("evidence_versions"):
@@ -606,6 +672,8 @@ class TaskResults:
             task = self.delegation._visible_task(team_id, actor, task_id)
             replay = self.collaboration._replay(key, digest)
             if replay is not None:
+                if on_receipt:
+                    on_receipt(replay)
                 return replay
             role = "reviewer_id" if reviewing else "owner_id"
             if actor.id != task["terms"][role]:
@@ -623,6 +691,11 @@ class TaskResults:
             if reviewing:
                 receipt = self._review(task, actor, members, team["lead_member_id"], submission_id, body)
             else:
-                receipt = self._submit(task, actor, members, team["lead_member_id"], body)
+                if verify_validation is not None and verify_validation(task) != validation_facts:
+                    raise CollaborationInvalid("Validation receipts changed before submission; prepare the delivery again")
+                receipt = self._submit(task, actor, members, team["lead_member_id"], body,
+                                       validation_facts=validation_facts)
             self.collaboration._save_receipt(key, digest, receipt)
+            if on_receipt:
+                on_receipt(receipt)
             return receipt
