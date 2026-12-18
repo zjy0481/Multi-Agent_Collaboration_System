@@ -56,6 +56,24 @@ def test_retry_exhaustion_reports_last_failure(monkeypatch):
         run_with_responses([httpx.ReadTimeout('x'), httpx.ReadTimeout('x'), httpx.ReadTimeout('x')])
 
 
+def chat_response():
+    import json
+    return {'role': 'assistant', 'content': None, 'tool_calls': [
+        {'id': 'single-reply', 'type': 'function', 'function': {
+            'name': 'send_message', 'arguments': json.dumps({
+                'text': 'I have the brief', 'recipient_id': 'local-operator'})}}]}
+
+
+def assert_single_chat_effect(client, base):
+    from test_collaboration import OPERATOR, snapshot
+    assert [m['text'] for m in snapshot(client, base, OPERATOR)['messages']
+            if m['recipient_id'] == 'local-operator'] == ['I have the brief']
+    db = client.app.state.runtime.db
+    started = client.portal.call(lambda: db.execute("""SELECT COUNT(*) FROM events
+        WHERE type='tool.started' AND json_extract(payload, '$.tool_call_id')='single-reply'""").fetchone()[0])
+    assert started == 1
+
+
 def test_scheduler_retries_model_after_tool_without_running_tool_twice(tmp_path, monkeypatch):
     import json
     import sys
@@ -71,9 +89,7 @@ def test_scheduler_retries_model_after_tool_without_running_tool_twice(tmp_path,
     def handler(request):
         calls.append(json.loads(request.content))
         if len(calls) == 1:
-            message = {'role': 'assistant', 'content': None, 'tool_calls': [
-                {'id': 'single-command', 'type': 'function', 'function': {
-                    'name': 'run_command', 'arguments': json.dumps({'command': 'first'})}}]}
+            message = chat_response()
         elif len(calls) == 2:
             raise httpx.ReadTimeout('timeout', request=request)
         else:
@@ -90,7 +106,7 @@ def test_scheduler_retries_model_after_tool_without_running_tool_twice(tmp_path,
         completed = wait_until(lambda: [t for t in turns(client, lead['session_id'], tokens[lead['member_id']])
                                         if t['status'] == 'completed'])
         assert completed
-        assert len(sandbox.commands) == 1
+        assert_single_chat_effect(client, base)
         assert len(calls) == 3 and calls[1] == calls[2]
         assert any(message.get('role') == 'tool' for message in calls[2]['messages'])
 
@@ -108,9 +124,7 @@ def test_operator_retries_exhausted_model_turn_from_checkpoint(tmp_path):
     def handler(request):
         calls.append(json.loads(request.content))
         if len(calls) == 1:
-            message = {'role': 'assistant', 'content': None, 'tool_calls': [
-                {'id': 'single-command', 'type': 'function', 'function': {
-                    'name': 'run_command', 'arguments': json.dumps({'command': 'first'})}}]}
+            message = chat_response()
         elif failing[0]:
             return httpx.Response(503)
         else:
@@ -133,7 +147,7 @@ def test_operator_retries_exhausted_model_turn_from_checkpoint(tmp_path):
         completed = wait_until(lambda: next((t for t in turns(client, lead['session_id'], tokens[lead['member_id']])
                                             if t['status'] == 'completed'), None), timeout=10)
         assert completed['turn_id'] == failed['turn_id']
-        assert len(sandbox.commands) == 1
+        assert_single_chat_effect(client, base)
         assert calls[-1] == calls[-2]
         assert client.post(endpoint, headers=auth(OPERATOR)).status_code == 202
 
@@ -210,8 +224,9 @@ def test_retry_rejects_unsafe_recovery(tmp_path, obstacle):
 def test_operator_resumes_step_limit_without_replaying_tools(tmp_path):
     import json
     from fastapi.testclient import TestClient
-    from test_collaboration import OPERATOR, auth, send, setup_team
-    from test_scheduler import Sandbox, application, turns, wait_until
+    from test_collaboration import OPERATOR, auth, send
+    from test_delegation import context
+    from test_scheduler import Sandbox, application, current_delivery, turns, wait_until
 
     step_limit = 20
 
@@ -220,6 +235,8 @@ def test_operator_resumes_step_limit_without_replaying_tools(tmp_path):
             self.calls = 0
 
         async def complete(self, messages, tools):
+            if current_delivery(messages)['message']['kind'] != 'supplement':
+                return {'role': 'assistant', 'content': 'Noted'}
             self.calls += 1
             if self.calls <= step_limit:
                 return {'role': 'assistant', 'content': None, 'tool_calls': [
@@ -230,14 +247,18 @@ def test_operator_resumes_step_limit_without_replaying_tools(tmp_path):
     model = StepModel()
     sandbox = Sandbox()
     with TestClient(application(tmp_path, model, sandbox)) as client:
-        base, lead, _, tokens = setup_team(client)
-        send(client, base, OPERATOR, request_id='limit-resume', text='work', mentions=[lead['member_id']])
-        failed = wait_until(lambda: next((t for t in turns(client, lead['session_id'], tokens[lead['member_id']])
+        base, _, others, tokens, goal_id = context(client)
+        member = others[0]
+        original = client.portal.call(lambda: client.app.state.runtime.db.execute(
+            "SELECT source_message_id FROM team_goals WHERE id=?", (goal_id,)).fetchone()[0])
+        send(client, base, OPERATOR, request_id='limit-resume', kind='supplement', text='Check the existing work',
+             reply_to=original, recipient_id=member['member_id'])
+        failed = wait_until(lambda: next((t for t in turns(client, member['session_id'], tokens[member['member_id']])
                                          if t['status'] == 'failed'), None), timeout=10)
-        endpoint = f"/v1/sessions/{lead['session_id']}/turns/{failed['turn_id']}/retry"
+        endpoint = f"/v1/sessions/{member['session_id']}/turns/{failed['turn_id']}/retry"
         assert len(sandbox.commands) == step_limit
         assert client.post(endpoint, headers=auth(OPERATOR)).status_code == 202
-        completed = wait_until(lambda: next((t for t in turns(client, lead['session_id'], tokens[lead['member_id']])
+        completed = wait_until(lambda: next((t for t in turns(client, member['session_id'], tokens[member['member_id']])
                                             if t['status'] == 'completed'), None), timeout=10)
         assert completed['turn_id'] == failed['turn_id']
         assert len(sandbox.commands) == step_limit and model.calls == step_limit + 1

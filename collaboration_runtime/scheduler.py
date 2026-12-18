@@ -11,6 +11,7 @@ import logging
 import sqlite3
 
 from .collaboration import CollaborationForbidden, CollaborationInvalid
+from .recovery import PLAN_LIMIT_ERROR
 from .teams import TeamNotFound
 from .workspace import WorkspaceNotFound
 from .sandbox import DockerSandbox
@@ -32,6 +33,17 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                    'Drive the controls and assert outcomes.')
     if payload.get('assignment_observer'):
         return {'notice': 'The Lead registers the assignment. Read the brief and wait for formal delegation.'}
+    if payload.get("private_chat"):
+        return {"reply": "Reply here in this conversation. Check current status first; never relay private details."}
+    if purpose == 'goal.plan':
+        if payload.get("plan_action", {}).get("needs_handoff"):
+            return {"plan": ("No initial offer remains open and no task was registered. Review the earlier "
+                             "response and arrange a different scope or owner with create_proposal or plan_delivery. "
+                             "A progress message alone does not assign work.")}
+        return {"plan": ("Use get_goal to check the plan. For repair_keys replace just rejected or inaccessible "
+                         "keys using plan_delivery, correcting access or assignments and keeping dependencies. "
+                         "When all required tasks are registered, merge plan_action.required_deliveries with "
+                         "the existing agreement using update_goal_acceptance. Preserve version requirements.")}
     if purpose == 'goal.active':
         return {'activation': ('This queued goal is now active. Read the original assignment and use get_goal. '
                                'Continue with formal proposals, required deliveries and acceptance.')}
@@ -51,9 +63,10 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                            'current terms. Wait for the required confirmations before updating the task.',
         }[payload['recheck']['action']]}
     if purpose == 'task.replan':
-        return {'replan': ('Check get_goal and the visible task. Reuse valid evidence. If needed propose a '
-                           'smaller revision or reassign it by normal confirmation. Keep all required criteria. '
-                           'Do not ask the user for technical retries or approve work on another member’s behalf.')}
+        return {'replan': ('Check blocker and get_goal. If can_resume, call resume_work with one concrete '
+                           'smaller action for the original member, retaining all criteria. Otherwise propose '
+                           'a revision of this exact task, with normal confirmations. Do not finish with a '
+                           'progress message, authorize on behalf of others or ask for a technical retry.')}
     if payload.get('acceptance_needed'):
         return {'acceptance': ('Use get_goal to check all required outputs and update_goal_acceptance for the '
                                'original assignment. Close only when the complete current scope has passed review.')}
@@ -89,7 +102,9 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                                'restrictions into task terms. If a time budget or stage target is supplied in the '
                                'request or assignment_guidance, carry it into relevant task terms as a soft target, '
                                'not a host-enforced deadline, and prioritize formal first review. Register the main '
-                               'task and prepare required companion outputs alongside it; align dependencies, '
+                               'task and required companion outputs. For multi-step goals prefer plan_delivery with '
+                               'all steps, including testing and any requested release. Use verification=tests for formal QA, '
+                               'depends_on for planned keys. Do not duplicate the resulting proposals. Align dependencies, '
                                'output_grants and evidence_versions using check_task_handoff. Set update_goal_acceptance '
                                'for all required deliveries. Never ask the user to resume or retry. ' + environment + browser)}
     if purpose == 'delegation.proposal':
@@ -103,6 +118,8 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
         task = payload.get('task', {})
         if actor_id is not None and task.get('terms', {}).get('owner_id') == actor_id:
             return {'delivery': ('Use get_current_work for the active revision, authorized inputs and next action. '
+                                 'For verification=tests run nonempty assertions against the exact approved '
+                                 'dependencies and use submit_with_evidence with receipts and evidence_versions. '
                                  'Use apply_patch for small edits. Choose a representative acceptance check for the '
                                  'smallest reviewable version. '
                                  'Use any time budget or stage target in the task terms as soft guidance; prioritize '
@@ -173,6 +190,7 @@ class DeliveryScheduler:
         return claim
 
     def _select_one(self):
+        self.runtime.recovery.check_exhaustion()
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             self.runtime.recovery.pump()
@@ -202,6 +220,7 @@ class DeliveryScheduler:
                       AND (s.turn_id IS NULL OR live.id != s.turn_id)
                   )
                 ORDER BY CASE WHEN t.status = 'recoverable' THEN 0
+                              WHEN d.purpose = 'task.replan' THEN 0
                               WHEN d.purpose IN ('clarification.resume','clarification.correction')
                                    AND s.turn_id IS NULL THEN 0
                               WHEN d.purpose = 'task.delivery_requested' AND (w.queued_through IS NULL
@@ -213,7 +232,7 @@ class DeliveryScheduler:
                                AND m.kind <> 'supplement'
                                AND d.purpose NOT IN ('clarification.resume', 'clarification.correction') THEN 5
                               WHEN m.kind = 'supplement' OR d.purpose IN (
-                                  'task.submitted', 'task.approved', 'message.correction',
+                                  'task.submitted', 'task.approved', 'delegation.proposal', 'message.correction',
                                   'clarification.resume', 'clarification.correction') THEN 2
                               WHEN d.purpose IN ('task.assigned', 'task.updated', 'task.ready', 'task.returned') THEN 3
                               ELSE 5 END, d.event_id
@@ -280,6 +299,10 @@ class DeliveryScheduler:
                                              AND status = 'pending' ''',
                                         (delivery['event_id'], session, delivery['purpose']))
                         self.runtime.recovery.claim(key, turn_id, payload)
+                        if (delivery["purpose"] == "goal.plan" and self.collaboration.delegation.plan.exhausted(
+                                payload["plan_action"]["goal_id"], delivery["event_id"])):
+                            self.runtime._write_finish(turn_id, "failed", error=PLAN_LIMIT_ERROR)
+                            continue
                         if delivery['purpose'] == 'task.delivery_requested':
                             self.collaboration.delivery_requests.started(delivery['message_id'], principal.team_id)
                     return session, turn_id, actor.prompt, actor.workspace_id
@@ -340,10 +363,19 @@ class DeliveryScheduler:
 
     async def run(self):
         """Poll until cancelled or runtime shutdown; independent sessions can run together."""
+        async with asyncio.TaskGroup() as services:
+            monitor = services.create_task(self.runtime.environment.run())
+            try:
+                await self._dispatch_loop()
+            finally:
+                monitor.cancel()
+
+    async def _dispatch_loop(self):
         while not self.runtime.closing:
             try:
                 if self.collaboration.goal_lifecycle is not None:
                     self.collaboration.goal_lifecycle.expire_due_goals()
+                self.runtime.recovery.check_exhaustion()
                 with self.db:
                     self.runtime.recovery.maintain()
                 while (not self.runtime.closing

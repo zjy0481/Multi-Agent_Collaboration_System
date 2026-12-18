@@ -11,18 +11,21 @@ from time import monotonic
 from uuid import uuid4
 
 from .collaboration import CollaborationInvalid
-from .context_window import collapse_repeated_reads, fit_delivery, size
+from .context_window import collapse_repeated_reads, fit_delivery_report, size
+from .decision_scope import (decision_call_limit, decision_profile, decision_step_limit,
+                             delivery_scope, scope_tools, tool_restriction)
 from .delegation_tools import TOOLS as DELEGATION_TOOLS
+from .environment import EnvironmentWaits
 from .experience import ExperienceTools
 from .journal import ExecutionJournal, GOAL_CONFIRMATION_PHASE
 from .local_auth import OPERATOR_ID, Principal
 from .model import ModelError, ModelPaused, ModelUnavailable, complete_model, model_request_context
-from .progress import OWNER_DELIVERIES, Progress, hard_limit, stage
+from .progress import OWNER_DELIVERIES, Progress, stage
 from .recovery import READY_TO_SUBMIT, REVIEW_INCOMPLETE_ERROR, STEP_LIMIT_ERROR, Recovery
 from .sandbox import SandboxError, container_call
 from .teams import TeamNotFound
 from .backpressure import ProviderPressure, decision_budget
-from .telemetry import command_timing, request_profile, safe_attempt
+from .telemetry import command_timing, safe_attempt
 from .workspace import WorkspaceNotFound
 
 logger = logging.getLogger(__name__)
@@ -31,8 +34,12 @@ MAX_TOOL_CALLS_PER_DECISION = 8
 RESEARCH_DRAFT_HINT_AFTER = 6
 CANDIDATE_DELIVERY = "task.delivery_requested"
 CANDIDATE_STEPS = 4
-CANDIDATE_TOOLS = {"get_task", "read_file", "read_artifact", "list_artifacts",
-                   "publish_artifact", "submit_result"}
+CANDIDATE_TOOLS = {"get_task", "read_file", "read_artifact", "list_artifacts", "publish_artifact"}
+
+
+def _candidate_submission(candidate):
+    return "submit_with_evidence" if candidate.get("verification") == "tests" else "submit_result"
+
 
 ROLES = {
     "developer": "You are the developer. Implement and test the requested changes. "
@@ -62,6 +69,13 @@ WORKSPACE_TOOL = _tool(
     "run_command",
     "Run a shell command in your private Linux workspace. Published inputs are read-only.",
     {"command": {"type": "string"}},
+)
+
+RESUME_WORK_TOOL = _tool(
+    "resume_work",
+    "As Lead, queue one narrower next step for the stalled owner or reviewer. Keeps existing terms, "
+    "permissions and checkpoint. To change the assignee or terms, propose a revision instead.",
+    {"next_step": {"type": "string", "minLength": 1, "maxLength": 500}},
 )
 
 TOOLS = [
@@ -104,7 +118,9 @@ DELIVERY_PROMPT = (
     "\n\nThe host provides an authenticated delivery as JSON in the current input. "
     "Work on the current delivery and its goal_id. Use message.id as the source for ask_human, "
     "except that a task owner or reviewer should use task.source_message_id for business questions when visible. "
-    "Never ask the user to retry, restart, diagnose a tool or relay a message. Use prior_clarifications in "
+    "The host handles technical retries and verified Docker incidents. For other confirmed environment "
+    "issues requiring operator help, ask once with the impact, the exact safe action and a way to verify "
+    "recovery. Never request credentials or ask the user to relay messages. Use prior_clarifications in "
     "sequence when an assignment was promoted from chat. Apply the most recent user correction. "
     "On a new user assignment the Lead should register_goal with that message ID before delegating. "
     "Agree on the smallest complete deliverable and shared acceptance checks. Start independent work "
@@ -205,6 +221,7 @@ class Runtime:
         """)
         self.journal = ExecutionJournal(self.db)
         self.recovery = Recovery(self)
+        self.environment = EnvironmentWaits(self)
         self.progress = Progress(self)
         self.pressure = ProviderPressure()
         has_forks = self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'assistant_jobs'").fetchone()
@@ -219,7 +236,7 @@ class Runtime:
             self._finish(row["id"], status, error="Server restarted during the turn")
 
     def _event(self, turn_id: str, event_type: str, **payload):
-        if event_type in {"model.retry_requested", "model.context_compacted"}:
+        if event_type in {"model.retry_requested", "model.context_compacted", "model.context_retained"}:
             payload.setdefault("occurred_at", datetime.now(timezone.utc).isoformat())
         self.db.execute(
             "INSERT INTO events(turn_id, type, payload) VALUES (?, ?, ?)",
@@ -264,6 +281,8 @@ class Runtime:
         self._event(turn_id, f"turn.{status}", reply=reply, error=error)
         if self.collaboration is not None and status != "recoverable":
             self.recovery.finished(turn_id, status)
+            if status in {"completed", "failed", "interrupted"} and self._scheduled(turn_id):
+                self.collaboration.deliver_private_chat_reply(turn_id, reply)
             for row in self.db.execute("""SELECT i.message_id, m.team_id FROM supplement_inputs i
                     JOIN team_messages m ON m.id=i.message_id WHERE i.turn_id=? AND i.status='queued'""", (turn_id,)):
                 self.collaboration._event(row['team_id'], 'supplement.status', row['message_id'])
@@ -508,7 +527,7 @@ class Runtime:
               AND (m.kind = 'supplement' OR d.purpose IN (
                 'task.assigned', 'task.updated', 'task.ready', 'task.returned',
                 'task.submitted', 'task.approved', 'message.correction', 'clarification.resume', 'clarification.correction',
-                'task.delivery_requested'))
+                'task.delivery_requested', 'delegation.proposal', 'task.replan'))
             ORDER BY d.event_id
         """, (actor.session_id, int(active_task is not None))).fetchall()
         lifecycle = self.collaboration.goal_lifecycle
@@ -555,6 +574,13 @@ class Runtime:
             return True
         delegation = self.collaboration.delegation
         context = delegation.execution_context(delivery["message_id"], actor) or {}
+        if purpose == "task.replan" and context.get("task"):
+            return self.recovery.handoffs.current(context["task"], actor, {"message": {"id": delivery["message_id"]}})
+        if purpose == "delegation.proposal":
+            proposal = context.get("proposal")
+            return bool(proposal and proposal["status"] == "open" and
+                        (context.get("proposal_action") or
+                         actor.id in set(proposal["required_member_ids"]) - set(proposal["confirmation_ids"])))
         if purpose == "task.submitted":
             return bool(context.get("review_request"))
         if purpose == "task.approved":
@@ -655,8 +681,12 @@ class Runtime:
                 """, (turn.id,)).fetchone()
                 if delivery is None or delivery["status"] != "running":
                     raise StaleTurn
-                if (delivery_task or payload.get("review_request") or payload.get("recheck")
-                        or payload.get("goal_close_confirmation") or payload["delivery"]["purpose"] == "task.replan"):
+                if self.collaboration.promoted_chat_assignment_for_turn(turn.id):
+                    with self.db:
+                        self.recovery.retire_promoted(turn.id)
+                    raise StaleTurn
+                if (delivery_task or proposal or payload.get("review_request") or payload.get("recheck")
+                        or payload.get("goal_close_confirmation") or payload.get("blocker") or payload.get("plan_action")):
                     with self.db:
                         retired = self.recovery.retire_obsolete(turn.id, payload)
                     if retired:
@@ -675,17 +705,38 @@ class Runtime:
             can_yield = False
             member = None
             assignment_owner_yield = False
+            legacy_private_batch = False
             payload = {}
             if scheduled:
-                instructions += DELIVERY_PROMPT
                 delivery = self.db.execute("""
                     SELECT d.* FROM scheduled_turns s JOIN message_deliveries d USING (event_id, session_id, purpose)
                     WHERE s.turn_id = ?
                 """, (turn.id,)).fetchone()
                 fork_message_id = self.collaboration.fork_message_for_delivery(delivery)
                 payload = json.loads(checkpoint["history"][0]["content"])
+                member = self.collaboration.auth.member(role)
+                if turn.generation > 1 and fork_message_id is None:
+                    restored = self.collaboration.restore_conversation(delivery, member, payload)
+                    if restored is not payload:
+                        if restored.get("private_chat") and not payload.get("private_chat"):
+                            # Old tools could read peer DMs and private files. Keep the durable
+                            # execution receipts, but never pass that transcript to a user reply.
+                            legacy_private_batch = checkpoint["phase"] == "tools"
+                            if not legacy_private_batch:
+                                del checkpoint["history"][1:]
+                        payload = restored
+                        checkpoint["history"][0]["content"] = json.dumps(payload, ensure_ascii=False)
+                        if payload.get("work_purpose") == "delegation.proposal":
+                            # Restore the participant, obligation and inherited budget atomically.
+                            with self.db:
+                                self._advance(turn, checkpoint["step"], checkpoint["phase"], checkpoint["history"])
+                                if not self.recovery.restore_proposal(turn, payload, member):
+                                    return
+                                checkpoint = self.journal.checkpoint(turn.id)
                 message = payload["message"]
-                if delivery["purpose"] == "delegation.proposal":
+                if not payload.get("private_chat"):
+                    instructions += DELIVERY_PROMPT
+                if payload.get("work_purpose", delivery["purpose"]) == "delegation.proposal":
                     proposal = payload.get("proposal")
                 if (payload.get("work_purpose", delivery["purpose"]) in OWNER_DELIVERIES
                         or (payload.get("recheck") or {}).get("action") == "replace_result"):
@@ -693,11 +744,17 @@ class Runtime:
                 if delivery["purpose"] == CANDIDATE_DELIVERY:
                     candidate = {**payload["candidate_delivery"], "message_id": message["id"]}
                 assignment_owner_yield = delivery["purpose"] == "message" and message["kind"] == "assignment"
-                can_yield = delivery["purpose"] == "message" and message["kind"] in {"chat", "progress", "assignment"}
+                can_yield = delivery["purpose"] == "message" and message["kind"] in {"chat", "progress", "assignment", "nudge"}
                 actor = self.workspace_tools.actor(role)
-                member = self.collaboration.auth.member(role)
                 goal_id, history_scope = self.collaboration.goal_scope_for_message(actor.team_id, message["id"])
-                if fork_message_id is not None:
+                if payload.get("private_chat"):
+                    # Only the operator/member thread explicitly included in this delivery is for this audience.
+                    history_scope = set()
+                    instructions += ("\nYour final answer goes to the user in this private conversation. "
+                                     "Use the visible_work snapshot. Only message local-operator in this thread. "
+                                     "Answer directly, without copying internal messages, role prompts, private "
+                                     "files or credentials. Use current task state for progress questions.")
+                elif fork_message_id is not None:
                     history_scope = {fork_message_id, message["id"]}
                 elif history_scope is None and (message["kind"] == "assignment" or delivery["purpose"] == "goal.terminal"):
                     history_scope = {message["id"]}
@@ -723,11 +780,18 @@ class Runtime:
                     "Disclose any remaining gaps and avoid looking for evidence files that were not provided. "
                     "Publish the current files with reader_session_ids containing reviewer_session_id. "
                     "Include lead_session_id if the goal needs it and the Lead is not the publisher. "
-                    "Use only those readers in this request. Then call submit_result "
-                    "for task_id and revision, using the successful publication receipts and actual checks. "
+                    "Use only those readers in this request. "
+                    f"Then call {_candidate_submission(candidate)} for task_id and revision, "
+                    "using the successful publication receipts and actual checks. "
                     "Report unmet criteria in open_issues. If the draft is missing, finish with the specific "
                     "blocker. Keep the reply short and omit private file contents."
                 )
+                if candidate.get("verification") == "tests":
+                    instructions += (
+                        " For formal QA cite the exact approved dependency evidence_versions and corresponding "
+                        "verification_receipt_ids in test_receipts. If applicable checks are missing, report the gap "
+                        "and leave verification to the original task. Never invent test results."
+                    )
             version_ids = check_scope()
             trimmed_history = False
             if is_fork:
@@ -750,13 +814,20 @@ class Runtime:
                 current[0]["content"] = json.dumps(payload, ensure_ascii=False)
             extra_steps = self.journal.granted_steps(turn.id)
             previous_decision = self.db.execute("""
-                SELECT json_extract(payload, '$.discarded') FROM events
+                SELECT json_extract(payload, '$.discarded'), json_extract(payload, '$.refocused') FROM events
                 WHERE turn_id = ? AND type = 'model.completed' ORDER BY seq DESC LIMIT 1
             """, (turn.id,)).fetchone()
             overflowed = bool(previous_decision and previous_decision[0])
             kind = stage(payload) if scheduled and not candidate and not fork_message_id else None
             refocus = bool(kind and turn.generation > 1 and self.recovery.consecutive_failures(turn.id))
-            limit = hard_limit(self.max_steps, kind)
+            # A successful small step must not reintroduce the same oversized
+            # exchange on the very next decision or after a process restart.
+            compact_window = refocus or bool(kind and self.db.execute("""
+                SELECT 1 FROM events WHERE turn_id=? AND type='model.context_compacted'
+                AND json_extract(payload,'$.reason')='consecutive_failures' LIMIT 1""", (turn.id,)).fetchone())
+            scope = delivery_scope(payload) if scheduled and not candidate and not fork_message_id else None
+            limit = decision_step_limit(self.max_steps, kind, scope)
+            restricted = bool(previous_decision and previous_decision[1])
             step_budget = min(self.max_steps, CANDIDATE_STEPS) if candidate else min(limit, self.max_steps + extra_steps)
             # A crash after persisting the reminder must not consume its one response.
             if (current and current[-1].get("role") == "user" and self.db.execute(
@@ -779,9 +850,21 @@ class Runtime:
                     for position, call in enumerate(current[-1].get("tool_calls") or []):
                         if fork_message_id is not None or (scheduled and position and not (pause or batch_submitted or batch_decided)):
                             check_scope()
+                        restriction = tool_restriction(call, scope, payload, refocus=restricted) if scope else None
+                        if legacy_private_batch:
+                            restriction = "Discarded a pending call from the previous private conversation policy."
+                        if scheduled and not (pause or batch_submitted or batch_decided or restriction):
+                            incident = await self.environment.preflight(turn, step, position, call)
+                            self._check_generation(turn)
+                            check_scope()
+                            if incident:
+                                with self.db:
+                                    self.environment.pause(turn, *incident)
+                                return
                         result, pause = await self._apply_tool(
                             role, turn, step, position, call, workspace_id, scheduled=scheduled, pause=pause,
                             candidate=candidate, submitted=batch_submitted, decided=batch_decided,
+                            restriction=restriction,
                             owner_delivery=bool(delivery_task and member and delivery_task["terms"]["owner_id"] == member.id),
                         )
                         name = call["function"]["name"]
@@ -819,6 +902,13 @@ class Runtime:
                         current.append({"role": "tool", "tool_call_id": call["id"],
                                         "content": json.dumps(result, ensure_ascii=False)})
                         proposal_confirmed |= _confirmation_yields(proposal, name, result)
+                    if legacy_private_batch:
+                        # Reconcile already committed effects above, then begin a clean model turn.
+                        del current[1:]
+                        legacy_private_batch = False
+                    if "step_after_batch" in payload:
+                        step = payload.pop("step_after_batch")
+                        current[0]["content"] = json.dumps(payload, ensure_ascii=False)
                     phase = "model"
                     with self.db:
                         self._advance(turn, step, phase, current)
@@ -873,9 +963,18 @@ class Runtime:
                                     and member and member.id == self.collaboration.teams.get(member.team_id)["lead_member_id"])
                     if not can_register:
                         tools = [tool for tool in tools if tool["function"]["name"] != "register_goal"]
+                    if (payload.get("blocker", {}).get("can_resume") and
+                            payload.get("work_purpose", delivery["purpose"]) == "task.replan"):
+                        tools.append(RESUME_WORK_TOOL)
                 if candidate:
                     self.collaboration.delivery_requests.context(candidate["message_id"], member)
-                    tools = [tool for tool in tools if tool["function"]["name"] in CANDIDATE_TOOLS]
+                    allowed = CANDIDATE_TOOLS | {_candidate_submission(candidate)}
+                    tools = [tool for tool in tools if tool["function"]["name"] in allowed]
+                all_tool_count = len(tools)
+                if scope:
+                    restricted = refocus
+                    tools = scope_tools(tools, refocus=restricted, **scope)
+                call_limit = decision_call_limit(refocus=refocus, maximum=MAX_TOOL_CALLS_PER_DECISION)
                 model_identity = getattr(self.model, "identity", {"mode": "injected", "endpoint": None, "model": None})
                 with self.db:
                     active_task = (delivery_task if delivery_task and member
@@ -906,7 +1005,8 @@ class Runtime:
                     if refocus:
                         hints += (" Two consecutive requests failed. Resume from the latest receipt. "
                                   "Choose one unfinished check or a minimal patch. Avoid regenerating whole files. "
-                                  "Retrieve missing evidence by ID before making a decision.")
+                                  "Retrieve missing evidence by ID before making a decision. "
+                                  "For this decision return at most ONE tool call.")
                     prior[0] = {"role": "system", "content": instructions + hints}
                     self._event(turn.id, "model.started", step=step + 1, generation=turn.generation, **model_identity)
                 if scheduled and goal_id is None:
@@ -917,29 +1017,37 @@ class Runtime:
                         f"The previous decision was discarded without execution because it exceeded the host limit "
                         f"of {MAX_TOOL_CALLS_PER_DECISION} tool calls. Replan within that limit."
                     )})
-                target_chars = self.context_chars // 2 if refocus else self.context_chars
-                if scheduled and (trimmed_history or size(messages) > target_chars):
+                target_chars = self.context_chars // 2 if compact_window else self.context_chars
+                if scheduled and (refocus or trimmed_history or size(messages) > target_chars):
                     if fork_message_id is not None:
                         context_state = {"history_compacted": True, "fork_message_id": fork_message_id}
+                    elif payload.get("private_chat"):
+                        context_state = {"history_compacted": True}
                     else:
                         context_state = self._context_state(actor.team_id, role, goal_id, history_scope)
-                    messages, budget = fit_delivery(prior[0], messages[1:len(prior)], messages[len(prior):],
-                                                    self.context_chars, context_state, refocus=refocus,
-                                                    trimmed=trimmed_history)
+                    messages, budget, report = fit_delivery_report(
+                        prior[0], messages[1:len(prior)], messages[len(prior):], self.context_chars,
+                        context_state, refocus=compact_window, trimmed=trimmed_history, tools=tools)
                     with self.db:
-                        self._event(turn.id, "model.context_compacted", step=step + 1, chars=size(messages),
-                                    budget_chars=budget, reason="consecutive_failures" if refocus else "context_limit")
+                        event = "model.context_compacted" if report["reduced"] else "model.context_retained"
+                        self._event(turn.id, event, step=step + 1, chars=size(messages), **report,
+                                    budget_chars=budget, reason="consecutive_failures" if refocus else
+                                    ("retained_window" if compact_window else "context_limit"))
+                if scheduled:
+                    self._timing_event(turn.id, "model.input", step=step + 1, generation=turn.generation,
+                                       message_chars=size(messages), tool_chars=size(tools), tools=len(tools),
+                                       available_tools=all_tool_count, max_calls=call_limit)
                 refocus = False
                 assistant = await self._complete_model(
                     role, turn.id, goal_id, messages, tools,
-                    profile=request_profile(payload) if scheduled and not fork_message_id else None,
+                    profile=decision_profile(payload, substantive=bool(payload.get("blocker"))) if scheduled and not fork_message_id else None,
                 )
                 self._check_generation(turn)
                 check_scope()
                 if not is_fork and fork_message_id is None and workspace_id is not None:
                     self.workspace_tools.actor(role)
                 count = len(assistant.get("tool_calls") or [])
-                if count > MAX_TOOL_CALLS_PER_DECISION:
+                if count > call_limit:
                     step += 1
                     with self.db:
                         self._event(turn.id, "model.completed", step=step, generation=turn.generation,
@@ -954,7 +1062,8 @@ class Runtime:
                 step += 1
                 phase = "tools" if count else "model"
                 with self.db:
-                    self._event(turn.id, "model.completed", step=step, generation=turn.generation, tool_count=count)
+                    self._event(turn.id, "model.completed", step=step, generation=turn.generation,
+                                tool_count=count, refocused=restricted)
                     self._advance(turn, step, phase, current)
                     if not count and not self.journal.checkpoint(turn.id)["pending"]:
                         reply = assistant.get("content")
@@ -1072,15 +1181,16 @@ class Runtime:
                 self.active.pop(role)
 
     def _candidate_tool_error(self, turn_id, candidate, role, name, arguments, *, replaying=False):
-        if name not in CANDIDATE_TOOLS:
+        submission = _candidate_submission(candidate)
+        if name not in CANDIDATE_TOOLS and name != submission:
             return "This delivery request only permits reading, publishing, and sending the current draft for review."
-        if not (replaying and name == "submit_result"):
+        if not (replaying and name == submission):
             try:
                 member = self.collaboration.auth.member(role)
                 self.collaboration.delivery_requests.context(candidate["message_id"], member)
             except (TeamNotFound, CollaborationInvalid) as exc:
                 return str(exc)
-        if name not in {"get_task", "publish_artifact", "submit_result"}:
+        if name not in {"get_task", "publish_artifact", submission}:
             return None
         try:
             args = json.loads(arguments)
@@ -1143,7 +1253,7 @@ class Runtime:
         return None
 
     async def _apply_tool(self, role, turn, step, position, call, workspace_id, *, scheduled, pause,
-                          candidate=None, submitted=False, decided=False, owner_delivery=False):
+                          candidate=None, submitted=False, decided=False, owner_delivery=False, restriction=None):
         self._check_generation(turn)
         name = call["function"]["name"]
         call_id = call["id"]
@@ -1177,7 +1287,9 @@ class Runtime:
                        "Input changed. Decide again before using this tool." if direct_steer and receipt is None else None)
         if workspace_id is not None:
             self.workspace_tools.actor(role)
-        if decided:
+        if restriction:
+            skip_reason = restriction
+        elif decided:
             skip_reason = "The reviewer already made a formal decision."
         elif submitted:
             skip_reason = "This delivery request already produced a submission."
@@ -1190,6 +1302,13 @@ class Runtime:
             if skip_reason is None:
                 self._event(turn.id, "tool.started", name=name, tool_call_id=call_id, generation=turn.generation)
             else:
+                if scheduled and receipt and name == "send_message":
+                    # A legacy private send can commit just before its journal update.
+                    sent = self.collaboration.private_chat.reconcile_send(turn.id, receipt["arguments"])
+                    if sent:
+                        result = {"ok": True, "result": sent}
+                        self._complete_tool(turn, step, position, name, call_id, result, "tool.completed")
+                        return result, pause
                 result = {"ok": False, "error": skip_reason}
                 self._complete_tool(turn, step, position, name, call_id, result, "tool.skipped")
                 return result, pause
@@ -1350,6 +1469,8 @@ class Runtime:
 
     async def _execute_tool(self, role, turn, call_id, name, arguments, workspace_id, scheduled, *,
                             close_call=None, prior_effect=None, on_task_result=None):
+        if scheduled and name == "resume_work":
+            return self.recovery.handoffs.resume(role, turn, arguments, on_task_result)
         if workspace_id is not None and self.forks is not None:
             if name == "fork_session":
                 return await self.forks.execute_create(role, arguments)

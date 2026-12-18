@@ -68,10 +68,13 @@ def test_cancelled_model_records_cancelled_outcome(tmp_path):
 
 
 def test_timing_write_failure_does_not_fail_a_scheduled_tool_turn(tmp_path, monkeypatch):
+    receipts = []
+
     class Model:
         async def complete(self, messages, tools):
             if messages[-1]['role'] == 'user':
-                return tool('run_command', 'command-id', {'command': 'timing fixture'})
+                return tool('list_participants', 'roster-id', {})
+            receipts.append(json.loads(messages[-1]['content']))
             return {'role': 'assistant', 'content': 'done'}
 
     sandbox = Sandbox()
@@ -95,6 +98,7 @@ def test_timing_write_failure_does_not_fail_a_scheduled_tool_turn(tmp_path, monk
             return row['status'] if row else None
 
         wait_until(lambda: client.portal.call(completed) == 'completed')
-        assert [command for _, command in sandbox.commands] == ['timing fixture']
+        assert len(receipts) == 1 and receipts[0]['ok'] and receipts[0]['result']
+        assert not sandbox.commands
         latency = report(client, goal_id, OPERATOR)['latency']
         assert latency['queue'][0]['seconds'] is None and latency['model_seconds'] is None

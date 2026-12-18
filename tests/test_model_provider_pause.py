@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from collaboration_runtime.model import ChatCompletionsModel, CourseModel, OpenCodeModel
 from test_collaboration import OPERATOR, auth, send, setup_team
-from test_scheduler import Sandbox, application, tool, turns, wait_until
+from test_model_recovery import assert_single_chat_effect, chat_response
+from test_scheduler import Sandbox, application, turns, wait_until
 
 
 @pytest.mark.parametrize('mode', ['course', 'deepseek', 'opencode'])
@@ -20,7 +21,7 @@ def test_provider_quota_preserves_queue_and_checkpoint(tmp_path, mode):
         body = json.loads(request.content)
         requests.append(body)
         if len(requests) == 1:
-            message = tool('run_command', 'test-command', {'command': 'first'})
+            message = chat_response()
         elif not available.is_set():
             return httpx.Response(402)
         else:
@@ -61,7 +62,8 @@ def test_provider_quota_preserves_queue_and_checkpoint(tmp_path, mode):
                                               if t['status'] == 'completed'), None))
         assert completed['turn_id'] == paused['turn_id']
         assert wait_until(lambda: any(t['status'] == 'completed' for t in turns(client, other['session_id'], other_token)))
-        assert len(sandbox.commands) == 1
+        assert_single_chat_effect(client, base)
+        assert not sandbox.commands
         assert len(requests) == 4
-        assert any(any(m['role'] == 'tool' and m['tool_call_id'] == 'test-command' for m in request['messages'])
+        assert any(any(m['role'] == 'tool' and m['tool_call_id'] == 'single-reply' for m in request['messages'])
                    for request in requests[2:])

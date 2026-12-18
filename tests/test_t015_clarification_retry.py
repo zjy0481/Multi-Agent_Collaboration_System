@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from collaboration_runtime.model import ModelUnavailable
 from test_collaboration import OPERATOR, auth, setup_team, send, snapshot
 from test_goal_lifecycle import assignment, goal
+from test_model_recovery import assert_single_chat_effect, chat_response
 from test_scheduler import Sandbox, application, current_delivery, tool, turns, wait_until
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts' / 't015'))
@@ -25,8 +26,8 @@ def test_answered_clarification_retry_preserves_receipt(tmp_path):
                 return tool('ask_human', 'ask', {'request_id':'question',
                             'source_message_id':payload['message']['id'], 'text':'Which rule?'})
             self.resume_payloads.append(payload)
-            if not any(m.get('tool_call_id') == 'one-command' for m in messages):
-                return tool('run_command', 'one-command', {'command':'first'})
+            if not any(m.get('tool_call_id') == 'single-reply' for m in messages):
+                return chat_response()
             if not self.failed:
                 self.failed = True
                 raise ModelUnavailable('Course API request timed out')
@@ -54,11 +55,12 @@ def test_answered_clarification_retry_preserves_receipt(tmp_path):
                 'message_id':answer['message_id'], 'status':'failed', 'generation':generation,
                 'failure':{**failure, 'type':'model.failed'}}
         assert retry_key(turn, source['message_id'], scope, set(), set(), {}, 120)
-        assert len(sandbox.commands) == 1
+        assert_single_chat_effect(client, base)
         response = client.post(f"/v1/sessions/{session}/turns/{failed['turn_id']}/retry", headers=auth(OPERATOR))
         assert response.status_code == 202, response.text
         wait_until(lambda: any(t['turn_id'] == failed['turn_id'] and t['status'] == 'completed'
                                for t in turns(client, session, tokens[lead['member_id']])))
-        assert len(sandbox.commands) == 1
+        assert_single_chat_effect(client, base)
+        assert not sandbox.commands
         assert all([item['id'] for item in p['answers']] == [answer['message_id']] for p in model.resume_payloads)
         assert all(p['source_message']['id'] == source['message_id'] for p in model.resume_payloads)

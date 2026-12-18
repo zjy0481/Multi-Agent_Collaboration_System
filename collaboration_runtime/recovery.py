@@ -6,7 +6,9 @@ import random
 import time
 
 from .collaboration import CollaborationForbidden, CollaborationInvalid
-from .progress import OWNER_DELIVERIES, hard_limit, stage
+from .decision_scope import decision_step_limit, delivery_scope
+from .handoffs import Handoffs
+from .progress import OWNER_DELIVERIES, stage
 from .teams import TeamNotFound
 from .waits import repair_waits
 from .workflow import iso
@@ -14,6 +16,7 @@ from .work_scan import repair_task_deliveries
 
 
 STEP_LIMIT_ERROR = "Turn exceeded its model step limit"
+PLAN_LIMIT_ERROR = "Delivery replanning did not produce a registered task"
 REVIEW_INCOMPLETE_ERROR = "Review ended without a formal decision"
 RETRY_EVENT_TYPES = {STEP_LIMIT_ERROR: "model.step_limit", REVIEW_INCOMPLETE_ERROR: "review.incomplete"}
 READY_TO_SUBMIT = {"assigned", "ready", "returned"}
@@ -60,6 +63,7 @@ class Recovery:
             CREATE INDEX IF NOT EXISTS recovery_due ON work_recovery(state, next_at);
             CREATE INDEX IF NOT EXISTS recovery_source ON work_recovery(source_id, updated_at);
         """)
+        self.handoffs = Handoffs(self)
 
     @property
     def collaboration(self):
@@ -93,10 +97,44 @@ class Recovery:
                               (work['team_id'], goal)).fetchone()
         return row[0] if row else None
 
-    def current(self, work, payload, *, preserve_closure_budget=False):
+    def _owns_registration(self, turn_id, actor, proposal):
+        """Only the registering turn may consume its receipt and plan the next dependency."""
+        from .delegation_tools import ProposalVersionTool
+
+        registration = proposal.get('registration')
+        if not turn_id or not registration or proposal['status'] != 'registered':
+            return False
+        task = self.collaboration.delegation._visible_task(actor.team_id, actor, registration['task_id'])
+        if task['revision'] != registration['revision'] or task['registrar_id'] != actor.id:
+            return False
+        operation = 'update_task' if proposal['task_id'] else 'assign_task'
+        for row in self.db.execute("""SELECT state,arguments,result FROM execution_receipts
+                WHERE turn_id=? AND name=?""", (turn_id, operation)):
+            if row['state'] == 'completed':
+                result = json.loads(row['result'])
+                if result.get('ok') and result['result'] == registration:
+                    return True
+                continue
+            # The business transaction may commit immediately before the journal update.
+            try:
+                args = ProposalVersionTool.model_validate_json(json.loads(row['arguments']))
+            except (TypeError, ValueError):
+                continue
+            if args.proposal_id != proposal['id'] or args.expected_version != proposal['version']:
+                continue
+            saved = self.db.execute("""SELECT receipt FROM collaboration_requests WHERE team_id=?
+                    AND actor_id=? AND operation=? AND request_id=?""",
+                    (actor.team_id, actor.id, operation, args.request_id)).fetchone()
+            if saved and json.loads(saved['receipt']) == registration:
+                return True
+        return False
+
+    def current(self, work, payload, *, preserve_closure_budget=False, consuming_receipt=False):
         """Check durable facts again after waiting, including for a manual retry."""
         actor = self.collaboration.auth.member(work['role'])
         if not actor or actor.team_id != work['team_id']:
+            return False
+        if work['id'] and self.collaboration.promoted_chat_assignment_for_turn(work['id']):
             return False
         if work['id'] and self.runtime.journal.confirming_goal(work['id']):
             # The close transaction has already committed. An interrupted
@@ -110,6 +148,9 @@ class Recovery:
                     (work['event_id'], work['role'], work['purpose'])).fetchone():
                 return False
             delegation = self.collaboration.delegation
+            if prompt := payload.get('plan_action'):
+                goal, _ = delegation._goal(actor.team_id, actor, prompt['goal_id'])
+                return delegation.plan.prompt(goal, actor) == prompt
             if activation := payload.get('next_goal_activation'):
                 lifecycle = self.collaboration.goal_lifecycle
                 return (actor.id == self.collaboration.teams.get(actor.team_id)['lead_member_id']
@@ -143,7 +184,7 @@ class Recovery:
                             and delegation.results._can_read_versions(actor.team_id, actor, latest))
                 purpose = payload.get('work_purpose', work['purpose'])
                 if purpose == 'task.replan':
-                    return self._replan_current(live, actor)
+                    return self.handoffs.current(live, actor, payload)
                 if purpose in OWNER_DELIVERIES:
                     if actor.id != live['terms']['owner_id'] or status not in READY_TO_SUBMIT:
                         return False
@@ -168,7 +209,10 @@ class Recovery:
             proposal = payload.get('proposal')
             if proposal:
                 live = delegation._visible_proposal(actor.team_id, actor, proposal['id'])
-                if live['version'] != proposal['version'] or live['status'] != 'open':
+                if live['version'] != proposal['version']:
+                    return False
+                if live['status'] != 'open' and not (
+                        consuming_receipt and self._owns_registration(work['id'], actor, live)):
                     return False
             source = self._source(work, payload)
             if source:
@@ -182,25 +226,42 @@ class Recovery:
         now = time.time()
         self.db.execute("""UPDATE work_recovery SET state=?, reason=?, next_at=?, updated_at=?
                            WHERE turn_id=?""", (state, reason, next_at, now, turn_id))
-        self.runtime._event(turn_id, "work.transition", state=state, reason=reason,
-                            occurred_at=iso(now), next_attempt_at=iso(next_at))
+        timing = {"expires_at": iso(next_at)} if reason == "handoff" else {"next_attempt_at": iso(next_at)}
+        self.runtime._event(turn_id, "work.transition", state=state, reason=reason, occurred_at=iso(now), **timing)
+
+    def retire_promoted(self, turn_id):
+        # Never discard an interrupted external write because the chat became a task.
+        unknown = self.db.execute("SELECT 1 FROM execution_receipts WHERE turn_id=? AND state='started'",
+                                  (turn_id,)).fetchone()
+        if unknown:
+            self.runtime._write_finish(turn_id, 'needs_reconciliation', error='Prior tool outcome needs verification')
+        else:
+            self.runtime._event(turn_id, 'work.promoted', occurred_at=iso(time.time()))
+            self.runtime._write_finish(turn_id, 'interrupted', error='Continued in the formal assignment')
 
     def retire_obsolete(self, turn_id, payload=None):
         work = self.scheduled(turn_id)
         if not work or self.runtime.journal.confirming_goal(turn_id):
             return False
+        if self.collaboration.promoted_chat_assignment_for_turn(turn_id):
+            self.retire_promoted(turn_id)
+            return True
         if payload is None:
             if work['purpose'] not in (*OWNER_DELIVERIES, 'task.submitted', 'task.approved',
                                        'delegation.proposal', 'clarification.resume', 'git.result', 'task.needs_recheck',
-                                       'task.replan', 'goal.close_ready'):
+                                       'task.replan', 'goal.close_ready', 'goal.plan'):
                 return False
             payload = json.loads(self.runtime.journal.checkpoint(turn_id)['history'][0]['content'])
         purpose = payload.get('work_purpose', work['purpose'])
         if purpose not in (*OWNER_DELIVERIES, 'task.submitted', 'delegation.proposal', 'task.approved',
-                           'task.needs_recheck', 'task.replan', 'goal.close_ready'):
+                           'task.needs_recheck', 'task.replan', 'goal.close_ready', 'goal.plan'):
             return False
-        if self.current(work, payload):
+        if self.current(work, payload, consuming_receipt=True):
             return False
+        self._retire(turn_id)
+        return True
+
+    def _retire(self, turn_id):
         self.runtime._event(turn_id, 'work.obsolete', occurred_at=iso(time.time()))
         unknown = self.db.execute("SELECT 1 FROM execution_receipts WHERE turn_id=? AND state='started'",
                                   (turn_id,)).fetchone()
@@ -208,7 +269,6 @@ class Recovery:
             self.runtime._write_finish(turn_id, 'needs_reconciliation', error='Prior tool outcome needs verification')
         else:
             self.runtime._write_finish(turn_id, 'completed', reply='The earlier work is no longer current.')
-        return True
 
     def awaiting_answer_processing(self, actor, goal_id, except_event=-1):
         """A stored answer is not processed until its Lead has consumed it."""
@@ -233,28 +293,22 @@ class Recovery:
             goal = self.collaboration.goal_lifecycle.get_goal(actor.team_id, actor, goal_id)
             return goal.get("close_preview", {}).get("confirmation")
 
-    def _replan_current(self, task, actor):
-        if actor.id != self.collaboration.teams.get(actor.team_id)['lead_member_id']:
-            return False
-        rows = self.db.execute("""SELECT turn_id FROM work_recovery WHERE state='blocked'
-            AND json_extract(action_key, '$[1]') IN ('owner','review','recheck')
-            AND json_extract(action_key, '$[2]')=? AND json_extract(action_key, '$[3]')=?""",
-            (task['id'], task['revision'])).fetchall()
-        for (turn_id,) in rows:
-            work = self.scheduled(turn_id)
-            if work:
-                checkpoint = self.runtime.journal.checkpoint(turn_id)
-                if self.current(work, json.loads(checkpoint['history'][0]['content'])):
-                    return True
-        return False
-
-    def _intent(self, delivery, payload, actor):
+    def _intent(self, delivery, payload, actor, *, resuming=None):
         """Return a durable action key, None for ordinary messages, or False for obsolete notices."""
         purpose = payload.get('work_purpose', delivery['purpose'])
         task = payload.get('task')
         proposal = payload.get('proposal')
         if activation := payload.get('next_goal_activation'):
             return ['activate', activation['goal_id'], activation['expected_revision']]
+        if purpose == 'goal.plan':
+            goal = self.db.execute("SELECT * FROM team_goals WHERE source_message_id=? AND team_id=?",
+                                   (payload.get('work_message_id', payload['message']['id']), actor.team_id)).fetchone()
+            prompt = self.collaboration.delegation.plan.prompt(goal, actor) if goal else None
+            if not prompt or not self.db.execute("SELECT 1 FROM plan_notices WHERE event_id=? AND signature=?",
+                                               (payload.get("work_event_id", delivery["event_id"]), prompt["signature"])).fetchone():
+                return False
+            payload['plan_action'] = prompt
+            return ['plan', goal['id'], prompt['signature']]
         if purpose == 'goal.close_ready':
             goal_id = payload.get("goal_id")
             if not (confirmation := self._confirmation(actor, goal_id, delivery['event_id'])):
@@ -265,7 +319,9 @@ class Recovery:
             work = dict(delivery, role=actor.session_id, id=delivery.get('turn_id'))
             if not task or not self.current(work, payload):
                 return False
-            return ['replan', task['id'], task['revision']]
+            row = self.handoffs.origin(payload)
+            payload['blocker'] = self.handoffs.describe(row)
+            return ['replan', task['id'], task['revision'], row['notice_id']]
         if purpose == 'task.needs_recheck':
             recheck = payload.get('recheck')
             work = dict(delivery, role=actor.session_id, id=delivery.get('turn_id'))
@@ -312,8 +368,21 @@ class Recovery:
         if purpose == 'delegation.proposal' and proposal:
             service = self.collaboration.delegation
             live = service._visible_proposal(actor.team_id, actor, proposal['id'])
-            if live['version'] != proposal['version'] or live['status'] in ('registered', 'superseded'):
+            if live['version'] != proposal['version'] or live['status'] == 'superseded':
                 return False
+            if live['status'] == 'registered':
+                # Recover only this turn's committed registration. Keep
+                # the original participant's budget if they also confirmed it.
+                if not resuming or not self._owns_registration(resuming, actor, live):
+                    return False
+                prior = self.db.execute("""SELECT w.action_key FROM scheduled_turns s
+                    JOIN work_recovery w USING(turn_id) WHERE s.event_id=? AND s.session_id=?
+                    AND s.purpose='delegation.proposal'""",
+                    (payload.get('work_event_id'), actor.session_id)).fetchone()
+                confirm = ['confirm', proposal['id'], proposal['version']]
+                if prior and prior[0] and json.loads(prior[0]) == [actor.session_id, *confirm]:
+                    return confirm
+                return ['dispatch', proposal['id'], proposal['version']]
             if live['status'] == 'open':
                 if service._proposal_action(live, actor.id):
                     return ['dispatch', proposal['id'], proposal['version']]
@@ -339,13 +408,13 @@ class Recovery:
                 return False
         return None
 
-    def prepare(self, delivery, payload, actor):
-        intent = self._intent(delivery, payload, actor)
+    def prepare(self, delivery, payload, actor, *, resuming=None):
+        intent = self._intent(delivery, payload, actor, resuming=resuming)
         if intent:
             key = json.dumps([actor.session_id, *intent], separators=(',', ':'))
-            if not self.db.execute("""SELECT 1 FROM work_recovery WHERE action_key=?
-                    AND state IN ('running','queued','retrying','blocked','waiting_human','waiting_approval')""",
-                    (key,)).fetchone():
+            if not self.db.execute("""SELECT 1 FROM work_recovery WHERE action_key=? AND turn_id IS NOT ?
+                    AND state IN ('running','queued','retrying','blocked','waiting_human','waiting_approval','waiting_environment')""",
+                    (key, resuming)).fetchone():
                 return key
             intent = False
         if (delivery['purpose'] == 'clarification.resume' and
@@ -357,7 +426,21 @@ class Recovery:
             return json.dumps([actor.session_id, 'clarification', delivery['message_id']], separators=(',', ':'))
         return intent
 
-    def claim(self, key, turn_id, payload):
+    def restore_proposal(self, turn, payload, actor):
+        """Older answer turns could be observers with no durable confirmation obligation."""
+        if self.retire_obsolete(turn.id, payload):
+            return False
+        key = self.prepare(payload['delivery'], payload, actor, resuming=turn.id)
+        if not key:
+            # This participant already decided, or another delivery owns the decision.
+            self._retire(turn.id)
+            return False
+        if not self.db.execute("SELECT 1 FROM work_recovery WHERE turn_id=? AND action_key=?",
+                               (turn.id, key)).fetchone():
+            self.claim(key, turn.id, payload, generation=turn.generation)
+        return True
+
+    def claim(self, key, turn_id, payload, *, generation=1):
         if not key:
             return
         work = self.scheduled(turn_id)
@@ -371,11 +454,36 @@ class Recovery:
             SELECT COALESCE(MAX(c.step),0), COALESCE(MAX(r.attempts),0) FROM work_recovery r
             JOIN execution_checkpoints c USING(turn_id) WHERE r.action_key=?""", (key,)).fetchone()
         if prior_step:
-            self.db.execute("UPDATE execution_checkpoints SET step=MAX(step,?) WHERE turn_id=?", (prior_step, turn_id))
+            checkpoint = self.runtime.journal.checkpoint(turn_id)
+            total = prior_step + checkpoint['step']
+            if checkpoint['phase'] == 'tools':
+                # Preserve the old receipt identity through any restart in the batch.
+                # Consume this carried budget exactly once at the next model boundary.
+                payload['step_after_batch'] = total
+                checkpoint['history'][0]['content'] = json.dumps(payload, ensure_ascii=False)
+                self.runtime.journal.advance(turn_id, generation, checkpoint['step'], 'tools', checkpoint['history'])
+            else:
+                self.db.execute("UPDATE execution_checkpoints SET step=? WHERE turn_id=?", (total, turn_id))
         self.db.execute("""INSERT INTO work_recovery
             (turn_id, source_id, session_id, generation, attempts, state, reason, updated_at, action_key, lease_until)
-            VALUES (?,?,?,1,?,'running','started',?,?,?)""",
-            (turn_id, source, work['role'], attempts, now, key, now + LEASE_SECONDS))
+            VALUES (?,?,?,?,?,'running','started',?,?,?)
+            ON CONFLICT(turn_id) DO UPDATE SET source_id=excluded.source_id, action_key=excluded.action_key,
+                attempts=MAX(work_recovery.attempts,excluded.attempts), generation=excluded.generation,
+                lease_until=excluded.lease_until, updated_at=excluded.updated_at""",
+            (turn_id, source, work['role'], generation, attempts, now, key, now + LEASE_SECONDS))
+        if work["purpose"] == "task.replan":
+            # Once claimed, the coordinator has a separate bounded execution budget.
+            self.db.execute("""UPDATE work_recovery SET next_at=NULL WHERE reason='handoff'
+                AND (turn_id,generation) IN (SELECT turn_id,generation FROM work_handoffs WHERE notice_id=?)""",
+                (work["message_id"],))
+
+    def continue_checkpoint(self, turn_id, reason):
+        # Queue without acquiring the session: it may already have other work.
+        self.db.execute("UPDATE turns SET status='yielded',error=NULL WHERE id=?", (turn_id,))
+        self.db.execute("""UPDATE message_deliveries SET status='running'
+            WHERE (event_id,session_id,purpose) IN
+            (SELECT event_id,session_id,purpose FROM scheduled_turns WHERE turn_id=?)""", (turn_id,))
+        self._set(turn_id, "queued", reason)
 
     def resolve_wait(self, event_id, session_id, purpose):
         # An unrelated delivery's answer may also unblock a pending close.
@@ -395,6 +503,10 @@ class Recovery:
         if not self.current(work, payload, preserve_closure_budget=True):
             return False
         purpose = payload.get('work_purpose', work['purpose'])
+        if purpose == 'goal.plan':
+            return True
+        if purpose == 'task.replan':
+            return not self.handoffs.proposed_revision(self.handoffs.origin(payload))
         if (purpose in OWNER_DELIVERIES or payload.get('goal_close_ready') or payload.get('acceptance_needed')
                 or payload.get('review_request') or payload.get('next_goal_activation') or payload.get('recheck')):
             return True
@@ -419,12 +531,14 @@ class Recovery:
         return False
 
     def finished(self, turn_id, status):
-        if status == 'recoverable':
+        if status in ('recoverable', 'waiting_environment'):
             return
         if self.db.execute("""SELECT 1 FROM scheduled_turns WHERE turn_id=? AND purpose IN
                 ('clarification.resume','clarification.correction','message.correction')""", (turn_id,)).fetchone():
             self.next_sweep = 0
         prior = self.db.execute("SELECT * FROM work_recovery WHERE turn_id=?", (turn_id,)).fetchone()
+        if prior and prior['state'] == 'waiting_environment':
+            self.runtime.environment.end(turn_id, 'superseded')
         if not prior and status != 'failed':
             return
         if status == 'yielded':
@@ -460,6 +574,14 @@ class Recovery:
                 (turn_id, source_id, session_id, generation, attempts, state, reason, updated_at)
                 VALUES (?,?,?,?,0,'running','started',?)""",
                 (turn_id, source, work['role'], checkpoint['generation'], time.time()))
+        replan = payload.get('work_purpose', work['purpose']) == 'task.replan'
+        if replan and status in ('completed', 'failed') and self.current(work, payload):
+            row = self.handoffs.origin(payload)
+            if self.handoffs.proposed_revision(row):
+                self.db.execute("UPDATE work_handoffs SET outcome='revision' WHERE notice_id=?", (row['notice_id'],))
+                self._set(row['turn_id'], 'blocked', 'revision')
+                self._set(turn_id, 'finished', 'finished')
+                return
         if status == 'completed':
             if not self._unfinished(work, payload):
                 self._set(turn_id, 'finished', 'finished')
@@ -476,11 +598,21 @@ class Recovery:
                 kind = None
         attempts = prior['attempts'] if prior else 0
         reasons = {'model.failed': 'transient', 'review.incomplete': 'incomplete', 'work.unfinished': 'unfinished'}
-        if attempts >= 2 or kind not in reasons:
-            self._set(turn_id, 'blocked', 'blocked')
-            if (kind in ('model.step_limit', 'review.incomplete', 'work.unfinished')
-                    or work['error'] == 'No new evidence after refocusing'):
-                self._replan(work, payload)
+        if attempts >= 2 or kind not in reasons or (replan and kind == 'work.unfinished'):
+            if replan:
+                self.handoffs.fail(turn_id, self.handoffs.origin(payload))
+            elif (kind in (*reasons, 'model.step_limit')
+                  or work['error'] in ('No new evidence after refocusing', PLAN_LIMIT_ERROR)):
+                if not self.handoffs.issue(work, payload, kind or 'stalled'):
+                    self.handoffs.fail(turn_id)
+            elif self.db.execute("""SELECT 1 FROM execution_receipts
+                    WHERE turn_id=? AND state='started'""", (turn_id,)).fetchone():
+                self._set(turn_id, 'blocked', 'uncertain')
+            elif self.db.execute("""SELECT 1 FROM events WHERE turn_id=? AND type='model.failed'
+                    AND json_extract(payload,'$.generation')=?""", (turn_id, checkpoint['generation'])).fetchone():
+                self.handoffs.fail(turn_id)
+            else:
+                self._set(turn_id, 'blocked', 'blocked')
             return
         delay = (2 ** (1 + attempts)) * random.uniform(0.9, 1.1)
         delay = max(delay, self.runtime.pressure.wait_seconds())
@@ -488,30 +620,6 @@ class Recovery:
             self._set(turn_id, 'waiting_human', 'waiting_human', next_at=time.time() + delay)
         else:
             self._set(turn_id, 'retrying', reasons[kind], next_at=time.time() + delay)
-
-    def _replan(self, work, payload):
-        """Give one authorized Lead a chance to adjust a stalled task. Never ask the user to retry."""
-        task = payload.get('task')
-        if not task or stage(payload) not in {'owner', 'review'}:
-            return
-        team = self.collaboration.teams.get(work['team_id'])
-        lead = next((m for m in team['members'] if m['member_id'] == team['lead_member_id']), None)
-        if not lead or lead['session_id'] == work['role']:
-            return
-        recipient = self.collaboration.auth.member(lead['session_id'])
-        actor = self.collaboration.auth.member(work['role'])
-        delegation = self.collaboration.delegation
-        live = delegation._task(work['team_id'], task['id'])
-        if not recipient or not actor or not delegation._can_read(work['team_id'], recipient, live):
-            return
-        if self.db.execute("""SELECT 1 FROM delegation_events e JOIN collaboration_events c USING(seq)
-                WHERE c.type='task.replan' AND c.object_id=? AND json_extract(e.data,'$.revision')=?""",
-                (task['id'], task['revision'])).fetchone():
-            return
-        event = delegation.results._event(live, delegation.results.status(live), 'task.replan')
-        delegation._notify(work['team_id'], actor, event, recipient=recipient.id, targets=[recipient.session_id],
-                           text="当前工作暂时没有新进展，请核对现有成果，按验收条件重排剩余任务。",
-                           mentions=[], purpose='task.replan')
 
     def consecutive_failures(self, turn_id):
         """A new instruction or a successful decision ends a run of failures."""
@@ -558,12 +666,19 @@ class Recovery:
             raise RetryRejected("Another turn for this role is already active")
         extra_steps = 0
         if kind in ('model.step_limit', 'review.incomplete'):
+            try:
+                payload = self.collaboration.restore_conversation(
+                    payload["delivery"], self.collaboration.auth.member(role), payload)
+            except (TeamNotFound, CollaborationForbidden, CollaborationInvalid) as exc:
+                raise RetryRejected("The original scope is no longer available") from exc
             granted = self.runtime.journal.granted_steps(turn_id)
-            limit = hard_limit(self.runtime.max_steps, stage(payload))
+            limit = decision_step_limit(self.runtime.max_steps, stage(payload), delivery_scope(payload))
             extra_steps = min(self.runtime.max_steps, limit - (self.runtime.max_steps + granted))
             if extra_steps <= 0:
                 raise RetryRejected("Turn reached its total model step budget")
         plan = self.db.execute("SELECT * FROM work_recovery WHERE turn_id=?", (turn_id,)).fetchone()
+        if plan and plan["state"] == "blocked" and plan["reason"] in ("handoff", "revision"):
+            raise RetryRejected("The Lead is already coordinating this work")
         if automatic and (not plan or plan['state'] != 'retrying' or plan['attempts'] >= 2
                           or plan['generation'] != checkpoint['generation'] or plan['next_at'] > time.time()):
             raise RetryRejected("Recovery is no longer scheduled")
@@ -622,6 +737,12 @@ class Recovery:
         checkpoint = self.runtime.journal.checkpoint(turn_id)
         if work and checkpoint:
             payload = json.loads(checkpoint['history'][0]['content'])
+            if payload.get('blocker'):
+                row = self.handoffs.origin(payload)
+                if row and row['outcome'] == 'failed' and self.db.execute("""
+                        SELECT 1 FROM work_recovery WHERE turn_id=? AND state='blocked' AND reason='exhausted'
+                    """, (row['turn_id'],)).fetchone():
+                    return
             if self.current(work, payload):
                 if not rejected:
                     if plan['state'] == 'waiting_human':
@@ -634,6 +755,10 @@ class Recovery:
                     self._set(turn_id, 'waiting_human', 'waiting_human', next_at=plan['next_at'])
                 return
         self._set(turn_id, 'finished', 'superseded')
+
+    def check_exhaustion(self):
+        if time.time() >= self.next_sweep:
+            self.handoffs.expire()
 
     def maintain(self):
         now = time.time()
@@ -651,6 +776,7 @@ class Recovery:
         if self.runtime.git_approvals is not None:
             self.runtime.git_approvals.expire_obsolete()
         self._repair_proposals()
+        self.collaboration.delegation.plan.repair()
         # Only one scheduler owns the SQLite runtime. A live coroutine always wins over
         # a delayed heartbeat. Re-open the same checkpoint, never a second turn.
         for row in self.db.execute("""SELECT w.turn_id, w.session_id FROM work_recovery w
@@ -661,6 +787,7 @@ class Recovery:
                 self.runtime._event(row['turn_id'], 'work.lease_expired', occurred_at=iso(now))
 
         repair_task_deliveries(self)
+        self.handoffs.repair()
         # A scheduled retry keeps next_at when held by another work item's
         # question. Direct waits instead resume from the answer's own delivery.
         for plan in self.db.execute("""SELECT turn_id,state,next_at FROM work_recovery

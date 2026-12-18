@@ -125,18 +125,12 @@ def test_proposal_confirmation_yields_after_receipts_and_task_runs(tmp_path):
         assert model.confirmation_calls == 4  # Two parties each correct the stale attempt.
 
 
-def test_active_chat_yields_at_tool_boundary_and_formal_owner_gets_submission_hint(tmp_path):
+def test_active_chat_yields_at_tool_boundary_and_formal_owner_gets_submission_hint(tmp_path, monkeypatch):
     class GateSandbox(Sandbox):
         def __init__(self):
             super().__init__()
             self.entered = threading.Event()
             self.release = threading.Event()
-
-        def run(self, workspace_id, command, **kwargs):
-            if command == "running":
-                self.entered.set()
-                assert self.release.wait(8)
-            return super().run(workspace_id, command, **kwargs)
 
         def read_bytes(self, workspace_id, path):
             return path.encode()
@@ -152,8 +146,8 @@ def test_active_chat_yields_at_tool_boundary_and_formal_owner_gets_submission_hi
             last = messages[-1]
             if delivery["message"]["text"] == "Ordinary work":
                 if last["role"] == "user":
-                    decision = tool("run_command", "in-flight", {"command": "running"})
-                    decision["tool_calls"] += tool("run_command", "same-batch", {"command": "second"})["tool_calls"]
+                    decision = tool("list_participants", "in-flight", {})
+                    decision["tool_calls"] += tool("list_artifacts", "same-batch", {})["tool_calls"]
                     return decision
                 self.order.append("chat resumed")
                 assert [m["tool_call_id"] for m in messages[-2:]] == ["in-flight", "same-batch"]
@@ -184,6 +178,19 @@ def test_active_chat_yields_at_tool_boundary_and_formal_owner_gets_submission_hi
         owner, reviewer = others[:2]
         lead_id, owner_id, reviewer_id = (member["member_id"] for member in (lead, owner, reviewer))
         lead_token = tokens[lead_id]
+        runtime = client.app.state.runtime
+        execute = runtime._execute_tool
+        executed = []
+
+        async def hold_chat_read(role, turn, call_id, name, *args, **kwargs):
+            if call_id == "in-flight":
+                sandbox.entered.set()
+                assert await asyncio.to_thread(sandbox.release.wait, 8)
+            if call_id in {"in-flight", "same-batch"}:
+                executed.append(call_id)
+            return await execute(role, turn, call_id, name, *args, **kwargs)
+
+        monkeypatch.setattr(runtime, "_execute_tool", hold_chat_read)
         chat = send(client, base, lead_token, request_id=key(), text="Ordinary work", goal_id=goal, mentions=[owner_id])
         try:
             assert sandbox.entered.wait(8)
@@ -200,7 +207,7 @@ def test_active_chat_yields_at_tool_boundary_and_formal_owner_gets_submission_hi
         finally:
             sandbox.release.set()
         wait_until(lambda: model.order == ["correction", "formal start", "formal receipt", "chat resumed"])
-        assert [command for _, command in sandbox.commands] == ["running", "second"]
+        assert executed == ["in-flight", "same-batch"] and not sandbox.commands
         draft, older, candidate, evidence = model.publications
         assert draft["ok"] and "next_action" not in draft
         assert candidate["ok"]
@@ -265,11 +272,13 @@ def test_serial_per_session_parallel_across_sessions_and_tool_receipts(tmp_path)
             if text == "tool sequence":
                 seen = [m for m in messages if m.get("role") == "tool"]
                 if not seen:
-                    return tool("run_command", "original-a", {"command": "first"})
+                    return tool("get_message", "original-a", {"message_id": delivery["message"]["id"]})
                 if len(seen) == 1:
                     assert seen[0]["tool_call_id"] == "original-a"
-                    assert "value-from-first" in seen[0]["content"]
-                    return tool("run_command", "original-b", {"command": "value-from-first"})
+                    value = json.loads(seen[0]["content"])["result"]["text"]
+                    assert value == "tool sequence"
+                    return tool("send_message", "original-b", {"recipient_id": "local-operator",
+                                                               "text": "Acknowledged " + value})
                 assert [m["tool_call_id"] for m in seen[-2:]] == ["original-a", "original-b"]
                 return {"role": "assistant", "content": "both tools done"}
             return {"role": "assistant", "content": "independent complete"}
@@ -290,7 +299,9 @@ def test_serial_per_session_parallel_across_sessions_and_tool_receipts(tmp_path)
         all_turns = wait_until(lambda: (lambda ts: ts if len([t for t in ts if t["status"] == "completed"]) >= 2 else None)(
             turns(client, lead["session_id"], tokens[lead["member_id"]])))
         assert len([t for t in all_turns if t["status"] == "completed"]) == 2
-        assert [cmd for _, cmd in sandbox.commands] == ["first", "value-from-first"]
+        assert not sandbox.commands
+        assert [m["text"] for m in snapshot(client, base, OPERATOR)["messages"]
+                if m["sender_id"] == lead["member_id"]] == ["Acknowledged tool sequence"]
         receipts = client.portal.call(lambda: client.app.state.runtime.db.execute("SELECT * FROM execution_receipts").fetchall())
         assert {"original-a", "original-b"} <= {str(value) for row in receipts for value in row}
 
@@ -321,13 +332,23 @@ def test_clarification_answer_automatically_resumes(tmp_path):
         wait_until(lambda: any(t["status"] == "completed" for t in turns(client, lead["session_id"], tokens[lead["member_id"]])))
 
 
+def scheduled_command_owner(client):
+    """Commands run as formal work. Ordinary messages cannot enter the sandbox."""
+    from test_task_results import register
+    base, lead, others, tokens, goal = context(client)
+    owner, reviewer = others[:2]
+    register(client, base, lead["member_id"], tokens, goal, terms(owner["member_id"], reviewer["member_id"]))
+    return owner, tokens[owner["member_id"]]
+
+
 def test_restart_resumes_receipt_without_repeating_effect(tmp_path):
     class PausedModel:
         def __init__(self):
             self.receipt_seen = threading.Event()
 
         async def complete(self, messages, tools):
-            current_delivery(messages)
+            if current_delivery(messages)["delivery"]["purpose"] != "task.assigned":
+                return {"role": "assistant", "content": "Noted"}
             results = [m for m in messages if m.get("role") == "tool"]
             if not results:
                 return tool("run_command", "persisted-call", {"command": "first"})
@@ -340,6 +361,8 @@ def test_restart_resumes_receipt_without_repeating_effect(tmp_path):
             self.continued = threading.Event()
 
         async def complete(self, messages, tools):
+            if current_delivery(messages)["delivery"]["purpose"] != "task.assigned":
+                return {"role": "assistant", "content": "Noted"}
             results = [m for m in messages if m.get("role") == "tool"]
             assert any(m["tool_call_id"] == "persisted-call" and "value-from-first" in m["content"] for m in results)
             self.continued.set()
@@ -347,18 +370,16 @@ def test_restart_resumes_receipt_without_repeating_effect(tmp_path):
 
     sandbox, first_model = Sandbox(), PausedModel()
     with TestClient(application(tmp_path, first_model, sandbox)) as client:
-        base, lead, _, tokens = setup_team(client)
-        send(client, base, OPERATOR, request_id="restart", text="restart work")
+        owner, token = scheduled_command_owner(client)
         assert first_model.receipt_seen.wait(8)
-        original = turns(client, lead["session_id"], tokens[lead["member_id"]])
-        assert len(original) == 1
-        turn_id = original[0]["turn_id"]
+        original, = [t for t in turns(client, owner["session_id"], token) if t["status"] == "running"]
+        turn_id = original["turn_id"]
         assert [command for _, command in sandbox.commands] == ["first"]
     second_model = ResumeModel()
     with TestClient(application(tmp_path, second_model, sandbox)) as client:
         assert second_model.continued.wait(8)
         def completed():
-            items = turns(client, lead["session_id"], tokens[lead["member_id"]])
+            items = turns(client, owner["session_id"], token)
             return next((t for t in items if t["turn_id"] == turn_id and t["status"] == "completed"), None)
         wait_until(completed)
         assert [command for _, command in sandbox.commands] == ["first"]
@@ -380,21 +401,23 @@ def test_unknown_tool_outcome_is_not_repeated_after_restart(tmp_path):
 
     class Model:
         async def complete(self, messages, tools):
+            if current_delivery(messages)["delivery"]["purpose"] != "task.assigned":
+                return {"role": "assistant", "content": "Noted"}
             return tool("run_command", "unknown-action", {"command": "perform-side-effect"})
 
     sandbox = BlockingSandbox()
     timer = None
     try:
         with TestClient(application(tmp_path, Model(), sandbox)) as client:
-            base, lead, _, tokens = setup_team(client)
-            send(client, base, OPERATOR, request_id="unknown-work", text="Run action")
+            owner, token = scheduled_command_owner(client)
             assert sandbox.started.wait(8)
-            turn_id = wait_until(lambda: next(iter(turns(client, lead["session_id"], tokens[lead["member_id"]])), None))["turn_id"]
+            turn_id = wait_until(lambda: next((t for t in turns(client, owner["session_id"], token)
+                                               if t["status"] == "running"), None))["turn_id"]
             timer = threading.Timer(0.5, sandbox.release.set)
             timer.start()
         with TestClient(application(tmp_path, Model(), sandbox)) as client:
             def reconciled():
-                return next((t for t in turns(client, lead["session_id"], tokens[lead["member_id"]])
+                return next((t for t in turns(client, owner["session_id"], token)
                              if t["turn_id"] == turn_id and t["status"] == "needs_reconciliation"), None)
             wait_until(reconciled)
             assert [command for _, command in sandbox.commands] == ["perform-side-effect"]

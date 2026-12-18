@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from .chat_delivery import PrivateChatDelivery
 from .progress import OWNER_DELIVERIES
 from .workflow import activity as workflow_activity
 from .local_auth import OPERATOR_ID, Principal
@@ -52,7 +53,7 @@ class MemberMessageInput(MessageFields):
 
 
 class MessageInput(MessageFields):
-    kind: Literal["chat", "progress", "assignment", "supplement", "correction"] = "chat"
+    kind: Literal["chat", "progress", "assignment", "supplement", "correction", "nudge"] = "chat"
     required_inputs: Annotated[list[RequiredInput], Field(default_factory=list, max_length=100)]
     assignment_guidance: Annotated[str, StringConstraints(max_length=4000)] | None = None
     steer_active: bool = False
@@ -125,6 +126,7 @@ class CollaborationService:
         self.delegation_tools = None
         self.goal_lifecycle = None
         self.runtime = None
+        self.private_chat = PrivateChatDelivery(self)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS collaboration_events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -157,6 +159,10 @@ class CollaborationService:
             CREATE TABLE IF NOT EXISTS assignment_promotions (
                 source_id TEXT PRIMARY KEY REFERENCES team_messages(id),
                 assignment_id TEXT NOT NULL UNIQUE REFERENCES team_messages(id)
+            );
+            CREATE TABLE IF NOT EXISTS private_chat_reply_receipts (
+                source_id TEXT PRIMARY KEY REFERENCES team_messages(id),
+                reply_id TEXT NOT NULL REFERENCES team_messages(id)
             );
             CREATE TABLE IF NOT EXISTS team_goals (
                 id TEXT PRIMARY KEY,
@@ -272,6 +278,7 @@ class CollaborationService:
         """, (team_id,)))
         assignments = dict(self.db.execute("""
             SELECT m.id, CASE WHEN f.outcome='cancelled' THEN 'cancelled'
+                WHEN f.outcome='failed' THEN 'registration_failed'
                 WHEN MAX(d.status='running') THEN 'running'
                 WHEN MAX(d.status='waiting_approval' OR
                     (d.status='blocked' AND t.status='waiting_approval')) THEN 'waiting_approval'
@@ -301,6 +308,9 @@ class CollaborationService:
             workflow = workflow_activity(self.runtime, team_id, members)
             if workflow:
                 result["workflow"] = workflow
+            environment = getattr(self.runtime, "environment", None)
+            if environment is not None and (requests := environment.requests(team_id)):
+                result["environment_requests"] = requests
         return result
 
     def _event(self, team_id, event_type, object_id):
@@ -392,7 +402,10 @@ class CollaborationService:
                 raise CollaborationInvalid("The clarification must reference work delivered to this session")
             if self.db.execute("SELECT 1 FROM assignment_promotions WHERE source_id=?", (source["id"],)).fetchone():
                 raise CollaborationInvalid("The group request has become an assignment. Use the assignment delivery.")
-            if work_id != source["id"]:
+            # A repaired proposal reuses the assignment as its visible message.
+            # It still needs a current proposal and an authorized participant.
+            delegated = work_id != source["id"] or work["purpose"] == "delegation.proposal"
+            if delegated:
                 origin = self.original_delivery(work)
                 context = self.delegation.execution_context(origin["message_id"], actor) if self.delegation else None
                 task = (context or {}).get("task") or {}
@@ -403,7 +416,7 @@ class CollaborationService:
                              and self.delegation.results.status(live) in ("assigned", "ready", "returned"))
                 review = bool(origin["purpose"] == "task.submitted" and (context or {}).get("review_request"))
                 lead = self.teams.get(team_id)["lead_member_id"] == actor.id
-                lead_brief = (lead and origin["purpose"] in ("message", "goal.active", "goal.close_ready")
+                lead_brief = (lead and origin["purpose"] in ("message", "goal.active", "goal.close_ready", "goal.plan")
                               and origin["message_id"] == source["id"])
                 if lead and origin["purpose"] == "task.approved" and task:
                     live = self.delegation._visible_task(team_id, actor, task["id"])
@@ -412,16 +425,30 @@ class CollaborationService:
                                   and live["source_message_id"] == source["id"])
                 recheck = (origin["purpose"] == "task.needs_recheck" and
                            ((context or {}).get("recheck") or {}).get("action") in ("return_submission", "replace_result"))
-                task_brief = (owner or review or recheck) and task.get("source_message_id") == source["id"]
-                if (not (lead_brief or task_brief)
+                replan = False
+                if lead and task and origin["purpose"] == "task.replan":
+                    live = self.delegation._visible_task(team_id, actor, task["id"])
+                    replan = (live["revision"] == task["revision"]
+                              and self.goal_lifecycle.scope_is_open(live["goal_id"]))
+                task_brief = (owner or review or recheck or replan) and task.get("source_message_id") == source["id"]
+                proposal_brief = False
+                if origin["purpose"] == "delegation.proposal" and self.delegation:
+                    proposal = self._proposal_input(origin, actor)["proposal"]
+                    live = self.delegation._visible_proposal(team_id, actor, proposal["id"])
+                    proposal_brief = (live["version"] == proposal["version"] and live["status"] == "open"
+                                      and live["source_message_id"] == source["id"]
+                                      and (actor.id in live["required_member_ids"] or actor.id == live["proposer_id"]))
+                if (not (lead_brief or task_brief or proposal_brief)
                         or source["kind"] != "assignment" or source["sender_id"] != OPERATOR_ID):
                     raise CollaborationInvalid("The question must reference the current task's original assignment")
                 self._message_for(team_id, Principal(OPERATOR_ID), source["id"])
 
             goal_id = self.goal_for_message(team_id, source["id"])
-            recipient = OPERATOR_ID if work_id != source["id"] or body.private or source["recipient_id"] else None
-            posted = self._create_message(team_id, actor, recipient=recipient, text=body.text,
-                                          kind="question", mentions=[], reply_to=source["id"])
+            recipient = OPERATOR_ID if delegated or body.private or source["recipient_id"] else None
+            text, reply_to = self.private_chat.outgoing(work_turn_id, actor, recipient, body.text,
+                                                        source["id"], question=True)
+            posted = self._create_message(team_id, actor, recipient=recipient, text=text,
+                                          kind="question", mentions=[], reply_to=reply_to)
             question_id = posted["message_id"]
             work_key = (work["event_id"], actor.session_id, work["purpose"])
             self.db.execute("""
@@ -523,7 +550,7 @@ class CollaborationService:
         self._message_for(team_id, actor, receipt["message_id"])
         return {"message_id": receipt["message_id"]}
 
-    def send_message(self, team_id, actor, body: MessageInput):
+    def send_message(self, team_id, actor, body: MessageInput, *, work_turn_id=None):
         key, digest, mentions = self._message_request(team_id, actor, body)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -531,6 +558,7 @@ class CollaborationService:
             replay = self._replay(key, digest)
             if replay is not None:
                 self._message_for(team_id, actor, replay["message_id"])
+                self.private_chat.record_explicit(work_turn_id, actor, replay["message_id"])
                 return replay
 
             members = {member["member_id"]: member["session_id"] for member in team["members"]}
@@ -598,6 +626,15 @@ class CollaborationService:
                 raise CollaborationInvalid("Active input is only available for group supplements")
             if body.kind == "supplement" and (not source or source["kind"] != "assignment"):
                 raise CollaborationInvalid("A supplement must reference the original assignment")
+            if body.kind == "nudge":
+                if not actor.is_operator:
+                    raise CollaborationForbidden("Only the operator may request a progress update")
+                if (not source or source["kind"] != "assignment" or source["sender_id"] != actor.id
+                        or recipient != team["lead_member_id"] or mentions):
+                    raise CollaborationInvalid("Request progress privately from the Lead about an assignment")
+                if not self.db.execute("""SELECT 1 FROM team_goals WHERE source_message_id=?
+                        AND team_id=? AND status='active'""", (source["id"], team_id)).fetchone():
+                    raise TeamConflict("Goal is no longer active")
             steer_goal = None
             if body.steer_active:
                 goal_id = self.goal_for_message(team_id, source["id"])
@@ -616,8 +653,9 @@ class CollaborationService:
                 if correction_goal is None or not self.goal_lifecycle.scope_is_open(correction_goal):
                     raise CollaborationInvalid("A correction must refer to a message in an active goal")
 
-            receipt = self._create_message(team_id, actor, recipient=recipient, text=body.text,
-                                           kind=body.kind, mentions=mentions, reply_to=body.reply_to)
+            text, reply_to = self.private_chat.outgoing(work_turn_id, actor, recipient, body.text, body.reply_to)
+            receipt = self._create_message(team_id, actor, recipient=recipient, text=text,
+                                           kind=body.kind, mentions=mentions, reply_to=reply_to)
             if body.assignment_guidance is not None:
                 self.db.execute("INSERT INTO assignment_guidance VALUES (?, ?)",
                                 (receipt["message_id"], body.assignment_guidance))
@@ -653,7 +691,50 @@ class CollaborationService:
                             self.db.execute("INSERT INTO supplement_inputs VALUES (?, ?, '', 'fallback')", (receipt['message_id'], session))
                         receipt['active_input'].append({'member_id': target, 'status': 'queued' if queued else 'fallback'})
             self._save_receipt(key, digest, receipt)
+            self.private_chat.record_explicit(work_turn_id, actor, receipt["message_id"])
             return receipt
+
+    def promoted_chat_assignment(self, delivery):
+        """Return the replacement assignment for an obsolete Lead chat delivery."""
+        if delivery is None or delivery["purpose"] not in {
+                "message", "clarification.resume", "clarification.correction"}:
+            return None
+        actor = self.auth.member(delivery["session_id"])
+        if actor is None or self.teams.get(actor.team_id)["lead_member_id"] != actor.id:
+            return None
+        origin = self.original_delivery(delivery)
+        if origin["purpose"] != "message" or origin["session_id"] != actor.session_id:
+            return None
+        row = self.db.execute("""
+            SELECT p.assignment_id FROM assignment_promotions p
+            JOIN team_messages source ON source.id=p.source_id
+            JOIN team_messages assignment ON assignment.id=p.assignment_id AND assignment.team_id=source.team_id
+            WHERE source.id=? AND source.team_id=? AND assignment.seq>?
+        """, (origin["message_id"], actor.team_id, delivery["event_id"])).fetchone()
+        if row is None:
+            return None
+        if delivery["purpose"] != "message":
+            pinned = self.db.execute("""
+                SELECT owner.assignment_id FROM human_questions q
+                JOIN question_assignment_owners owner USING(question_id)
+                WHERE q.answer_message_id=? OR q.question_id=(
+                    SELECT question_id FROM clarification_corrections WHERE message_id=?
+                )
+            """, (delivery["message_id"], delivery["message_id"])).fetchone()
+            if pinned is not None and pinned["assignment_id"] != row["assignment_id"]:
+                return None
+        return row["assignment_id"]
+
+    def promoted_chat_assignment_for_turn(self, turn_id):
+        delivery = self.db.execute("""
+            SELECT d.* FROM scheduled_turns s JOIN message_deliveries d USING(event_id,session_id,purpose)
+            WHERE s.turn_id=?
+        """, (turn_id,)).fetchone()
+        return self.promoted_chat_assignment(delivery)
+
+    def deliver_private_chat_reply(self, turn_id, reply):
+        """Write a user-visible private reply in the caller's finishing transaction."""
+        return self.private_chat.finish(turn_id, reply)
 
     def _promotable(self, team_id, message_id=None):
         # Question ancestry stops at an assignment or an explicit goal scope.
@@ -703,17 +784,25 @@ class CollaborationService:
             self.mark_execution_limit(receipt["event_id"])
             # The Lead receives the same authorized thread as part of the assignment.
             # Other members and later corrections retain their independent deliveries.
-            self.db.execute(f"""
+            pending = self.db.execute(f"""
                 {QUESTION_ASSIGNMENTS}
-                UPDATE message_deliveries SET status='completed'
-                WHERE session_id=:lead AND status='pending' AND message_id IN (
+                SELECT d.* FROM message_deliveries d
+                WHERE d.session_id=:lead AND d.status='pending' AND d.message_id IN (
                     SELECT :source UNION ALL
                     SELECT q.answer_message_id FROM human_questions q JOIN question_assignments a
                         USING(question_id) WHERE a.assignment_id=:assignment UNION ALL
                     SELECT c.message_id FROM clarification_corrections c JOIN question_assignments a
                         USING(question_id) WHERE a.assignment_id=:assignment)
+                AND NOT EXISTS (SELECT 1 FROM scheduled_turns s WHERE s.event_id=d.event_id
+                    AND s.session_id=d.session_id AND s.purpose=d.purpose)
             """, {"team": team_id, "question_id": None, "lead": lead["session_id"],
-                  "source": message_id, "assignment": receipt["message_id"]})
+                  "source": message_id, "assignment": receipt["message_id"]}).fetchall()
+            for delivery in pending:
+                if self.promoted_chat_assignment(delivery) == receipt["message_id"]:
+                    self.db.execute("""
+                        UPDATE message_deliveries SET status='completed'
+                        WHERE event_id=? AND session_id=? AND purpose=? AND status='pending'
+                    """, (delivery["event_id"], delivery["session_id"], delivery["purpose"]))
             self._deliver(receipt, (lead["session_id"],), "message")
             return receipt
 
@@ -804,12 +893,51 @@ class CollaborationService:
         if delivery["purpose"] == "fork.message":
             return delivery["message_id"]
 
+    def _proposal_input(self, delivery, actor):
+        # The ordinary notice uses a private message. A repaired delivery is
+        # linked to its proposal event but reuses the original assignment.
+        message = self.get_message(actor.team_id, actor, delivery["message_id"])
+        if message["kind"] == "assignment":
+            event, record = self.delegation._event_record(actor.team_id, delivery["event_id"])
+            if not record or not event.startswith("proposal.") or record["source_message_id"] != message["id"]:
+                raise CollaborationInvalid("Proposal no longer belongs to this assignment")
+            return self.delegation.proposal_context(actor, record)
+        context = self.delegation.execution_context(message["id"], actor)
+        if not context or not context.get("proposal"):
+            raise CollaborationInvalid("Proposal is no longer available for this participant")
+        return context
+
+    def restore_conversation(self, delivery, actor, payload):
+        """Reconstruct authority from durable deliveries for pre-upgrade checkpoints."""
+        if not actor or delivery["purpose"] not in ("message", "clarification.resume",
+                                                     "clarification.correction", "git.result"):
+            return payload
+        message = self.get_message(actor.team_id, actor, delivery["message_id"])
+        if not payload.get("private_chat") and self.private_chat.is_user_chat(delivery, message, actor):
+            return self.execution_input(dict(delivery), actor)
+        if delivery["purpose"] != "message" and not payload.get("work_purpose"):
+            origin = self.original_delivery(delivery)
+            if (origin["purpose"] == "delegation.proposal" and origin["session_id"] == actor.session_id
+                    and delivery["purpose"] != "clarification.correction"):
+                return self.execution_input(dict(delivery), actor)
+            if origin["purpose"] == "message" and origin["session_id"] == actor.session_id:
+                source = self.get_message(actor.team_id, actor, origin["message_id"])
+                if source["kind"] in {"chat", "nudge", "progress", "assignment"}:
+                    return {**payload, "source_message": source}
+        return payload
+
     def execution_input(self, delivery, actor):
         if delivery["session_id"] != actor.session_id:
             raise CollaborationForbidden("Work belongs to another session")
         message = self.get_message(actor.team_id, actor, delivery["message_id"])
         self._add_delivery_answers(delivery)
         payload = {"delivery": delivery, "message": message}
+        if self.private_chat.is_user_chat(delivery, message, actor):
+            payload["private_chat"] = True
+            payload["prior_private_messages"] = self.private_chat.prior_messages(message, actor)
+            payload["visible_work"] = self.private_chat.visible_work(actor)
+            if message["kind"] == "nudge":
+                payload["request_status"] = self.activity(actor.team_id).get("workflow", {}).get(message["reply_to"], {})
         if delivery["purpose"] == "task.delivery_requested" and self.delivery_requests is not None:
             payload["candidate_delivery"] = self.delivery_requests.context(message["id"], actor, include_checks=True)
         if message["kind"] == "assignment" and message["sender_id"] == OPERATOR_ID:
@@ -827,17 +955,28 @@ class CollaborationService:
             payload["source_message"] = self.get_message(actor.team_id, actor, delivery["source_message_id"])
             payload["answers"] = [self.get_message(actor.team_id, actor, answer_id)
                                   for answer_id in delivery["answer_message_ids"]]
-        if delivery["purpose"] in {"clarification.resume", "git.result"}:
+        if delivery["purpose"] in {"clarification.resume", "clarification.correction", "git.result"}:
             origin = self.original_delivery(delivery)
-            if delivery["purpose"] == "clarification.resume" and origin["purpose"] in ("message", "goal.active"):
-                # A second question can reference the first answer. Keep the
-                # immediate answer in message, and the original brief as source.
+            if origin["session_id"] == actor.session_id and origin["purpose"] in ("message", "goal.active"):
+                # Approval notices and corrected answers can change message kind,
+                # but must never turn a chat or nudge into an implementation.
                 brief = self.get_message(actor.team_id, actor, origin["message_id"])
+                if brief["kind"] in {"chat", "progress", "nudge"}:
+                    payload["source_message"] = brief
                 if brief["kind"] == "assignment" and brief["sender_id"] == OPERATOR_ID:
                     payload["source_message"] = brief
                     payload.update(self._promotion_context(actor, brief["id"]))
                     if origin["purpose"] == "goal.active":
                         payload["work_purpose"] = "goal.active"
+            if delivery["purpose"] == "clarification.correction":
+                # Other readers of a public correction don't inherit the asker's formal job.
+                return payload
+            if origin["purpose"] in {"goal.plan", "delegation.proposal"}:
+                payload["work_message_id"] = origin["message_id"]
+                payload["work_event_id"] = origin["event_id"]
+                payload["work_purpose"] = origin["purpose"]
+                if origin["purpose"] == "delegation.proposal":
+                    payload.update(self._proposal_input(origin, actor))
             if delivery["purpose"] == "clarification.resume" and origin["purpose"] in ("goal.close_ready", "task.approved"):
                 # The answer is the new message. Only a fresh approval digest
                 # can turn it back into a close decision.
@@ -848,21 +987,18 @@ class CollaborationService:
                     if not context.get("goal_close_ready"):
                         payload["work_purpose"] = "task.approved"
                         payload.update(context)
-            if origin["purpose"] in (*OWNER_DELIVERIES, "task.submitted", "task.needs_recheck") and self.delegation is not None:
+            if origin["purpose"] in (*OWNER_DELIVERIES, "task.submitted", "task.needs_recheck", "task.replan") and self.delegation is not None:
                 payload["work_purpose"] = origin["purpose"]
                 payload["work_message_id"] = origin["message_id"]
                 context = self.delegation.execution_context(origin["message_id"], actor) or {}
                 if origin["purpose"] == "task.submitted":
                     payload["review_delivery_message_id"] = origin["message_id"]
-                if context.get("review_request") or context.get("recheck") or origin["purpose"] in OWNER_DELIVERIES:
+                if context.get("review_request") or context.get("recheck") or origin["purpose"] in (*OWNER_DELIVERIES, "task.replan"):
                     payload.update(context)
         elif delivery["purpose"] == "message.correction":
             payload["source_message"] = self.get_message(actor.team_id, actor, message["reply_to"])
-        if delivery["purpose"] == "delegation.proposal" and message["kind"] == "assignment":
-            event, record = self.delegation._event_record(actor.team_id, delivery["event_id"])
-            if not record or not event.startswith("proposal.") or record["source_message_id"] != message["id"]:
-                raise CollaborationInvalid("Proposal no longer belongs to this assignment")
-            payload.update(self.delegation.proposal_context(actor, record))
+        if delivery["purpose"] == "delegation.proposal":
+            payload.update(self._proposal_input(delivery, actor))
         elif self.delegation is not None:
             context = self.delegation.execution_context(message["id"], actor)
             if context is not None:
@@ -1125,11 +1261,13 @@ class CollaborationService:
                         if args.goal_id is not None and args.goal_id != goal_id:
                             raise CollaborationInvalid("The message goal must match the current work")
                         args = args.model_copy(update={"goal_id": goal_id})
-                result = self.send_message(actor.team_id, actor, MessageInput(**args.model_dump()))
+                result = self.send_message(actor.team_id, actor, MessageInput(**args.model_dump()), work_turn_id=work_turn_id)
             elif name == "register_goal":
                 result = self.register_goal(actor.team_id, actor, args)
             elif name == "get_message":
                 result = self.get_message(actor.team_id, actor, args.message_id)
+                if self.private_chat.source_for_turn(work_turn_id) is not None:
+                    self._message_for(actor.team_id, Principal(OPERATOR_ID), args.message_id)
             elif name == "ask_human":
                 result = self.ask_human(actor.team_id, actor, args, work_message_id=work_message_id,
                                         work_turn_id=work_turn_id)

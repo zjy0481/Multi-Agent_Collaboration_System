@@ -1,16 +1,21 @@
 """Host proof scope for dependency changes and independent formal QA."""
 
 from functools import partial
+import json
 
 import pytest
 from fastapi.testclient import TestClient
 
 from collaboration_runtime import api
-from test_collaboration import OPERATOR, app
+from test_collaboration import OPERATOR, app, auth
 from test_delegation import context, ok, terms
+from test_delivery_priority import scheduler
 from test_goal_lifecycle import acceptance, lifecycle, terminate
+from test_harness_recovery import run_until_idle, service
+from test_scheduler import current_delivery, tool
 from test_task_results import decision, publish, register, review, submission, submit
 from test_work_tools import delivery_args, invoke, record_validation, state, work_result
+from test_workspace import MemorySandbox
 
 
 @pytest.fixture(autouse=True)
@@ -264,3 +269,92 @@ def test_independent_qa_receipt_covers_explicit_approved_dependency_without_repo
             "checks": 1, "assertions": 1, "browser_checks": 0, "covered_versions": 1}
         assert "frozen" not in lifecycle(client, base, tokens[qid], goal)["terminal"]
         assert "validation_summary" not in lifecycle(client, base, tokens[lid], goal)["terminal"]["frozen"]
+
+
+def test_early_review_of_formal_qa_reuses_only_eligible_receipts_and_published_report(tmp_path):
+    class Candidate:
+        def __init__(self):
+            self.seen = []
+
+        async def complete(self, messages, tools):
+            context = current_delivery(messages).get("candidate_delivery")
+            if not context:
+                return {"role": "assistant", "content": "No other action"}
+            self.seen.append((context, {t["function"]["name"] for t in tools}))
+            results = {m["tool_call_id"]: json.loads(m["content"]) for m in messages if m["role"] == "tool"}
+            if "publish" not in results:
+                return tool("publish_artifact", "publish", {
+                    "path": "qa.txt", "reader_session_ids": [reviewer["session_id"], lead["session_id"]]})
+            report = results["publish"]["result"]
+            body = delivery_args(task, report, evidence_versions={upstream: [approved["version_id"]]},
+                                 verification_receipt_ids=[proof])
+            if "bad" not in results:
+                return tool("submit_with_evidence", "bad", {**body, "verification_receipt_ids": [wrong]})
+            assert not results["bad"]["ok"]
+            return tool("submit_with_evidence", "good", body)
+
+    model, sandbox = Candidate(), MemorySandbox()
+    with TestClient(service(tmp_path, model, sandbox)) as client:
+        base, lead, others, tokens, goal = context(client)
+        qa, reviewer = others[:2]
+        lid, qid, rid = (member["member_id"] for member in (lead, qa, reviewer))
+        upstream = register(client, base, lid, tokens, goal, terms(lid, rid, output_grants={qid: ["result.txt"]}))
+        approved = publish(client, base, lead, [reviewer, qa], b"actual source")
+        approve(client, base, tokens, upstream, lead, reviewer, approved)
+        task = register(client, base, lid, tokens, goal,
+                        terms(qid, rid, dependency_ids=[upstream], verification="tests"))
+        proof = record_validation(client, qa, approved)
+        wrong = record_validation(client, qa, publish(client, base, lead, [reviewer, qa], b"another version"))
+        foreign = record_validation(client, reviewer, approved)
+        workspace = client.portal.call(client.app.state.workspace.actor, qa["session_id"]).workspace_id
+        sandbox.prepare(workspace)
+        sandbox.write_bytes(workspace, "qa.txt", b"report", mode="create")
+        ok(client.post(f"{base}/tasks/{task}/delivery-requests", headers=auth(OPERATOR),
+                       json={"request_id": "early", "expected_revision": 1, "paths": ["qa.txt"]}))
+        queue = scheduler(client)
+        run_until_idle(client, queue)
+        assert model.seen
+        candidate, names = model.seen[0]
+        assert "submit_with_evidence" in names and not {"run_command", "run_validation", "create_file"} & names
+        assert candidate["verification"] == "tests"
+        assert candidate["test_receipts"] == [
+            {"receipt_id": proof, "evidence_versions": {upstream: [approved["version_id"]]}}]
+        assert wrong not in str(candidate) and foreign not in str(candidate)
+        stored, = state(client, base, task, qa, tokens)["result"]["submissions"]
+        request = next(item["request"] for item in ok(client.get(
+            f"{base}/delivery-requests", headers=auth(OPERATOR)))["tasks"] if item["id"] == task)
+        assert request["status"] == "submitted" and request["submission_id"] == stored["id"]
+        assert stored["validation_facts"][0]["version_ids"] == [approved["version_id"]]
+        assert not sandbox.runs
+
+
+def test_cited_dependency_requires_coverage_across_receipts(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, lead, others, tokens, goal = context(client)
+        owner, reviewer = others[:2]
+        lid, oid, rid = (member["member_id"] for member in (lead, owner, reviewer))
+        upstream = register(client, base, lid, tokens, goal, terms(lid, rid, output_grants={oid: ["result.txt"]}))
+        source = publish(client, base, lead, [owner, reviewer], b"implementation")
+        approve(client, base, tokens, upstream, lead, reviewer, source)
+        second_upstream = register(client, base, lid, tokens, goal, terms(lid, rid, output_grants={oid: ["result.txt"]}))
+        second = publish(client, base, lead, [owner, reviewer], b"second implementation")
+        approve(client, base, tokens, second_upstream, lead, reviewer, second)
+        task = register(client, base, lid, tokens, goal, terms(oid, rid, dependency_ids=[upstream, second_upstream]))
+        report = publish(client, base, owner, [reviewer], b"report")
+        own_proof = record_validation(client, owner, report)
+        dependency_proof = record_validation(client, owner, source)
+        second_proof = record_validation(client, owner, second)
+        args = {**delivery_args(task, report, verification_receipt_ids=[own_proof]),
+                "evidence_versions": {upstream: [source["version_id"]], second_upstream: [second["version_id"]]}}
+        assert work_result(invoke(client, owner, "prepare_delivery", **{**args, "verification_receipt_ids": []}))["ready"]
+        rejected = work_result(invoke(client, owner, "prepare_delivery", **args))
+        assert not rejected["ready"]
+        assert not invoke(client, owner, "submit_with_evidence", **args)["ok"]
+        assert state(client, base, task, owner, tokens)["result"]["submissions"] == []
+        partial = {**args, "verification_receipt_ids": [own_proof, dependency_proof]}
+        assert not work_result(invoke(client, owner, "prepare_delivery", **partial))["ready"]
+        assert not invoke(client, owner, "submit_with_evidence", **partial)["ok"]
+        valid = {**args, "verification_receipt_ids": [own_proof, dependency_proof, second_proof]}
+        assert work_result(invoke(client, owner, "prepare_delivery", **valid))["ready"]
+        sent = work_result(invoke(client, owner, "submit_with_evidence", **valid))
+        assert state(client, base, task, owner, tokens)["result"]["submissions"][0]["id"] == sent["submission_id"]

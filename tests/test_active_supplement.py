@@ -108,8 +108,11 @@ def test_inflight_tool_receipt_preserved_before_active_input(tmp_path):
     import json
     from collaboration_runtime.api import create_app
     from test_collaboration import setup_team, Sandbox, bootstrap
+    from test_delegation import terms
     from test_goal_lifecycle import goal
     from test_goal_close_runtime import call
+    from test_scheduler import current_delivery
+    from test_task_results import register
     class BlockingSandbox(Sandbox):
         def __init__(self):
             super().__init__(); self.started = threading.Event(); self.release = threading.Event(); self.calls = 0
@@ -123,22 +126,27 @@ def test_inflight_tool_receipt_preserved_before_active_input(tmp_path):
             self.followup = None
 
         async def complete(self, messages, tools):
+            if current_delivery(messages)["delivery"]["purpose"] != "task.assigned":
+                return {"role": "assistant", "content": "Noted"}
             self.calls += 1
             if self.calls == 1:
                 return {'role':'assistant','content':None,'tool_calls':[
                     call('run_command','one',{'command':'first'}), call('run_command','two',{'command':'second'})]}
-            self.followup = messages[-3:]
+            if self.followup is None:
+                self.followup = messages[-3:]
             return {'role':'assistant','content':'done'}
     sandbox, model = BlockingSandbox(), Model()
     with TestClient(create_app(model=model, sandbox=sandbox, state_dir=tmp_path, bootstrap=bootstrap,
                                operator_token=OPERATOR, schedule=True)) as client:
         base, lead, others, tokens = setup_team(client)
         initial = send(client, base, OPERATOR, request_id=key(), text='do work', kind='assignment')
+        registered = goal(client, base, tokens[lead["member_id"]], initial)
+        owner = others[0]["member_id"]
+        register(client, base, lead["member_id"], tokens, registered["goal_id"], terms(owner, lead["member_id"]))
         assert sandbox.started.wait(8)
-        goal(client, base, tokens[lead['member_id']], initial)
         try:
             receipt = send(client, base, OPERATOR, request_id=key(), text='change', kind='supplement',
-                           reply_to=initial['message_id'], steer_active=True)
+                           reply_to=initial['message_id'], mentions=[owner], steer_active=True)
             assert receipt['active_input'][0]['status'] == 'queued'
         finally:
             sandbox.release.set()
