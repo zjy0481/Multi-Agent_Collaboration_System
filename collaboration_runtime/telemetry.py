@@ -6,13 +6,15 @@ def request_profile(payload):
     if not payload:
         return None
     purpose = payload["delivery"]["purpose"]
-    if recheck := payload.get("recheck"):
-        return "coordination" if recheck["action"] == "revise_task" else "work"
-    if (payload.get("review_request") or payload.get("candidate_delivery") or purpose == "goal.active"
+    work = payload.get("work_purpose", purpose)
+    if (payload.get("recheck") or payload.get("review_request") or payload.get("candidate_delivery")
+            or work in {"goal.active", "goal.plan", "task.replan"}
+            or (purpose == "clarification.resume" and not payload.get("work_purpose")
+                and payload.get("source_message", {}).get("kind") == "assignment")
             or (purpose == "message" and payload["message"]["kind"] == "assignment")
-            or payload.get("work_purpose", purpose) in {"task.assigned", "task.ready", "task.updated", "task.returned"}):
+            or work in {"task.assigned", "task.ready", "task.updated", "task.returned"}):
         return "work"
-    if purpose in {"goal.terminal", "goal.close_ready", "task.replan",
+    if purpose in {"goal.terminal", "goal.close_ready",
                    "delegation.proposal", "task.approved", "git.result",
                    "clarification.resume", "message.correction", "clarification.correction"}:
         return "coordination"
@@ -27,7 +29,7 @@ def safe_attempt(record):
         "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens"
     ) if type(usage.get(key)) is int and 0 <= usage[key] < 2**63}}
     result["outcome"] = record["status"] if isinstance(record.get("status"), str) and record["status"] in allowed else "unknown"
-    for key in ("attempt", "duration_ms", "decision_timeout_ms", "decision_remaining_ms", "http_status", "retry_after_seconds"):
+    for key in ("attempt", "duration_ms", "decision_timeout_ms", "decision_remaining_ms", "http_status", "retry_after_seconds", "request_wait_ms", "response_handling_ms"):
         value = record.get(key)
         if type(value) in (int, float) and 0 <= value < 2**63 and math.isfinite(value):
             result[key] = value
@@ -36,6 +38,8 @@ def safe_attempt(record):
 
 def command_timing(name, value):
     fields = {k: value[k] for k in ("exit_code", "timed_out") if k in value}
+    if name in ("run_validation", "verify_package") and value.get("mode") in ("probe", "test"):
+        fields["validation_mode"] = value["mode"]
     if value.get("timed_out"):
         outcome = "timeout"
     elif value.get("cleanup_error"):

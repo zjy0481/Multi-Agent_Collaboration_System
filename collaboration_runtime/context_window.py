@@ -217,15 +217,127 @@ def bounded_messages(system, history, current, budget, state):
             *(m for i in sorted(recent) for m in recent[i])]
 
 
+def _archive_exchange(group):
+    """Create a traceable summary only for complete, paired exchanges."""
+    import hashlib
+
+    decision, *receipts = group
+    calls = decision.get("tool_calls") or []
+    ids = [call.get("id") for call in calls]
+    receipt_ids = [receipt.get("tool_call_id") for receipt in receipts]
+    if not ids or len(set(ids)) != len(ids) or sorted(ids) != sorted(receipt_ids):
+        raise ModelError("Cannot refocus an incomplete tool exchange")
+
+    identifiers = {"id", "task_id", "goal_id", "version_id", "artifact_id", "submission_id",
+                   "review_id", "verification_receipt_id", "path", "source_path"}
+    facts = {"ok", "status", "execution_status", "passed", "failed", "total", "revision",
+             "exit_code", "timed_out"}
+
+    def evidence(value, depth=0):
+        if not isinstance(value, dict) or depth > 3:
+            return {}
+        result = {}
+        for key, item in value.items():
+            if key in identifiers and isinstance(item, str) and len(item) <= 512:
+                result[key] = item
+            elif key in facts and (item is None or type(item) in (bool, int, float)
+                                   or isinstance(item, str) and len(item) <= 128):
+                result[key] = item
+            elif isinstance(item, dict) and key in {"result", "assertions", "package", "task"}:
+                nested = evidence(item, depth + 1)
+                if nested:
+                    result[key] = nested
+        return result
+
+    try:
+        summarized_calls = []
+        for call in calls:
+            function = call["function"]
+            arguments = function["arguments"]
+            parsed_arguments = json.loads(arguments)
+            summarized_calls.append({"id": call["id"], "name": function["name"],
+                                     "arguments": {key: value for key, value in evidence(parsed_arguments).items()
+                                                   if key in identifiers},
+                                     "arguments_sha256": hashlib.sha256(arguments.encode("utf-8")).hexdigest()})
+        summarized_receipts = []
+        for receipt in receipts:
+            content = receipt["content"]
+            parsed = json.loads(content)
+            summarized_receipts.append({"tool_call_id": receipt["tool_call_id"],
+                                        "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                                        "evidence": evidence(parsed.get("result", parsed)),
+                                        "ok": parsed.get("ok")})
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ModelError("Cannot safely summarize tool exchange") from None
+    return {"role": "user", "content": json.dumps({"archived_tool_exchanges": [{
+        "calls": summarized_calls, "receipts": summarized_receipts,
+        "note": "Original complete calls and receipts remain in the turn journal; retrieve evidence by ID."
+    }]}, ensure_ascii=False)}
+
+
+def _refocus_exchanges(system, history, current, target, state):
+    """Keep paired messages intact. Prefer archiving earlier large exchanges."""
+    sides = _exchanges(history), _exchanges(current)
+    latest = next((i for i in reversed(range(len(sides[1]))) if sides[1][i][0].get("tool_calls")), None)
+    candidates = [(side == 1 and index == latest, -size(group), side, index)
+                  for side, groups in enumerate(sides) for index, group in enumerate(groups)
+                  if group[0].get("tool_calls")]
+    prefix = [system]
+    if state:
+        prefix.append({"role": "user", "content": json.dumps(state, ensure_ascii=False)})
+    remaining = size([*prefix, *history, *current]) - target
+    for _, _, side, index in sorted(candidates):
+        if remaining <= 0:
+            break
+        group = sides[side][index]
+        try:
+            archived = [_archive_exchange(group)]
+        except ModelError:
+            # Retain this exchange verbatim. Another complete one may still fit.
+            continue
+        saved = size(group) - size(archived)
+        if saved > 0:
+            sides[side][index] = archived
+            remaining -= saved
+    return tuple([message for group in groups for message in group] for groups in sides)
+
+
+def _check_retained_receipts(result, originals):
+    retained = [m for m in originals if m.get("role") in ("assistant", "tool")]
+    if any(m not in retained for m in result if m.get("role") in ("assistant", "tool")):
+        raise ModelError("Cannot safely alter a retained tool exchange")
+    for message in originals:
+        summary = (message.get("role") == "user" and "archived_tool_exchanges" in message.get("content", ""))
+        if (message.get("role") == "tool" or summary) and message not in result:
+            raise ModelError("Cannot omit tool receipts during refocus")
+
+
 def fit_delivery(system, history, current, budget, state, *, refocus, trimmed):
     """Try a smaller input after consecutive failures, preserving mandatory messages."""
     if refocus:
         try:
-            return bounded_messages(system, history, current, budget // 2, state), budget // 2
+            target = budget // 2
+            new_history, new_current = _refocus_exchanges(system, history, current, target, state)
+            result = bounded_messages(system, new_history, new_current, target, state)
+            _check_retained_receipts(result, [*new_history, *new_current])
+            return result, target
         except ModelError:
-            # A long human supplement or review may require the normal budget.
-            # A recovery optimization must not make a valid request unsendable.
             full = [system, *history, *current]
             if not trimmed and size(full) <= budget:
                 return full, budget
-    return bounded_messages(system, history, current, budget, state), budget
+    result = bounded_messages(system, history, current, budget, state)
+    if refocus:
+        _check_retained_receipts(result, [*history, *current])
+    return result, budget
+
+
+def fit_delivery_report(system, history, current, budget, state, *, refocus, trimmed, tools):
+    messages, used_budget = fit_delivery(system, history, current, budget, state, refocus=refocus, trimmed=trimmed)
+    before = size([system, *history, *current])
+    after = size(messages)
+    fallback = bool(refocus and used_budget != budget // 2)
+    return messages, used_budget, {
+        "before_chars": before, "after_chars": after, "tool_chars": size(tools),
+        "reduced": after < before, "fallback": fallback,
+        "fallback_reason": "half_budget_unavailable" if fallback else None,
+    }

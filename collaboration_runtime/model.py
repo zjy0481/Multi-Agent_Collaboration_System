@@ -193,6 +193,9 @@ class ChatCompletionsModel:
             else:
                 payload["thinking"] = {"type": "enabled"}
                 payload["reasoning_effort"] = "max"
+        elif profile == "work" and (self._mode == "deepseek" or (self._mode == "opencode" and self._model.startswith("deepseek-"))):
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = "max"
         elif self._mode == "deepseek" or (self._mode == "opencode" and self._model.startswith("deepseek-")):
             payload["thinking"] = {"type": "disabled"}
         deadline = time.monotonic() + decision_timeout
@@ -205,6 +208,7 @@ class ChatCompletionsModel:
             http_status = None
             provider_wait = None
             usage = {}
+            response_received = None
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -212,6 +216,7 @@ class ChatCompletionsModel:
                 request_options = {"timeout": httpx.Timeout(request_timeout)} if profiled or budget is not None else {}
                 response = await asyncio.wait_for(
                     self._client.post(self._url, json=payload, headers=headers, **request_options), timeout=remaining)
+                response_received = time.monotonic()
                 http_status = response.status_code
                 status = "http_error"
                 if 200 <= response.status_code < 300:
@@ -266,6 +271,10 @@ class ChatCompletionsModel:
                     "decision_remaining_ms": round(max(0, deadline - time.monotonic()) * 1000, 2),
                     "timestamp": timestamp,
                 }
+                recorded_at = time.monotonic()
+                record["request_wait_ms"] = round(((response_received or recorded_at) - started) * 1000, 2)
+                if response_received is not None:
+                    record["response_handling_ms"] = round((recorded_at - response_received) * 1000, 2)
                 if provider_wait:
                     record["retry_after_seconds"] = provider_wait
                 logger.info("Course model request attempt", extra=record)

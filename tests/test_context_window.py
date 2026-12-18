@@ -193,3 +193,151 @@ def test_retry_budget_cannot_discard_required_steering_or_overflow_the_original_
     assert steering in result and json.loads(result[1]["content"]) == state and budget == 1600
     with pytest.raises(ModelError):
         fit_delivery(system, [], current, 750, state, refocus=True, trimmed=False)
+
+
+def test_retry_summarizes_whole_oversized_exchange_with_traceable_evidence():
+    from collaboration_runtime.context_window import fit_delivery, size
+    system = {"role": "system", "content": "keep instructions"}
+    first = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    decision = {**tool("read_artifact", "call", {"path": "src/a.py", "version_id": "v1"}), "reasoning_content": "r" * 34827}
+    receipt = {"role": "tool", "tool_call_id": "call", "content": json.dumps({"ok": True, "result": {"version_id": "v1", "path": "src/a.py", "content": "code"}})}
+    current = [first, decision, receipt]
+    result, budget = fit_delivery(system, [], current, 48000, {"history_compacted": True}, refocus=True, trimmed=True)
+    assert budget == 24000 and size(result) < size([system, *current])
+    assert result[0] == system and first in result
+    assert decision not in result and receipt not in result
+    summary = next(json.loads(m["content"]) for m in result if m["role"] == "user" and 'archived_tool_exchanges' in m["content"])
+    exchange = summary["archived_tool_exchanges"][0]
+    assert exchange["calls"][0]["id"] == "call"
+    assert exchange["calls"][0]["arguments"] == {"path": "src/a.py", "version_id": "v1"}
+    assert exchange["receipts"][0]["tool_call_id"] == "call"
+    assert exchange["receipts"][0]["evidence"]["version_id"] == "v1"
+    assert decision["reasoning_content"] == "r" * 34827 and receipt in current
+
+def test_refocus_preserves_reasoning_and_receipts_for_fitting_exchange():
+    from collaboration_runtime.context_window import fit_delivery
+    system = {"role": "system", "content": "s"}
+    delivery = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    call = {**tool("get_task", "id", {"task_id": "t"}), "reasoning_content": "full reasoning"}
+    receipt = {"role": "tool", "tool_call_id": "id", "content": '{"ok":true,"result":{"id":"t"}}'}
+    result, _ = fit_delivery(system, [], [delivery, call, receipt], 8000, {"history_compacted": True}, refocus=True, trimmed=True)
+    assert call in result and receipt in result
+
+
+def test_refocus_reports_actual_sizes_and_fallback_without_content():
+    from collaboration_runtime.context_window import fit_delivery_report, size
+    system = {"role": "system", "content": "secret system"}
+    delivery = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    steering = {"role": "user", "content": "private " * 120}
+    tools = [{"function": {"name": "ask_human"}}]
+    result, budget, report = fit_delivery_report(system, [], [delivery, steering], 1800, {"history_compacted": True}, refocus=True, trimmed=False, tools=tools)
+    assert report['before_chars'] == size([system, delivery, steering])
+    assert report['after_chars'] == size(result)
+    assert report['tool_chars'] == size(tools)
+    assert report['fallback'] is (budget == 1800)
+    assert report['reduced'] is (size(result) < report['before_chars'])
+    assert 'secret' not in repr(report) and 'private' not in repr(report)
+
+
+def test_refocus_keeps_or_summarizes_each_current_exchange_when_combined_size_exceeds_budget():
+    from collaboration_runtime.context_window import fit_delivery
+    system = {"role": "system", "content": "instructions"}
+    first = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    calls = []
+    for i in range(3):
+        calls.extend([{**tool("get_task", str(i), {"task_id": f"t{i}"}), "reasoning_content": "r" * 1900},
+                      {"role": "tool", "tool_call_id": str(i), "content": json.dumps({"ok": True, "result": {"id": f"t{i}"}})}])
+    result, budget = fit_delivery(system, [], [first, *calls], 10000, {"history_compacted": True}, refocus=True, trimmed=True)
+    assert budget == 5000
+    for i in range(3):
+        assert any(m.get("tool_call_id") == str(i) for m in result) or any(
+            m.get("role") == "user" and 'archived_tool_exchanges' in m.get("content", "")
+            and any(x['id'] == str(i) for exchange in json.loads(m['content'])['archived_tool_exchanges'] for x in exchange['calls'])
+            for m in result)
+
+
+def test_refocus_retains_traceable_prior_receipts_when_history_exceeds_budget():
+    from collaboration_runtime.context_window import fit_delivery
+    system = {"role": "system", "content": "instructions"}
+    history = []
+    for i in range(3):
+        history += [{"role": "user", "content": f"old {i}"},
+                    {**tool("get_task", f"old{i}", {"task_id": f"task{i}"}), "reasoning_content": "r" * 1900},
+                    {"role": "tool", "tool_call_id": f"old{i}", "content": json.dumps({"ok": True, "result": {"id": f"task{i}"}})}]
+    first = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    result, budget = fit_delivery(system, history, [first], 10000, {"history_compacted": True}, refocus=True, trimmed=True)
+    assert budget == 5000
+    for i in range(3):
+        assert any(m.get("tool_call_id") == f"old{i}" for m in result) or any(
+            m.get("role") == "user" and 'archived_tool_exchanges' in m.get("content", "")
+            and any(c['id'] == f"old{i}" for exchange in json.loads(m['content'])['archived_tool_exchanges'] for c in exchange['calls'])
+            for m in result)
+
+
+def test_archive_keeps_business_outcome_and_evidence_identifiers():
+    from collaboration_runtime.context_window import fit_delivery
+    first = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    call = {**tool("run_validation", "validation", {"path": "tests/test_a.py"}), "reasoning_content": "r" * 9000}
+    receipt = {"role": "tool", "tool_call_id": "validation", "content": json.dumps({"ok": True, "result": {
+        "verification_receipt_id": "proof-1", "execution_status": "failed", "passed": False,
+        "revision": 3, "assertions": {"total": 5, "failed": 1}, "stdout": "x" * 10000}})}
+    result, budget = fit_delivery({"role": "system", "content": "s"}, [], [first, call, receipt], 10000, {}, refocus=True, trimmed=True)
+    summary = next(json.loads(m['content'])['archived_tool_exchanges'][0] for m in result if m['role'] == 'user' and 'archived_tool_exchanges' in m['content'])
+    evidence = summary['receipts'][0]['evidence']
+    assert budget == 5000 and evidence['verification_receipt_id'] == 'proof-1'
+    assert evidence['execution_status'] == 'failed' and evidence['passed'] is False
+    assert evidence['revision'] == 3 and evidence['assertions']['failed'] == 1
+    assert 'stdout' not in evidence
+
+
+def test_refocus_does_not_drop_unsummarizable_prior_receipt_during_fallback():
+    import pytest
+    from collaboration_runtime.context_window import fit_delivery
+    from collaboration_runtime.model import ModelError
+    first = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    old = {**tool("get_task", "old", {}), "reasoning_content": "r" * 6000}
+    old_receipt = {"role": "tool", "tool_call_id": "old", "content": "unstructured output"}
+    latest = tool("get_task", "new", {})
+    latest_receipt = {"role": "tool", "tool_call_id": "new", "content": "ok"}
+    with pytest.raises(ModelError):
+        fit_delivery({"role": "system", "content": "s"}, [], [first, old, old_receipt, latest, latest_receipt], 5000, {}, refocus=True, trimmed=True)
+
+
+def test_summary_excludes_unbounded_arguments_and_arrays():
+    from collaboration_runtime.context_window import fit_delivery, size
+    first = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    args = {"path": "src/a.py", "version_id": "v1", "command": "secret " * 6000, "items": ["secret"] * 1000}
+    call = {**tool("run_command", "c", args), "reasoning_content": "r" * 4000}
+    receipt = {"role": "tool", "tool_call_id": "c", "content": json.dumps({"ok": True, "result": {"id": "proof", "details": ["secret"] * 1000}})}
+    result, budget = fit_delivery({"role": "system", "content": "s"}, [], [first, call, receipt], 10000, {}, refocus=True, trimmed=True)
+    assert budget == 5000 and size(result) < 5000
+    summary = next(json.loads(m['content'])['archived_tool_exchanges'][0] for m in result if m['role'] == 'user' and 'archived_tool_exchanges' in m['content'])
+    assert summary['calls'][0]['arguments'] == {"path": "src/a.py", "version_id": "v1"}
+    assert summary['receipts'][0]['evidence']['id'] == 'proof'
+    assert 'secret' not in json.dumps(summary)
+
+
+def test_large_latest_group_is_not_archived_when_it_fits():
+    from collaboration_runtime.context_window import fit_delivery
+    first = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    decision = {**tool("get_task", "latest", {"task_id": "t"}), "reasoning_content": "r" * 3000}
+    receipt = {"role": "tool", "tool_call_id": "latest", "content": '{"ok":true,"result":{"id":"t"}}'}
+    result, budget = fit_delivery({"role": "system", "content": "s"}, [], [first, decision, receipt], 10000, {}, refocus=True, trimmed=True)
+    assert budget == 5000 and result[-2:] == [decision, receipt]
+
+
+def test_small_prior_exchange_does_not_prevent_archiving_large_latest_exchange():
+    from collaboration_runtime.context_window import fit_delivery, size
+    first = {"role": "user", "content": "start"}
+    old = tool("get_task", "old", {})
+    old_receipt = {"role": "tool", "tool_call_id": "old", "content": '{"ok":true}'}
+    latest = {**tool("read_artifact", "new", {}), "reasoning_content": "r" * 7000}
+    receipt = {"role": "tool", "tool_call_id": "new", "content": '{"ok":true,"result":{"version_id":"v1"}}'}
+    result, budget = fit_delivery(
+        {"role": "system", "content": "s"}, [], [first, old, old_receipt, latest, receipt],
+        10000, {}, refocus=True, trimmed=False,
+    )
+    assert budget == 5000 and size(result) < budget
+    assert result[1:4] == [first, old, old_receipt]
+    exchange, = json.loads(result[-1]["content"])["archived_tool_exchanges"]
+    assert exchange["receipts"][0]["evidence"] == {"version_id": "v1"}

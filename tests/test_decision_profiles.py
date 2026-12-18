@@ -112,8 +112,11 @@ def test_small_decision_deadline_stops_pending_request():
 @pytest.mark.parametrize(("purpose", "context", "expected"), [
     ("goal.close_ready", {}, "coordination"),
     ("goal.terminal", {}, "coordination"),
-    ("task.replan", {}, "coordination"),
-    ("task.needs_recheck", {"recheck": {"action": "revise_task"}}, "coordination"),
+    ("task.replan", {}, "work"),
+    ("clarification.resume", {"work_purpose": "task.replan"}, "work"),
+    ("clarification.resume", {"source_message": {"kind": "assignment"}}, "work"),
+    ("clarification.resume", {"source_message": {"kind": "chat"}}, "coordination"),
+    ("task.needs_recheck", {"recheck": {"action": "revise_task"}}, "work"),
     ("task.needs_recheck", {"recheck": {"action": "return_submission"}}, "work"),
     ("task.needs_recheck", {"recheck": {"action": "replace_result"}}, "work"),
     ("goal.active", {"message": {"kind": "assignment"}}, "work"),
@@ -122,3 +125,50 @@ def test_small_decision_deadline_stops_pending_request():
 ])
 def test_repaired_deliveries_keep_the_profile_of_their_stage(purpose, context, expected):
     assert request_profile({"delivery": {"purpose": purpose}, **context}) == expected
+
+
+def test_validation_timings_separate_probes_from_tests_and_ignore_unknown_modes():
+    from collaboration_runtime.telemetry import command_timing
+    for mode in ("probe", "test"):
+        assert command_timing("run_validation", {"passed": True, "mode": mode})["validation_mode"] == mode
+    assert "validation_mode" not in command_timing("verify_package", {"passed": True, "mode": "sensitive"})
+    assert "validation_mode" not in command_timing("run_command", {"exit_code": 0, "mode": "test"})
+
+
+def test_attempt_exposes_non_streaming_wait_and_response_handling_without_secrets():
+    from collaboration_runtime.telemetry import safe_attempt
+    _, _, records = run('work', [200])
+    attempt = safe_attempt(records[0])
+    assert attempt['request_wait_ms'] >= 0
+    assert attempt['response_handling_ms'] >= 0
+    assert 'generation_ms' not in attempt
+    assert 'private' not in repr(attempt) and 'secret-key' not in repr(attempt)
+
+
+def test_timeout_records_wait_but_no_response_handling():
+    from collaboration_runtime.telemetry import safe_attempt
+    _, _, records = run('work', [httpx.ReadTimeout('private')])
+    attempt = safe_attempt(records[0])
+    assert attempt['request_wait_ms'] >= 0
+    assert 'response_handling_ms' not in attempt
+
+
+def test_direct_deepseek_work_keeps_max_thinking():
+    from collaboration_runtime.model import ChatCompletionsModel
+    class Direct(ChatCompletionsModel):
+        def __init__(self, base, model, key, **options):
+            super().__init__(base, model, key, mode="deepseek", **options)
+    _, requests, _ = run('work', [200], cls=Direct)
+    payload = json.loads(requests[0].content)
+    assert payload['thinking'] == {'type': 'enabled'}
+    assert payload['reasoning_effort'] == 'max'
+
+
+def test_other_opencode_deepseek_work_uses_max_without_changing_unprofiled_default():
+    class OtherOpenCode(OpenCodeModel):
+        def __init__(self, base, model, key, **options):
+            super().__init__(base, 'deepseek-other', key, **options)
+    _, requests, _ = run('work', [200], cls=OtherOpenCode)
+    payload = json.loads(requests[0].content)
+    assert payload['thinking'] == {'type': 'enabled'}
+    assert payload['reasoning_effort'] == 'max'
