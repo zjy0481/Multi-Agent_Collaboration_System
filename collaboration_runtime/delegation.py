@@ -1,7 +1,7 @@
 """Versioned negotiation and task registration in the collaboration transaction."""
 
 import json
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import Field
@@ -11,7 +11,9 @@ from .collaboration import (
     CollaborationForbidden, CollaborationInvalid, Command, ObjectId, RequestId, Text, _now,
 )
 from .local_auth import Principal
+from .delivery_plan import DeliveryPlan
 from .task_results import TaskResults
+from .workflow import task_execution
 from .teams import TeamConflict, TeamNotFound
 
 
@@ -28,6 +30,9 @@ class TaskTerms(Command):
     commitment_ids: Members = Field(default_factory=list)
     input_version_ids: Members = Field(default_factory=list)
     dependency_ids: Members = Field(default_factory=list)
+    verification: Literal["tests"] | None = Field(default=None, description=(
+        "Use tests for formal QA. Submission then requires nonempty host-verified assertions "
+        "on the exact approved inputs cited from each dependency."))
     parent_task_id: ObjectId | None = None
     output_grants: dict[ObjectId, TermsList] = Field(default_factory=dict, max_length=100,
         description=('Map each formal team member_id to a list of workspace-relative output paths, for example '
@@ -38,6 +43,8 @@ class TaskTerms(Command):
 
     def normalized(self):
         terms = self.model_dump()
+        if self.verification is None:
+            terms.pop("verification")
         for field in ("commitment_ids", "input_version_ids", "dependency_ids"):
             terms[field] = sorted(set(terms[field]))
         if self.output_grants:
@@ -78,6 +85,7 @@ class DelegationConflict(TeamConflict):
 
 DRAFT_OPERATIONS = {"create_proposal", "counter_proposal"}
 REGISTRATION_OPERATIONS = {"assign_task", "update_task"}
+MAX_AUTOMATED_COUNTERS = 3
 
 
 class DelegationService:
@@ -136,6 +144,7 @@ class DelegationService:
         if "occurred_at" not in {row["name"] for row in self.db.execute("PRAGMA table_info(delegation_events)")}:
             self.db.execute("ALTER TABLE delegation_events ADD COLUMN occurred_at TEXT")
         self.results = TaskResults(self)
+        self.plan = DeliveryPlan(self)
 
     def proposal_team(self, proposal_id):
         row = self.db.execute("SELECT team_id FROM delegation_proposals WHERE id = ?", (proposal_id,)).fetchone()
@@ -208,7 +217,11 @@ class DelegationService:
     def get_task(self, team_id, actor, task_id, revision=None):
         self.collaboration.team(team_id, actor)
         task = self._visible_task(team_id, actor, task_id, revision)
-        return {**self._view(task), **self.results.view(actor, task, revision)}
+        result = {**self._view(task), **self.results.view(actor, task, revision)}
+        if actor.id == self.collaboration.teams.get(team_id)["lead_member_id"]:
+            if execution := task_execution(self.db, task):
+                result["execution"] = execution
+        return result
 
     def check_task_handoff(self, team_id, actor, upstream_task_id, member_ids, input_version_ids):
         """Preview link and artifact access without granting access or approving a result."""
@@ -337,6 +350,9 @@ class DelegationService:
                     item.update(status=self.results.status(record),
                                 owner_id=record["terms"]["owner_id"],
                                 reviewer_id=record["terms"]["reviewer_id"])
+                    if actor.id == self.collaboration.teams.get(team_id)["lead_member_id"]:
+                        if execution := task_execution(self.db, record):
+                            item["execution"] = execution
                 result[key].append(item)
         return result
 
@@ -457,6 +473,7 @@ class DelegationService:
             )
         if not required <= members.keys():
             raise CollaborationInvalid("Commitments must identify formal team members")
+        self.plan.validate_contract(record)
         participants = [members[member_id] for member_id in sorted(required | {actor.id})]
         for member in participants:
             try:
@@ -697,6 +714,8 @@ class DelegationService:
         self._save_version(record)
         event_id = self._emit(team_id, f"proposal.{status}", record)
         self._notify_proposal(team_id, actor, members, event_id, record, record["required_member_ids"])
+        if record["task_id"] is None:
+            self.plan.repair(record["goal_id"])
         return self._proposal_receipt(record, event_id)
 
     def _notify_task(self, team_id, actor, lead, members, task, source, event_id, event_type):
@@ -757,9 +776,11 @@ class DelegationService:
                    "revision": revision, "event_id": event_id, "notification_message_id": message_id}
         record.update(status="registered", registration=receipt, registered_task_id=task_id)
         self._save_version(record)
+        if initial:
+            self.plan.registered(team_id, lead, members, task)
         return receipt
 
-    def _change(self, team_id, actor, lead, members, operation, proposal_id, body, terms, assistant):
+    def _change(self, team_id, actor, lead, members, operation, proposal_id, body, terms, assistant, automated):
         record = self._visible_proposal(team_id, actor, proposal_id)
         if assistant is not None:
             self._check_assistant_scope(assistant, record["task_id"], record["scope_id"])
@@ -775,6 +796,14 @@ class DelegationService:
             raise DelegationConflict("Proposal version is closed")
         _, source = self._goal(team_id, actor, record["goal_id"], active=True)
         if operation == "counter_proposal":
+            # Each counter clears confirmations and generates fresh deliveries.
+            # Use the persisted proposal version so restarts and alternating
+            # participants cannot renew this allowance. Keep manual negotiation.
+            if automated:
+                if record["version"] > MAX_AUTOMATED_COUNTERS:
+                    raise DelegationConflict("Counteroffer limit reached. Confirm if acceptable, reject or withdraw.")
+                if terms == record["terms"] and body.base_revision in (None, record["base_revision"]):
+                    raise CollaborationInvalid("Identical terms. Confirm this version if acceptable or reject it.")
             return self._counter(team_id, actor, lead, members, record, body, terms, assistant)
         if operation == "confirm_proposal":
             return self._confirm(team_id, actor, members, record)
@@ -784,7 +813,7 @@ class DelegationService:
             return self._register(team_id, actor, lead, members, record, source, operation)
         raise CollaborationInvalid("Unknown delegation operation")
 
-    def command(self, team_id, actor, operation, body, *, proposal_id=None, assistant=None):
+    def command(self, team_id, actor, operation, body, *, proposal_id=None, assistant=None, automated=False):
         payload = body.model_dump(exclude={"request_id"})
         terms = body.terms.normalized() if hasattr(body, "terms") else None
         if terms is not None:
@@ -815,7 +844,8 @@ class DelegationService:
                 if operation == "create_proposal":
                     receipt = self._create(team_id, actor, lead, members, body, terms, assistant)
                 else:
-                    receipt = self._change(team_id, actor, lead, members, operation, proposal_id, body, terms, assistant)
+                    receipt = self._change(team_id, actor, lead, members, operation, proposal_id, body, terms,
+                                           assistant, automated)
             except ArtifactNotFound as exc:
                 raise TeamNotFound("Input version not found") from exc
             self.collaboration._save_receipt(key, digest, receipt)

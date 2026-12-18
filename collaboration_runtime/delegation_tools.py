@@ -4,13 +4,30 @@ from typing import Annotated
 
 from pydantic import Field, ValidationError
 
-from .collaboration import CollaborationForbidden, CollaborationInvalid, Command, ObjectId
+from .collaboration import CollaborationForbidden, CollaborationInvalid, Command, ObjectId, RequestId, Text
+from .delegation import TaskTerms, Version
 from .delegation import CounterProposalInput, CreateProposalInput, ProposalReasonInput, ProposalVersionInput
 from .task_results import ReviewResultInput, SubmitResultInput
 from .teams import TeamConflict, TeamNotFound
 from .workspace import ASSISTANT_DRAFT_TOOLS, WorkspaceNotFound
 from .validation_feedback import validation_feedback
 from .work_tools import HANDOFF_HINT, WORK_TOOLS, WorkTools
+
+
+class DeliveryItem(Command):
+    key: ObjectId = Field(description="Unique short name for this step, for example build or qa.")
+    name: Text
+    terms: TaskTerms
+    depends_on: list[ObjectId] = Field(default_factory=list, max_length=32,
+                                      description="Keys of earlier planned deliveries.")
+    required: bool = Field(default=True, strict=True)
+
+
+class PlanDelivery(Command):
+    request_id: RequestId
+    goal_id: ObjectId
+    expected_revision: Version
+    items: Annotated[list[DeliveryItem], Field(min_length=1, max_length=32)]
 
 
 class ProposalCounterTool(CounterProposalInput):
@@ -61,8 +78,12 @@ class ListDelegationTool(Command):
 
 TOOLS = {
     **WORK_TOOLS,
-    "create_proposal": (CreateProposalInput, "Open an initial proposal with scope_id (no task_id or base_revision), or a revision with task_id and base_revision (no scope_id)."),
-    "counter_proposal": (ProposalCounterTool, "Offer new terms for the current proposal version. This clears confirmations for the new version."),
+    "plan_delivery": (PlanDelivery, "Lead: persist the entire delivery chain in dependency order, including QA "
+                      "and packaging when required. Uses normal proposal confirmations as each dependency is registered. "
+                      "Set output_grants for downstream members. No duplicate create_proposal is needed."),
+    "create_proposal": (CreateProposalInput, "Open an initial proposal (scope_id generated if omitted), or a revision with task_id and base_revision (no scope_id)."),
+    "counter_proposal": (ProposalCounterTool, "Offer changed terms. Clears confirmations. At most three counters "
+                         "per proposal. Otherwise confirm acceptable terms, reject, or withdraw your own proposal."),
     "confirm_proposal": (ProposalVersionTool, "Confirm the exact current proposal version as a required party."),
     "reject_proposal": (ProposalReasonTool, "Reject the current proposal version as a required party."),
     "withdraw_proposal": (ProposalReasonTool, "Withdraw the current proposal version you submitted."),
@@ -97,8 +118,9 @@ class DelegationTools:
         return name in TOOLS
 
     def tools_for(self, session_id):
-        if self.auth.member(session_id) is not None:
-            available = TOOLS.keys()
+        if member := self.auth.member(session_id):
+            plan = getattr(self.service, "plan", None)
+            available = [name for name in TOOLS if name != "plan_delivery" or (plan and plan.can_plan(member))]
         else:
             try:
                 assistant = self.workspace.actor(session_id)
@@ -140,7 +162,12 @@ class DelegationTools:
                 else:
                     result = self.service.snapshot(actor.team_id, actor)
                     result["active_goals"] = self.service.active_goals(actor.team_id, actor)
+            elif name == "plan_delivery":
+                result = self.service.plan.create(actor, args)
             elif name == "create_proposal":
+                if not assistant and args.task_id is None and args.scope_id is None:
+                    scope = self.service.collaboration._digest([actor.id, args.goal_id, args.request_id])[:32]
+                    args = args.model_copy(update={"scope_id": scope})
                 result = self.service.command(actor.team_id, actor, name, args, assistant=assistant)
             elif name == "submit_result":
                 body = SubmitResultInput.model_validate(args.model_dump(exclude={"task_id"}))
@@ -153,7 +180,7 @@ class DelegationTools:
             else:
                 body = COMMAND_TYPES[name].model_validate(args.model_dump(exclude={"proposal_id"}))
                 result = self.service.command(actor.team_id, actor, name, body, proposal_id=args.proposal_id,
-                                              assistant=assistant)
+                                              assistant=assistant, automated=True)
             return {"ok": True, "result": result}
         except ValidationError as exc:
             return {"ok": False, "error": "Invalid delegation tool arguments", "status": 422,

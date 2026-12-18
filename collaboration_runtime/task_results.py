@@ -519,6 +519,12 @@ class TaskResults:
         return conflicts
 
     def _submit(self, task, actor, members, lead, body, *, validation_facts=None):
+        if task["terms"].get("verification") == "tests":
+            dependencies = set(task["terms"]["dependency_ids"])
+            if not validation_facts or not dependencies <= body.evidence_versions.keys():
+                raise CollaborationInvalid(
+                    "This task requires host validation. Use submit_with_evidence with passing test receipts "
+                    "and cite the exact tested inputs in evidence_versions for every dependency.")
         latest = self._latest(task["id"])
         review = latest["review"] if latest else None
         previous_ids = {version["version_id"] for version in latest["versions"]} if latest else set()

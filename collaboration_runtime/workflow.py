@@ -3,6 +3,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 import json
 
+from .local_auth import OPERATOR_ID, Principal
+
 
 def iso(at):
     return datetime.fromtimestamp(at, timezone.utc).isoformat() if at is not None else None
@@ -14,12 +16,18 @@ DETAIL = {
     "unfinished": "本阶段尚未交付，系统将接续处理。",
     "waiting_human": "正在等待你回答问题。",
     "waiting_approval": "正在等待你决定是否授权。",
+    "checking_environment": "运行环境暂不可用，系统正在自动复检。",
+    "waiting_environment": "正在等待环境恢复，系统将自动复检并继续。",
+    "environment_restored": "运行环境已恢复，将从原进度继续。",
     "waiting_dependencies": "上游成果通过验收后，下游会自动开始。",
     "uncertain": "操作结果需要核对，系统已暂停重复执行。",
     "transient": "请求暂时中断，已保存进度，系统将自动继续。",
     "incomplete": "审核尚未完成，系统将安排原审核人继续。",
     "resuming": "已从上次进度继续。",
     "blocked": "自动恢复已暂停，已保留现有成果。需要维护人员检查。",
+    "handoff": "已保留进度，负责人正在安排下一步。",
+    "revision": "正在等待任务修订获得确认。",
+    "exhausted": "本阶段自动恢复失败。系统将在 90 秒后复查，若仍无可执行的工作，将保留成果并结束目标。",
     "finished": "本阶段已处理。",
     "superseded": "工作状态已变化，已跳过旧操作。",
     "publication": "已保存一个交付版本。",
@@ -32,8 +40,34 @@ DETAIL = {
     "stalled": "当前步骤缺少新进展，已暂停重复尝试。",
     "paused": "模型服务已暂停，进度已保存。",
 }
-PRIORITY = ("waiting_human", "waiting_approval", "blocked", "retrying", "reviewing", "running", "queued",
+PRIORITY = ("waiting_human", "waiting_approval", "waiting_environment", "blocked", "replanning", "retrying", "reviewing", "running", "queued",
             "waiting_dependencies")
+
+
+def _projection(row):
+    state, reason = row["state"], row["reason"]
+    intent = json.loads(row["action_key"] or "[]")
+    if reason in ("handoff", "revision"):
+        state = "replanning"
+    if state == "running" and intent and intent[1] == "review":
+        state = reason = "reviewing"
+    result = {"role_id": row["role_id"], "status": state, "detail": DETAIL[reason],
+              "updated_at": iso(row["updated_at"]),
+              "next_attempt_at": iso(row["next_at"]) if state in ("retrying", "waiting_environment") else None}
+    if reason == "handoff" and row["next_at"]:
+        result.update(expires_at=iso(row["next_at"]), detail="正在等负责人接手，5 分钟内无人领取将自动复核。")
+    return result
+
+
+def task_execution(db, task):
+    """Called only after task visibility is established. Never return raw events."""
+    row = db.execute("""SELECT r.*,m.role_id FROM work_recovery r JOIN members m USING(session_id)
+            JOIN team_goals g ON g.source_message_id=r.source_id AND g.team_id=m.team_id
+            WHERE g.status='active' AND g.id=? AND r.state!='finished'
+              AND json_extract(r.action_key,'$[1]') IN ('owner','review','recheck')
+              AND json_extract(r.action_key,'$[2]')=? AND json_extract(r.action_key,'$[3]')=?
+            ORDER BY r.updated_at DESC LIMIT 1""", (task["goal_id"], task["id"], task["revision"])).fetchone()
+    return _projection(row) if row else None
 
 
 def _records(db, source_id, team_id):
@@ -60,19 +94,15 @@ def activity(runtime, team_id, members):
             LEFT JOIN goal_terminal_facts f ON f.source_message_id=r.source_id
             WHERE m.team_id=? AND f.source_message_id IS NULL AND r.state!='finished'
             ORDER BY r.updated_at DESC""", (team_id,)):
-        state, reason = row["state"], row["reason"]
-        if state == "running" and row["action_key"] and json.loads(row["action_key"])[1] == "review":
-            state = reason = "reviewing"
+        projected = _projection(row)
+        state = projected["status"]
         if getattr(runtime.model, "paused_reason", None) and state in ("running", "queued", "retrying", "reviewing"):
-            state, reason = "blocked", "paused"
+            state = "blocked"
+            projected.update(status=state, detail=DETAIL["paused"], next_attempt_at=None)
         member = by_role[row["role_id"]]
-        if member["status"] in ("idle", "paused", "retrying") and state in ("retrying", "blocked"):
+        if member["status"] in ("idle", "paused", "retrying") and state in ("retrying", "blocked", "waiting_environment", "replanning"):
             member["status"] = state
-        by_source[row["source_id"]].append({
-            "role_id": row["role_id"], "status": state, "detail": DETAIL[reason],
-            "updated_at": iso(row["updated_at"]),
-            "next_attempt_at": iso(row["next_at"]) if state == "retrying" else None,
-        })
+        by_source[row["source_id"]].append(projected)
 
     result = {}
     for source, items in by_source.items():
@@ -81,6 +111,16 @@ def activity(runtime, team_id, members):
     for row in db.execute("""SELECT id, source_message_id, created_at, status FROM team_goals
             WHERE team_id=? AND status IN ('queued','active')""", (team_id,)):
         source = row["source_message_id"]
+        if row["status"] == "active":
+            plan = runtime.collaboration.delegation.plan.view(team_id, row["id"], Principal(OPERATOR_ID))
+            if plan:
+                entry = result.setdefault(source, {
+                    "status": "running", "detail": "正在协调交付计划。", "next_attempt_at": None,
+                    "updated_at": row["created_at"], "records": _records(db, source, team_id),
+                })
+                entry["delivery_plan"] = [{k: v for k, v in i.items() if k != "task_id"} for i in plan]
+                if not by_source.get(source) and any(i.get("status") == "waiting_dependencies" for i in plan):
+                    entry.update(status="waiting_dependencies", detail=DETAIL["waiting_dependencies"])
         if source in result:
             continue
         status = None

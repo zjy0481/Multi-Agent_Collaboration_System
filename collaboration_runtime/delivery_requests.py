@@ -6,6 +6,8 @@ from uuid import uuid4
 from pydantic import Field, StringConstraints, field_validator
 from .collaboration import Command, RequestId, CollaborationForbidden, CollaborationInvalid
 from .local_auth import OPERATOR_ID, Principal
+from .workflow import task_execution
+from .work_tools import WorkTools
 from .teams import TeamConflict, TeamNotFound
 
 
@@ -73,7 +75,8 @@ class DeliveryRequests:
             JOIN task_submissions s ON s.id=json_extract(e.result, '$.result.submission_id')
             LEFT JOIN task_reviews r ON r.submission_id=s.id
             WHERE st.event_id=? AND st.purpose='task.delivery_requested'
-              AND e.name='submit_result' AND e.state='completed' AND json_extract(e.result, '$.ok')=1
+              AND e.name IN ('submit_result','submit_with_evidence')
+              AND e.state='completed' AND json_extract(e.result, '$.ok')=1
               AND s.task_id=? AND s.task_revision=? AND json_extract(s.data, '$.event_id') > ?
             LIMIT 1""", (row['event_id'], row['task_id'], row['revision'], row['event_id'])).fetchone()
         if submission:
@@ -114,6 +117,7 @@ class DeliveryRequests:
                 continue
             tasks.append({'id': task['id'], 'goal_id': task['goal_id'], 'revision': task['revision'],
                           'goal_status': goal['status'],
+                          'execution': task_execution(self.db, task),
                           'owner_id': task['terms']['owner_id'], 'reviewer_id': task['terms']['reviewer_id'],
                           'status': self.delegation.results.status(task), 'request': self._projection(row) if row else None})
         return {'tasks': tasks}
@@ -173,7 +177,11 @@ class DeliveryRequests:
                    'owner_id':row['owner_id'], 'reviewer_id':row['reviewer_id'], 'reviewer_session_id':reviewer.session_id,
                    'lead_session_id': members[team['lead_member_id']].session_id,
                    'paths':json.loads(row['paths']), 'note':row['note']}
-        if include_checks and (checks := self._prior_checks(row, actor)):
+        if task["terms"].get("verification") == "tests":
+            context["verification"] = "tests"
+            if include_checks:
+                context["test_receipts"] = WorkTools(self.delegation).candidate_test_receipts(actor, task, reviewer)
+        elif include_checks and (checks := self._prior_checks(row, actor)):
             context['earlier_check_receipts'] = checks
         return context
 

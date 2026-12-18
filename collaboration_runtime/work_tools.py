@@ -421,10 +421,46 @@ class WorkTools:
         return {"receipt_id": receipt_id, "version_ids": sorted(verified.intersection(output_ids | cited_ids)),
                 "assertion_ids": assertion_ids}
 
+    def candidate_test_receipts(self, actor, task, reviewer):
+        """Offer recent, passing tests of exact approved dependencies to the draft owner."""
+        handoff = self.results.dependency_handoff(task, actor)
+        visible = self._evidence_candidates(task, reviewer, handoff)
+        if not visible:
+            return []
+        dependencies, retired = self.results.validation_dependency_scope(task, actor)
+        arguments = {"version_ids": [], "evidence_versions": visible}
+        rows = self.db.execute("""SELECT r.turn_id, r.step, r.position FROM execution_receipts r
+            JOIN turns t ON t.id=r.turn_id WHERE t.role=? AND r.state='completed'
+            AND r.name IN ('run_validation','verify_package')
+            AND json_extract(r.result, '$.result.passed')=1
+            ORDER BY r.rowid DESC LIMIT 32""", (actor.session_id,))
+        checks = []
+        for turn, step, position in rows:
+            proof_id = f"{turn}:{step}:{position}"
+            proof = self._verification_receipt(actor, task, arguments, proof_id, dependencies, retired)
+            if not proof:
+                continue
+            covered = set(proof["version_ids"])
+            evidence = {source: sorted(covered.intersection(ids)) for source, ids in visible.items()
+                        if covered.intersection(ids)}
+            checks.append({"receipt_id": proof_id, "evidence_versions": evidence})
+            if len(checks) == 8:
+                break
+        return checks
+
     def _verification_receipts(self, actor, task, arguments, issues, *, submission_id=None):
+        required = task["terms"].get("verification") == "tests"
+        if required and not arguments["verification_receipt_ids"]:
+            issues.append(_issue("validation_required",
+                "Run validation in test mode and include the passing host receipt. A probe cannot satisfy QA."))
         if not arguments["verification_receipt_ids"]:
             return []
         dependency_outputs, retired = self.results.validation_dependency_scope(task, actor, submission_id=submission_id)
+        if required and any(not set(arguments["evidence_versions"].get(source, ())).intersection(
+                dependency_outputs.get(source, ())) for source in task["terms"]["dependency_ids"]):
+            issues.append(_issue("validation_required",
+                "Cite the exact approved versions tested for each dependency in evidence_versions."))
+            return []
         verified = []
         for receipt_id in arguments["verification_receipt_ids"]:
             receipt = self._verification_receipt(actor, task, arguments, receipt_id, dependency_outputs, retired)
@@ -433,6 +469,13 @@ class WorkTools:
                     "A specified host validation receipt is unavailable, failed or does not match this delivery."))
                 return []
             verified.append(receipt)
+        cited_dependencies = {vid for source, ids in arguments["evidence_versions"].items()
+                              for vid in ids if vid in dependency_outputs.get(source, [])}
+        covered = {vid for receipt in verified for vid in receipt["version_ids"]}
+        if not cited_dependencies <= covered:
+            issues.append(_issue("verification_receipt_unavailable",
+                "Host validation receipts must cover every explicitly cited dependency version."))
+            return []
         if len(arguments["evidence"]) + len(verified) > 32:
             issues.append(_issue("evidence_limit_exceeded", "At most 32 evidence entries, including host receipts, may be submitted."))
         return verified

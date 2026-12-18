@@ -388,6 +388,8 @@ class GoalLifecycle:
             "deadline_at": self._deadline(goal["id"]),
             "terminal": self._terminal_view(team, actor, terminal),
         }
+        if not terminal and (plan := self.delegation.plan.view(team_id, goal["id"], actor)):
+            result["delivery_plan"] = plan
         if actor.is_operator:
             rows = self.db.execute("""SELECT a.* FROM goal_candidate_previews p
                 JOIN artifact_versions a ON a.version_id = p.version_id
@@ -442,6 +444,8 @@ class GoalLifecycle:
             ids.update(v["version_id"] for v in fact["versions"])
         if not deliveries:
             blockers.append({"reason": "Goal acceptance has no required deliverables"})
+        for name in self.delegation.plan.missing(goal["id"], acceptance):
+            blockers.append({"reason": f"Required plan item {name} is not registered in goal acceptance"})
         if any(not q["answer_message_id"] and not q["closed_at"] for q in scope["questions"]):
             blockers.append({"reason": "Related human questions remain open"})
         confirmation = None if blockers else self.approval_digest(goal["id"], acceptance, approvals)
@@ -453,7 +457,8 @@ class GoalLifecycle:
         enriched = self.enrich_goal(team_id, actor, dict(row))
         return {
             "goal": {key: value for key, value in enriched.items()
-                     if key not in {"acceptance", "prerequisites", "deadline_at", "terminal"}},
+                     if key not in {"acceptance", "prerequisites", "deadline_at", "terminal", "delivery_plan"}},
+            **({"delivery_plan": enriched["delivery_plan"]} if "delivery_plan" in enriched else {}),
             "acceptance": enriched["acceptance"],
             "prerequisites": enriched["prerequisites"],
             "deadline_at": enriched["deadline_at"],
@@ -894,7 +899,7 @@ class GoalLifecycle:
                 UPDATE message_deliveries SET status = 'cancelled'
                 WHERE message_id IN ({placeholders})
                   AND status IN ('pending', 'running', 'blocked', 'recoverable',
-                                 'waiting_human', 'waiting_approval')
+                                 'waiting_human', 'waiting_approval', 'waiting_environment')
                   AND NOT EXISTS (
                       SELECT 1 FROM scheduled_turns s WHERE s.turn_id = ?
                       AND (s.event_id, s.session_id, s.purpose) = (
@@ -908,7 +913,7 @@ class GoalLifecycle:
                 JOIN scheduled_turns s USING(event_id, session_id, purpose)
                 JOIN turns t ON t.id = s.turn_id
                 WHERE d.message_id IN ({placeholders})
-                  AND t.status IN ('running', 'recoverable', 'yielded', 'waiting_human', 'waiting_approval')
+                  AND t.status IN ('running', 'recoverable', 'yielded', 'waiting_human', 'waiting_approval', 'waiting_environment')
             """, tuple(scope["message_ids"])).fetchall()
             for delivery in scheduled:
                 if delivery["turn_id"] == confirming_turn_id:
@@ -952,7 +957,7 @@ class GoalLifecycle:
         label = {"completed": "已成功交付", "failed": "已失败", "timed_out": "已超时",
                  "cancelled": "已终止"}[outcome]
         target = (f"目标 {goal['id']} {label}" if goal is not None
-                  else "原始布置在目标登记前已终止")
+                  else f"原始布置在目标登记前{label}")
         text = f"{target}。原因：{reason}。请按队列顺序激活最早满足前置条件的目标。"
         message = self.collaboration._create_message(
             team["team_id"], actor, recipient=lead_id, text=text, kind="progress",
@@ -1177,7 +1182,7 @@ class GoalLifecycle:
         return receipt
 
     def _host_terminal(self, team_id, goal_id, expected_revision, outcome, event_key,
-                       reason, evidence):
+                       reason, evidence, *, guard=None, unregistered_source=None):
         if outcome not in {"failed", "timed_out"}:
             raise CollaborationInvalid("Host terminal outcome must be failed or timed_out")
         team = self.collaboration.teams.get(team_id)
@@ -1186,30 +1191,47 @@ class GoalLifecycle:
         digest = self.collaboration._digest({
             "goal_id": goal_id, "expected_revision": expected_revision, "outcome": outcome,
             "reason": reason, "evidence": evidence, "final_version_ids": [],
+            **({"source_message_id": unregistered_source} if unregistered_source else {}),
         })
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            goal = self._goal_row(team_id, self._lead_principal(team), goal_id)
             replay = self.collaboration._replay(key, digest)
             if replay is not None:
                 return replay
-            if goal["status"] not in {"active", "queued"}:
-                raise TeamConflict("Goal is already terminal")
-            if expected_revision != goal["revision"]:
-                raise TeamConflict("Goal acceptance revision changed")
-            acceptance = self._acceptance(goal_id, goal["revision"])
-            scope = self._scope_objects(team_id, goal_id, goal["source_message_id"])
-            scope["source_message_id"] = goal["source_message_id"]
-            frozen = self._freeze(team, dict(goal), acceptance, evidence, [], scope)
-            active_tasks = self._close_scope(team_id, actor.id, goal_id, goal["source_message_id"], scope)
-            self.db.execute("UPDATE team_goals SET status = ? WHERE id = ?", (outcome, goal_id))
-            event_id = self.collaboration._event(team_id, f"goal.{outcome}", goal_id)
+            lead = self._lead_principal(team)
+            if unregistered_source is not None:
+                if goal_id is not None or outcome != "failed" or guard is None:
+                    raise CollaborationInvalid("Invalid pre-registration failure")
+                registered, source = self._goal_by_source(team_id, lead, unregistered_source)
+                if (registered is not None or source["kind"] != "assignment" or source["sender_id"] != OPERATOR_ID
+                        or self._terminal(source_message_id=unregistered_source)):
+                    raise TeamConflict("Original assignment is already registered or terminal")
+                source_id, goal, acceptance = unregistered_source, None, None
+            else:
+                goal = dict(self._goal_row(team_id, lead, goal_id))
+                if goal["status"] not in {"active", "queued"}:
+                    raise TeamConflict("Goal is already terminal")
+                if expected_revision != goal["revision"]:
+                    raise TeamConflict("Goal acceptance revision changed")
+                source_id = goal["source_message_id"]
+                acceptance = self._acceptance(goal_id, goal["revision"])
+            if guard is not None and not guard():
+                return None
+            scope = self._scope_objects(team_id, goal_id, source_id)
+            scope["source_message_id"] = source_id
+            frozen = self._freeze(team, goal, acceptance, evidence, [], scope)
+            active_tasks = self._close_scope(team_id, actor.id, goal_id, source_id, scope)
+            if goal is None:
+                event_id = self.collaboration._event(team_id, "goal.failed_before_registration", source_id)
+            else:
+                self.db.execute("UPDATE team_goals SET status = ? WHERE id = ?", (outcome, goal_id))
+                event_id = self.collaboration._event(team_id, f"goal.{outcome}", goal_id)
             terminal_id, server_time = self._insert_terminal(
-                team_id, dict(goal), goal["source_message_id"], outcome, actor.id, "host",
+                team_id, goal, source_id, outcome, actor.id, "host",
                 reason, evidence, frozen, event_id, host_event_key=event_key,
             )
-            message_id = self._notify_terminal(team, actor, dict(goal), outcome, reason, event_id)
-            receipt = self._receipt(goal_id, terminal_id, goal["source_message_id"], outcome,
+            message_id = self._notify_terminal(team, actor, goal, outcome, reason, event_id)
+            receipt = self._receipt(goal_id, terminal_id, source_id, outcome,
                                     server_time, frozen, message_id, event_id, actor.id, "host",
                                     host_event_key=event_key)
             self.collaboration._save_receipt(key, digest, receipt)
