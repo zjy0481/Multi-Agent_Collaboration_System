@@ -600,7 +600,7 @@ class DockerSandbox:
         deadline = time.monotonic() + self.VALIDATION_TIMEOUT
         volume = self.prefix + "-validation-" + uuid.uuid4().hex
         image_id = None
-        request = {"inputs": manifest, "package": package, "command": command,
+        request = {"inputs": manifest, "package": package, "command": command, "mode": mode,
                    "command_timeout": self.VALIDATION_COMMAND_TIMEOUT}
 
         def phase(operation):
@@ -746,6 +746,28 @@ class DockerSandbox:
             raise SandboxCleanupError(result["cleanup_error"])
         if result["timed_out"] or result["exit_code"] != 0:
             raise SandboxError("cannot delete workspace file")
+
+    def probe_environment(self, *, browser=False):
+        """Host-only readiness check. Never interpret container output as a daemon outage."""
+        image = self.browser_image if browser else self.image
+        if browser and not image:
+            # No configured browser is a capability choice, not a broken daemon.
+            return None
+        try:
+            self._validation_image_id(image)
+            return None
+        except SandboxError:
+            pass
+        try:
+            result = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=4)
+        except OSError:
+            return "docker_cli"
+        except subprocess.TimeoutExpired:
+            return "docker"
+        if result.returncode or not result.stdout.strip():
+            return "docker"
+        return "browser_image" if browser else "sandbox_image"
 
     def prepare(self, workspace_id: str) -> None:
         """Mount a workspace and verify the container user can write to it.

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import stat
 import subprocess
 import sys
@@ -172,11 +173,15 @@ def stop_group(process):
         pass
 
 
-def run_command(command, timeout):
+def run_command(command, timeout, mode="test"):
     result = {"process_started": False, "exit_code": None, "timed_out": False, "stdout": "", "stderr": "",
               "stdout_truncated": False, "stderr_truncated": False}
+    bash = shutil.which("bash") if mode == "test" else None
+    if mode == "test" and not bash:
+        return {**result, "execution_status": "startup_failed", "error": "test mode requires bash with pipefail"}
+    shell = [bash, "-eo", "pipefail", "-c", command] if mode == "test" else ["/bin/sh", "-c", command]
     try:
-        process = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(shell, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     except OSError:
         return {**result, "execution_status": "startup_failed", "error": "could not start validation shell"}
@@ -214,7 +219,7 @@ def main():
         # Reject an unavailable or altered tree before invoking the untrusted shell.
         result["inputs_verified"] = materialized_inputs_unchanged(request["inputs"])
         if result["inputs_verified"]:
-            result.update(run_command(request["command"], request["command_timeout"]))
+            result.update(run_command(request["command"], request["command_timeout"], request.get("mode", "test")))
             result["inputs_unchanged"] = materialized_inputs_unchanged(request["inputs"])
         else:
             result["execution_status"] = "input_invalid"

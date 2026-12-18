@@ -1,6 +1,7 @@
 """Evaluate declared validation evidence independently of the sandbox script."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 
@@ -20,6 +21,47 @@ def _unique_keys(pairs):
     return result
 
 
+_PYTEST_COUNT = r"\d+ (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun)"
+_PYTEST_SUMMARY = re.compile(
+    rf"(?:=+\s*)?(no tests ran|{_PYTEST_COUNT}(?:, {_PYTEST_COUNT})*)"
+    r"\s+in\s+\d+(?:\.\d+)?s(?:\s+\([^\n]*\))?(?:\s*=+)?"
+)
+
+
+def _framework_conflict(output):
+    """Reject failed or wholly skipped runs when a recognized summary contradicts the adapter."""
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output).replace("\r\n", "\n")
+    for line in output.splitlines():
+        match = _PYTEST_SUMMARY.fullmatch(line.strip())
+        if not match:
+            continue
+        counts = re.findall(r"(\d+) (\w+)", match.group(1))
+        if any(int(n) > 0 and key in ("failed", "error", "errors") for n, key in counts):
+            return True
+        if not any(int(n) > 0 and key in ("passed", "xpassed") for n, key in counts):
+            return True
+    for match in re.finditer(
+        r"(?m)^Ran (\d+) tests? in [\d.]+s\s*\n\s*(OK(?: \([^\n]*\))?|FAILED \([^\n]*\))\s*$", output
+    ):
+        total, verdict = match.groups()
+        skipped = re.search(r"skipped=(\d+)", verdict)
+        if verdict.startswith("FAILED") or int(total) <= (int(skipped.group(1)) if skipped else 0):
+            return True
+    if re.search(r"(?m)^TAP version 13\s*$", output):
+        counts = re.findall(r"(?m)^# (tests|pass|fail|cancelled) (\d+)\s*$", output)
+        if {"tests", "fail"} <= {key for key, _ in counts} and any(
+            (int(n) == 0 if key in ("tests", "pass") else int(n) > 0) for key, n in counts
+        ):
+            return True
+    for match in re.finditer(
+        r"(?m)^ℹ tests (\d+)\nℹ suites \d+\nℹ pass (\d+)\nℹ fail (\d+)(?:\nℹ cancelled (\d+))?$", output
+    ):
+        total, passed, failed, cancelled = match.groups()
+        if not int(total) or not int(passed) or int(failed) or int(cancelled or 0):
+            return True
+    return False
+
+
 def assertion_evidence(result, mode, assertion_ids):
     evidence = {"expected_ids": assertion_ids}
     if result["execution_status"] != "exited":
@@ -36,6 +78,8 @@ def assertion_evidence(result, mode, assertion_ids):
     if mode != "test" or len(reports) != 1 or stderr_report:
         return {**evidence, "status": "invalid", "error": "expected exactly one stdout assertion report in test mode"}
     try:
+        if not assertion_ids:
+            raise ValueError
         report = json.loads(reports[0][len(ASSERTION_PREFIX):], object_pairs_hook=_unique_keys)
         if not isinstance(report, dict) or report.keys() != {"total", "passed", "failed", "assertions"}:
             raise ValueError
@@ -57,6 +101,8 @@ def assertion_evidence(result, mode, assertion_ids):
             raise ValueError
     except (ValueError, RecursionError):
         return {**evidence, "status": "invalid", "error": "assertion IDs, outcomes or summary counts are inconsistent"}
+    if not report["failed"] and any(_framework_conflict(result[stream]) for stream in ("stdout", "stderr")):
+        return {**evidence, "status": "invalid", "error": "test framework summary conflicts with assertion report"}
     return {**evidence, **report, "status": "failed" if report["failed"] else "passed"}
 
 

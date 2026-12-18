@@ -274,3 +274,26 @@ def test_command_explains_missing_input_and_temporary_directory(service):
     assert "artifact_version_ids" in missing["next_action"]
     gone = unwrap(call("run_command", command="cat /tmp/previous-command.txt"))
     assert gone["exit_code"] != 0 and "/tmp" in gone["next_action"] and "workspace" in gone["next_action"]
+
+
+def test_pipeline_and_empty_test_discovery_cannot_pass_with_a_green_line(service):
+    *_, call = service
+    green = emit(("canary", True))
+    args = {"inputs": [], "assertion_ids": ["canary"]}
+    pipeline = unwrap(call("run_validation", **args, command=f"false | cat; {green}"))
+    assert not pipeline["passed"] and pipeline["exit_code"] != 0
+    empty = unwrap(call("run_validation", **args, command=f"python3 -m unittest discover; {green}"))
+    assert not empty["passed"] and "Ran 0 tests" in empty["stderr"]
+    skipped_suite = (
+        "python3 -c 'import unittest\n"
+        "class Checks(unittest.TestCase):\n"
+        "    @unittest.skip(\"unavailable\")\n"
+        "    def test_missing(self): pass\n"
+        "unittest.main()'"
+    )
+    skipped = unwrap(call("run_validation", **args, command=f"{skipped_suite}; {green}"))
+    assert skipped["exit_code"] == 0 and "skipped=1" in skipped["stderr"] and not skipped["passed"]
+    good = unwrap(call("run_validation", **args, command=f"printf 'pass' | grep -q pass; {green}"))
+    assert good["passed"] and good["assertions"]["status"] == "passed"
+    probe = unwrap(call("run_validation", inputs=[], command="false | cat", mode="probe"))
+    assert probe["passed"] and probe["assertions"]["status"] == "not_required"
