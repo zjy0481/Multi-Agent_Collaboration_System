@@ -40,7 +40,7 @@ COURSE_API_KEY=
 
 离线调试可显式设置 `COLLABORATION_MODEL_MODE=mock`。运行下文的真实模型联调时使用 `course`，并为测试保留课程模型额度。
 
-课程模型请求的临时错误会自动重试。耗尽重试或达到回合步数上限后，本机操作者可以调用 `POST /v1/sessions/{session_id}/turns/{turn_id}/retry` 从检查点继续。每次续跑的步数有限，成功的工具回执会保留。
+正式任务的临时故障由调度器从检查点恢复，已成功的操作会按回执核对。可通过工作台的「运行记录」查看下一步和阻塞原因。等用户答复、授权或上游时不会反复请求模型。配置与维护人员的恢复入口见[任务恢复与验收指南](harness.md)。
 
 ## WSL 2 与 Docker
 
@@ -207,7 +207,7 @@ $env:COLLABORATION_GITHUB_TARGET = @{
 
 需要 Git 分支时，Agent 可以调用 `prepare_git_branch`，也可以直接用 `create_git_commit` 自动建分支并提交。平台按正式委派任务 ID 生成 `macs/task-<id>`。普通任务按原始消息归属分支，继续原任务时可回复原消息。新建分支使用远端默认分支作为起点，后续提交以该任务分支的已发布版本为父提交。
 
-创建本地分支、从已配置仓库读取分支信息、在当前任务内创建本地提交和查询推送结果都无需逐次审批。首次推送会在 GitHub 创建远端分支，后续推送会更新同一分支。每次都需要在工作台批准卡片上展示的仓库、完整 ref 和提交 SHA。批准后，平台推送获准提交并读回目标 ref，SHA 匹配时标记为 `succeeded`。用户拒绝审批时标记为 `rejected`，GitHub 明确拒绝推送时标记为 `failed`。结果未知时标记为 `pending_verification`，重启后重新读取该 ref。
+创建本地分支、从已配置仓库读取分支信息、在当前任务内创建本地提交和查询推送结果都无需逐次审批。首次推送会在 GitHub 创建远端分支，后续推送会更新同一分支。每次都需要在工作台批准卡片上展示的仓库、完整 ref 和提交 SHA。批准后，平台推送获准提交并读回目标 ref，SHA 匹配时标记为 `succeeded`。用户拒绝审批时标记为 `rejected`，GitHub 明确拒绝推送时标记为 `failed`。结果未知时标记为 `pending_verification`，后台退避读取该 ref 并核对 SHA，重启后继续核对。此过程不会重复推送。任务改版或执行条件变化会使旧授权失效。
 
 旧有固定目标配置可继续提供完整 `ref`，例如 `refs/heads/test/git-delivery-20261123-001`。使用本地裸仓库模式时，移除 `COLLABORATION_GITHUB_TARGET` 并设置 `COLLABORATION_GIT_TARGETS_DIR`。
 

@@ -32,12 +32,12 @@ if (-not (Test-Path -LiteralPath '.env')) {
 | `opencode` | `OPENCODE_API_KEY` | 默认 OpenCode Go 的 `deepseek-v4.1-flash`，可修改 `[opencode].model` |
 
 - OpenCode 使用 [Go 订阅的 Console API](https://opencode.ai/docs/console/go/)，不调用 OpenCode CLI。请使用 Go 工作区的 Key，以及支持 Chat Completions 和工具调用的模型；默认 DeepSeek 模型可能需要管理员在 Console 隐私设置中允许 `Global` 区域。
-- OpenCode Go 的 `deepseek-v4.1-flash` 启用思考，强度为 `max`。DeepSeek 官方 API 和 OpenCode Go 上的其他 DeepSeek 模型显式关闭思考模式。运行记录区分 `course`、`deepseek` 和 `opencode`。`COLLABORATION_MODEL_MODE=course` 是兼容旧配置的联网模式，会读取 `llm.toml`，设为 `mock` 则始终离线。缺少所选 Key 时启动报错，不会换用其他供应商。
+- OpenCode Go 的 `deepseek-v4.1-flash` 在短协调时关闭思考，在实现与审核时开启思考并使用 `max`。DeepSeek 官方 API 和 OpenCode Go 上的其他 DeepSeek 模型显式关闭思考模式。运行记录区分 `course`、`deepseek` 和 `opencode`。`COLLABORATION_MODEL_MODE=course` 是兼容旧配置的联网模式，会读取 `llm.toml`，设为 `mock` 则始终离线。缺少所选 Key 时启动报错，不会换用其他供应商。
 - 切换后，新供应商可能收到既有会话历史。建议先结束进行中的回合；若不希望转发旧会话，可用新的 `COLLABORATION_STATE_DIR` 启动。课程 HKGAI 专项测试仍需选择 `hkgai`。
 
-### 配置回合步数上限
+### 设置自动检查点
 
-在 `llm.toml` 中设置 `[runtime]` 下的 `max_steps`，重启服务后生效。该值须为正整数，省略时默认为 20 步。所有供应商和离线模拟共用此设置。活动目标的正式指派、委派、任务或澄清回合到达上限时，若已完成工具阶段并且全部执行回执确定，调度器可从同一检查点自动追加一次等额预算。再次耗尽时停止；回合查询中的 `budget` 给出所属目标、任务或草案、已用步数、获配步数及自动接续次数。
+在 `llm.toml` 中设置 `[runtime]` 下的正整数 `max_steps`，重启单进程服务后生效。默认每 20 步检查一次进度。有新证据的正式执行和审核工作可以自动继续，默认累计上限分别为 80 和 60 步，协调为 20 步。等待答复、授权或上游成果时释放执行名额。详见[任务恢复与验收指南](docs/harness.md)。
 
 ```toml
 [runtime]
@@ -91,8 +91,8 @@ $team.members | Select-Object role_id, name
 
 ### 2. 布置任务与私聊
 
-1. 在「团队群聊」点击「布置任务」，输入要求，或点击回形针导入 `.md` 或 `.txt` 任务正文。核对后点击「下达任务」。文件仅填入编辑框，每条消息最多 12000 字。按 Enter 发送，Shift + Enter 换行。
-2. 未点名时默认交给 Lead。输入 `@` 选择一位或多位成员后，仅唤醒点名成员。目标由 Lead 登记，需要其协调时请把 Lead 加入点名列表。要修改任务要求，在原任务卡片选择「补充要求」，可以勾选在当前工具操作结束后立即应用。
+1. 在「团队群聊」点击「下达任务」，输入要求，或点击回形针导入 `.md` 或 `.txt` 任务正文。核对后点击「下达任务」。文件仅填入编辑框，每条消息最多 12000 字。按 Enter 发送，Shift + Enter 换行。
+2. 正式任务会交给 Lead 登记。输入 `@` 选择成员可让他们同步接收。聊天中提出的需求可以在原群聊消息上点「转为任务」，已回答的问题会随原消息保留。未答问题需要先答复，私聊内容不会因此发到群里。要更改已下达的要求，在原任务卡片选择「补充要求」，可勾选在当前工具操作结束后立即应用。
 3. 点击左侧成员打开一对一会话。「进展」默认只记录消息，需要对方处理时用 `@` 点名。私聊只能点名当前对方。遇到提问，点击消息中的「答复」，或从「任务与成果」中的「待答问题」返回对应会话。另发普通消息无法解除该问题的阻塞。
 4. 同一团队内切换会话会保留当前页面的未发草稿。切换团队、重新加载网页或退出登录会清空草稿。第一题结束后可继续布置第二题，沿用既有协作记录。三组角色及题目见[官方样例](<test samples/README.md>)。
 
@@ -106,11 +106,11 @@ $team.members | Select-Object role_id, name
 
 ### 4. 查看交付物
 
-在「任务与成果」处理待审批推送、请求送审当前稿，或在「任务交付」展开有权读取的任务，即可查看当前与历史提交、验证证据和审查决定。目标完成后，「目标与最终成果」实时显示可下载的最终版本。
+在「任务与成果」处理待审批推送。团队自行提交和审核，需要提前送审时可在「团队送审进度」展开「提前送审当前稿」。在「任务交付」展开有权读取的任务，即可查看当前与历史提交、验证证据和审查决定。目标完成后，「目标与最终成果」实时显示可下载的最终版本。
 
 请求团队提前展示草稿时，成员可以把已发布的具体版本共享给操作者。「目标与最终成果」会立刻显示「候选预览（未验收）」和下载链接，供正式送审前查看。
 
-课程模型临时故障会有限重试。对于重试耗尽或达到步数上限的回合，本机操作者可通过 API 的 `POST /v1/sessions/{session_id}/turns/{turn_id}/retry` 续跑。
+遇到暂时的模型故障，工作台会保存进度并安排有限重试。可展开「运行记录」查看谁正在执行、等待什么、是否安排了恢复。答复问题和批准或拒绝外部操作后，平台会继续调度。任务结束后可展开「历史运行记录」，最终版本和可核实的验证范围以交付卡为准。
 
 检索支持上游状态和受控原文读取，具体接入条件见[本地环境配置指南](docs/environment-setup.md)。
 
@@ -122,6 +122,7 @@ $team.members | Select-Object role_id, name
 .\.venv\Scripts\python.exe -m pytest -q tests/test_team_editor.py tests/test_observation.py tests/test_collaboration.py
 node tests/test_goal_workbench.js
 node tests/test_delivery_workbench.js
+node tests/test_harness_workbench.js
 ```
 
 浏览器检查需要本机 Chrome 和 Node.js。测试脚本在 `.tmp` 建立临时数据库，启动独立的回环服务，用模拟模型和工作区执行真实消息调度。以下可选命令把浏览器依赖装在 `.tmp`。
