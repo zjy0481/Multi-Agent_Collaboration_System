@@ -537,7 +537,10 @@ class WorkspaceService:
             return {"path": args.path, "content": content.decode("utf-8"), "sha256": hashlib.sha256(content).hexdigest()}
         if name in {"create_file", "update_file"}:
             mode = "create" if name == "create_file" else "update"
-            await self._container_call(actor, name, self.sandbox.write_bytes, workspace, args.path, args.content.encode("utf-8"), mode=mode)
+            changed = await self._container_call(actor, name, self.sandbox.write_bytes, workspace, args.path,
+                                                 args.content.encode("utf-8"), mode=mode)
+            if mode == "update" and type(changed) is bool:
+                return {"path": args.path, "changed": changed}
             return {"path": args.path}
         if name == "apply_patch":
             return await self._container_call(actor, name, self.sandbox.apply_patch, workspace, args.path,

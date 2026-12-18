@@ -41,6 +41,15 @@ def call(workspace, name, **args):
     return asyncio.run(service.execute(identity, name, json.dumps(args)))
 
 
+def test_full_update_reports_actual_byte_changes(workspace):
+    sandbox, role, _, _ = workspace
+    sandbox.write_bytes(role, "app.txt", b"same", mode="create")
+    for text, changed in [("same", False), ("diff", True), ("different length", True), ("", True), ("", False)]:
+        result = call(workspace, "update_file", path="app.txt", content=text)
+        assert result == {"ok": True, "result": {"path": "app.txt", "changed": changed}}
+    assert sandbox.read_bytes(role, "app.txt") == b""
+
+
 def test_patch_exact_match_and_guarded_append(workspace):
     sandbox, role, _, _ = workspace
     sandbox.write_bytes(role, "app.txt", b"alpha\nbeta\n", mode="create")

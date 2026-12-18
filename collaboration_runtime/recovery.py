@@ -530,6 +530,14 @@ class Recovery:
                                        (goal['id'], goal['id'])).fetchone()
         return False
 
+    def context_blocked(self, turn_id):
+        return self.db.execute("""SELECT 1 FROM execution_checkpoints c JOIN events e ON e.turn_id=c.turn_id
+                WHERE c.turn_id=? AND c.phase='model' AND e.type='model.failed'
+                AND json_extract(e.payload,'$.generation')=c.generation
+                AND json_extract(e.payload,'$.context_overflow')=1
+                AND NOT EXISTS (SELECT 1 FROM execution_receipts WHERE turn_id=c.turn_id AND state='started')""",
+                (turn_id,)).fetchone() is not None
+
     def finished(self, turn_id, status):
         if status in ('recoverable', 'waiting_environment'):
             return
@@ -595,13 +603,13 @@ class Recovery:
             try:
                 kind = self._failure(work, checkpoint)
             except RetryRejected:
-                kind = None
+                kind = 'context_overflow' if self.context_blocked(turn_id) else None
         attempts = prior['attempts'] if prior else 0
         reasons = {'model.failed': 'transient', 'review.incomplete': 'incomplete', 'work.unfinished': 'unfinished'}
         if attempts >= 2 or kind not in reasons or (replan and kind == 'work.unfinished'):
             if replan:
                 self.handoffs.fail(turn_id, self.handoffs.origin(payload))
-            elif (kind in (*reasons, 'model.step_limit')
+            elif (kind in (*reasons, 'model.step_limit', 'context_overflow')
                   or work['error'] in ('No new evidence after refocusing', PLAN_LIMIT_ERROR)):
                 if not self.handoffs.issue(work, payload, kind or 'stalled'):
                     self.handoffs.fail(turn_id)

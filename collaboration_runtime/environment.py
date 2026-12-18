@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 TOOLS = frozenset({"read_file", "create_file", "update_file", "apply_patch", "delete_file",
                    "run_command", "run_validation", "verify_package", "publish_artifact"})
 ACTIONS = {
+    "model_context": "任务所需信息超出了模型容量。请核对 llm.toml 的窗口设置，或选择容量更大的模型并重启工作台。",
     "docker": "暂时连不上 Docker。请启动 Docker Desktop，确认容器引擎可以运行。",
     "docker_cli": "工作台未能调用 Docker。请检查 Docker 是否安装并可在本机运行。",
     "sandbox_image": "沙箱镜像不可用。请在本机检查并准备工作台配置的沙箱镜像。",
@@ -87,11 +88,52 @@ class EnvironmentWaits:
         self.runtime._write_finish(turn.id, "waiting_environment")
         self.runtime.recovery._set(turn.id, "waiting_environment", "checking_environment", next_at=now + 3)
 
+    def _context_settings(self):
+        identity = getattr(self.runtime.model, "identity", {})
+        return {"mode": identity.get("mode"), "model": identity.get("model"),
+                "input_limit_tokens": self.runtime.context_policy.limit}
+
+    def hold_context(self, turn_id):
+        """Only a failed, fully committed decision may wait for a larger route."""
+        recovery = self.runtime.recovery
+        if not recovery.context_blocked(turn_id) or self.db.execute(
+                "SELECT 1 FROM environment_waits WHERE turn_id=? AND dependency='model_context'", (turn_id,)).fetchone():
+            return False
+        work = recovery.scheduled(turn_id)
+        checkpoint = self.runtime.journal.checkpoint(turn_id)
+        if (not work or work["delivery_status"] != "failed" or
+                not recovery.current(work, json.loads(checkpoint["history"][0]["content"]))):
+            return False
+        now = time.time()
+        self.db.execute("INSERT INTO environment_waits VALUES (?,?,?,'model_context',0,?,?,?,NULL,NULL)",
+                        (turn_id, checkpoint["generation"], work["team_id"], now, now + WAIT_LIMIT, now))
+        self.db.execute("UPDATE turns SET status='waiting_environment' WHERE id=?", (turn_id,))
+        self.db.execute("""UPDATE message_deliveries SET status='waiting_environment'
+            WHERE event_id=? AND session_id=? AND purpose=?""", (work["event_id"], work["role"], work["purpose"]))
+        self.runtime._event(turn_id, "model.context_wait", **self._context_settings())
+        self.runtime._event(turn_id, "environment.requested", dependency="model_context", occurred_at=iso(now))
+        self.runtime._event(turn_id, "turn.waiting_environment")
+        recovery._set(turn_id, "waiting_environment", "waiting_environment", next_at=now + RECHECK)
+        return True
+
+    def _context_problem(self, turn_id):
+        previous = self.db.execute("""SELECT payload FROM events WHERE turn_id=? AND type='model.context_wait'
+                                      ORDER BY seq DESC LIMIT 1""", (turn_id,)).fetchone()
+        if previous:
+            previous = json.loads(previous[0])
+            current = self._context_settings()
+            if (current["input_limit_tokens"] > previous["input_limit_tokens"]
+                    or any(current[k] != previous[k] for k in ("mode", "model"))):
+                return None
+        return "model_context"
+
     def requests(self, team_id):
         return [
             {"dependency": r["dependency"], "action": ACTIONS[r["dependency"]],
              "affected": r["affected"], "next_check_at": iso(r["due"]), "expires_at": iso(r["expires"]),
-             "condition": "系统会定期复检，环境可用后自动继续，其他工作照常进行。"}
+             "condition": ("检测到可用输入容量增加或模型切换后，系统会从原进度自动继续。"
+                           if r["dependency"] == "model_context" else
+                           "系统会定期复检，环境可用后自动继续，其他工作照常进行。")}
             for r in self.db.execute("""SELECT e.dependency,COUNT(*) AS affected,
                 MIN(r.next_at) AS due,MIN(e.deadline) AS expires FROM environment_waits e
                 JOIN work_recovery r USING(turn_id,generation)
@@ -121,7 +163,9 @@ class EnvironmentWaits:
                             WHERE event_id=? AND session_id=? AND purpose=?""",
                             (work["event_id"], work["role"], work["purpose"]))
             if expired:
-                recovery.handoffs.fail(turn_id)
+                replan = payload.get("work_purpose", work["purpose"]) == "task.replan"
+                origin = recovery.handoffs.origin(payload) if replan else None
+                recovery.handoffs.fail(turn_id, origin, allow_context_wait=False)
             else:
                 recovery._set(turn_id, "finished", "superseded")
             return
@@ -149,6 +193,11 @@ class EnvironmentWaits:
             (time.time(),)).fetchall()
         checks = {}
         for row in rows:
+            if row["dependency"] == "model_context":
+                with self.db:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    self._resolve(row, self._context_problem(row["turn_id"]))
+                continue
             browser = bool(row["browser"])
             if browser not in checks:
                 checks[browser] = await self._probe(browser, force=True)

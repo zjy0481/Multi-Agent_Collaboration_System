@@ -86,6 +86,9 @@ try:
         with os.fdopen(fd, 'rb') as source:
             original_stat = os.fstat(source.fileno())
             if not stat.S_ISREG(original_stat.st_mode): raise ValueError('not a regular file')
+            if action == 'update' and original_stat.st_size == len(data) and source.read(len(data) + 1) == data:
+                print('unchanged')
+                sys.exit(0)
             if action == 'patch':
                 original = source.read(1048577)
                 if len(original) > 1048576: sys.exit(45)
@@ -138,6 +141,7 @@ try:
             os.replace(temp, target, src_dir_fd=directory, dst_dir_fd=directory)
         temp = None
         if action == 'patch': print(json.dumps(receipt))
+        if action == 'update': print('changed')
 finally:
     if temp is not None:
         try: os.unlink(temp, dir_fd=directory)
@@ -688,7 +692,8 @@ class DockerSandbox:
             raise SandboxError(f"workspace {description} timed out")
         return result
 
-    def write_bytes(self, workspace_id: str, path: str, content: bytes, *, mode: str) -> None:
+    def write_bytes(self, workspace_id: str, path: str, content: bytes, *, mode: str) -> bool:
+        """Compare and update under the same workspace lock. Return whether the bytes changed."""
         if not isinstance(content, bytes) or len(content) > self.MAX_FILE:
             raise SandboxError("content must be bytes at most 1 MiB")
         if mode not in ("create", "update"):
@@ -703,6 +708,12 @@ class DockerSandbox:
             if mode == "update" and result["exit_code"] == 42:
                 raise SandboxError("workspace file not found")
             raise SandboxError("cannot write workspace file")
+        if mode == "create":
+            return True
+        outcome = result["stdout"].strip()
+        if outcome not in ("changed", "unchanged"):
+            raise SandboxError("invalid workspace update receipt")
+        return outcome == "changed"
 
     def apply_patch(self, workspace_id: str, path: str, *, operation: str, old_text: str | None,
                     new_text: str, expected_sha256: str | None) -> dict:

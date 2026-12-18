@@ -8,7 +8,9 @@ from .collaboration import READABLE_MESSAGE
 from .local_auth import OPERATOR_ID
 
 
-INPUT_FIELDS = ("message_chars", "tool_chars", "tools", "available_tools", "max_calls")
+INPUT_FIELDS = ("message_chars", "tool_chars", "tools", "available_tools", "max_calls",
+                "estimated_input_tokens", "tool_tokens")
+WINDOW_FIELDS = ("context_window_tokens", "output_reserve_tokens", "input_limit_tokens")
 USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens")
 VALIDATION_TOOLS = {"run_validation", "verify_package"}
 
@@ -43,7 +45,8 @@ def _usage(data):
 
 
 def _context_adjustment(payload):
-    item = _measurements(payload, ("step", "chars", "before_chars", "after_chars", "tool_chars", "budget_chars"))
+    item = _measurements(payload, ("step", "generation", "chars", "before_chars", "after_chars", "tool_chars",
+                                   "budget_chars", "before_tokens", "after_tokens"))
     if "before_chars" in item and "after_chars" in item:
         item["reduced"] = item["after_chars"] < item["before_chars"]
     elif type(payload.get("reduced")) is bool:
@@ -52,8 +55,12 @@ def _context_adjustment(payload):
         item["fallback"] = payload["fallback"]
     if payload.get("fallback_reason") == "half_budget_unavailable":
         item["fallback_reason"] = payload["fallback_reason"]
-    if payload.get("reason") in ("consecutive_failures", "context_limit", "retained_window"):
+    if payload.get("reason") in ("consecutive_failures", "context_limit", "retained_window", "provider_overflow"):
         item["reason"] = payload["reason"]
+    if payload.get("strategy") in ("prune", "archive", "checkpoint", "history", "refocus"):
+        item["strategy"] = payload["strategy"]
+    if payload.get("summary") in ("used", "discarded", "unavailable"):
+        item["summary"] = payload["summary"]
     return item
 
 
@@ -82,7 +89,8 @@ class _HarnessMetrics:
             if task_id in self.accepted:
                 stats = self.by_task.setdefault(task_id, Counter())
                 if event == "model.timing":
-                    stats["model_decisions"] += 1
+                    if data.get("profile") != "compaction":
+                        stats["model_decisions"] += 1
                 else:
                     stats["model_attempts"] += 1
                     if tokens is not None:
@@ -318,7 +326,7 @@ def project_latency(collaboration, team, actor, assignment, goal, ended_at, acce
     """, {"messages": json.dumps(message_ids), "team": team_id, "actor": actor.id,
           "operator": actor.is_operator, "session": actor.session_id,
           "terminal_event": terminal_event_id}).fetchall()
-    queues, models, tools, attempts, inputs, adjustments = [], [], [], [], [], []
+    queues, models, summaries, tools, attempts, inputs, adjustments = [], [], [], [], [], [], []
     visible_attempts = set()
     metrics = _HarnessMetrics(accepted_tasks)
     members = {member["session_id"]: member["member_id"] for member in team["members"]}
@@ -386,7 +394,12 @@ def project_latency(collaboration, team, actor, assignment, goal, ended_at, acce
                 continue
             metrics.record(row, event["type"], payload, when)
             if event["type"] == "model.input":
-                inputs.append({**base, **_measurements(payload, ("step", "generation", *INPUT_FIELDS))})
+                measured = _measurements(payload, ("step", "generation", *INPUT_FIELDS, *WINDOW_FIELDS))
+                if type(payload.get("calibrated")) is bool:
+                    measured["calibrated"] = payload["calibrated"]
+                if payload.get("profile") == "compaction":
+                    measured["profile"] = "compaction"
+                inputs.append({**base, **measured})
                 continue
             if event["type"] in ("model.context_compacted", "model.context_retained"):
                 adjustments.append({**base, **_context_adjustment(payload)})
@@ -414,10 +427,13 @@ def project_latency(collaboration, team, actor, assignment, goal, ended_at, acce
                 if item["name"] in VALIDATION_TOOLS and payload.get("validation_mode") in ("probe", "test"):
                     item["validation_mode"] = payload["validation_mode"]
                 tools.append(item)
+            elif payload.get("profile") == "compaction":
+                summaries.append(item)
             else:
                 models.append(item)
         metrics.end_turn_projection(row["turn_id"], cutoff)
     harness = metrics.summary(models, attempts, tools, inputs, adjustments)
+    harness["summary_requests"] = len(summaries)
     harness.update(message_metrics, replan_requests=len(replan_ids), authorization_requests=authorization_requests,
                    authorization_result_notices=authorization_results)
     admin = {}
@@ -426,11 +442,14 @@ def project_latency(collaboration, team, actor, assignment, goal, ended_at, acce
         admin["team_usage"] = _team_usage(db, team_id, visible_attempts, through=through, frozen=bool(end))
     return {**admin, "scope": "visible_deliveries", "queue": queues, "model_decisions": models, "tools": tools,
             "attempts": attempts, "model_inputs": inputs, "context_adjustments": adjustments,
-            "harness": harness, "model_seconds": _sum_observed(models, "seconds"),
+            "harness": harness, "model_seconds": _sum_observed(models + summaries, "seconds"),
+            "summary_requests": summaries,
             "tool_seconds": _sum_observed(tools, "seconds"),
             "note": ("Model and tool durations are summed across visible roles; concurrent intervals overlap. "
                      "Queue is message creation to first execution; recovery waits are not included. "
-                     "Input sizes are pre-request serialized character counts per decision, including separate tool definitions. "
+                     "Input token estimates include tool definitions. Character counts list tools separately. "
+                     "Summaries are separate from decisions and included in model time, inputs and usage. "
+                     "These are per-request estimates, not cumulative window usage. "
                      "Request wait includes the non-streaming response transfer; response handling measures local processing. "
                      "Usage totals include reported values only; accepted-task usage is attributed once per visible formal attempt. "
                      "Environment waits sum observed intervals, ending open intervals at a frozen boundary when available. "

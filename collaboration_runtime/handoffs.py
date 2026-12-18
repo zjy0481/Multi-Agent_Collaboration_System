@@ -176,9 +176,16 @@ class Handoffs:
                 return True
         return False
 
-    def fail(self, turn_id, row=None):
+    def fail(self, turn_id, row=None, *, allow_context_wait=True):
+        # Keep the origin pending while the Lead's own decision is blocked.
+        # Marking it failed first would invalidate the Lead's checkpoint.
+        if allow_context_wait and self.recovery.runtime.environment.hold_context(turn_id):
+            return
         if row and row["outcome"] == "pending":
             self.db.execute("UPDATE work_handoffs SET outcome='failed' WHERE notice_id=?", (row["notice_id"],))
+            if allow_context_wait and self.recovery.runtime.environment.hold_context(row["turn_id"]):
+                self.recovery._set(turn_id, "finished", "superseded")
+                return
             self.recovery._set(row["turn_id"], "blocked", "exhausted")
         self.recovery._set(turn_id, "blocked", "exhausted")
 

@@ -43,9 +43,13 @@ def test_model_input_context_and_attempt_stages_respect_acl_and_terminal(tmp_pat
                 def event(turn_id, kind, **data):
                     queue.runtime._event(turn_id, kind, occurred_at=now, **data)
                 event(clear, "model.input", step=1, generation=0, message_chars=150, tool_chars=30,
+                      estimated_input_tokens=64, context_window_tokens=1_000_000, output_reserve_tokens=65536,
+                      tool_tokens=12, input_limit_tokens=860000, calibrated=True,
                       tools=3, available_tools=8, max_calls=4, text="PRIVATE-PROMPT")
                 event(clear, "model.input", step=2, message_chars=80, tool_chars=None, tools=1)
                 event(clear, "model.context_compacted", before_chars=150, after_chars=80,
+                      before_tokens=64, after_tokens=38, reason="provider_overflow", strategy="checkpoint",
+                      summary="PRIVATE-PROMPT",
                       reduced=True, fallback=False, step=2)
                 event(clear, "model.context_retained", before_chars=80, after_chars=90,
                       reduced=False, fallback=True, fallback_reason="half_budget_unavailable")
@@ -55,7 +59,7 @@ def test_model_input_context_and_attempt_stages_respect_acl_and_terminal(tmp_pat
                 event(clear, "model.attempt", outcome="timeout", duration_ms=200, request_wait_ms=200,
                       response_handling_ms=None, usage={"total_tokens": None})
                 event(clear, "model.attempt", outcome="success", usage={})  # Legacy missing measurements.
-                event(hidden, "model.input", message_chars=999, tool_chars=222, tools=9)
+                event(hidden, "model.input", message_chars=999, tool_chars=222, tools=9, estimated_input_tokens=999)
                 event(hidden, "model.attempt", outcome="success", request_wait_ms=999,
                       usage={"total_tokens": 41})
                 return clear, now
@@ -65,6 +69,15 @@ def test_model_input_context_and_attempt_stages_respect_acl_and_terminal(tmp_pat
         assert [row["message_chars"] for row in viewed.get("model_inputs", [])] == [150, 80]
         assert viewed["model_inputs"][0]["tool_chars"] == 30
         assert viewed["model_inputs"][0]["available_tools"] == 8
+        first = viewed["model_inputs"][0]
+        assert first["estimated_input_tokens"] == 64 and first["tool_tokens"] == 12 and first["calibrated"] is True
+        assert first["input_limit_tokens"] == 860000 and first["output_reserve_tokens"] == 65536
+        assert first["context_window_tokens"] == 1_000_000
+        assert "estimated_input_tokens" not in viewed["model_inputs"][1]
+        adjustment = viewed["context_adjustments"][0]
+        assert adjustment["before_tokens"] == 64 and adjustment["after_tokens"] == 38
+        assert adjustment["reason"] == "provider_overflow" and adjustment["strategy"] == "checkpoint"
+        assert "summary" not in adjustment
         assert viewed["model_inputs"][1].get("tool_chars") is None
         assert "PRIVATE-PROMPT" not in json.dumps(viewed)
         assert viewed["attempts"][0]["request_wait_ms"] == 100
@@ -72,6 +85,7 @@ def test_model_input_context_and_attempt_stages_respect_acl_and_terminal(tmp_pat
         assert viewed["attempts"][1].get("response_handling_ms") is None
         assert viewed["attempts"][2].get("request_wait_ms") is None
         metrics = viewed["harness"]
+        assert metrics["model_input_sizes"]["estimated_input_tokens"] == {"observations": 1, "total": 64, "max": 64}
         assert metrics["model_input_sizes"]["message_chars"] == {"observations": 2, "total": 230, "max": 150}
         assert metrics["model_input_sizes"]["tool_chars"] == {"observations": 1, "total": 30, "max": 30}
         assert metrics["request_wait_seconds"] == 0.3 and metrics["request_wait_attempts"] == 2

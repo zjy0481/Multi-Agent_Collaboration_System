@@ -187,8 +187,9 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
         state = Path(state_dir or os.environ.get("COLLABORATION_STATE_DIR", ".tmp/runtime"))
         config = read_llm_config()
         runtime_config = config.get("runtime", {})
-        if not isinstance(runtime_config, dict) or runtime_config.keys() - {"max_steps"}:
-            raise ValueError("llm.toml [runtime] supports only max_steps")
+        if not isinstance(runtime_config, dict) or runtime_config.keys() - {
+                "max_steps", "context_window_tokens", "output_reserve_tokens"}:
+            raise ValueError("llm.toml [runtime] supports max_steps, context_window_tokens and output_reserve_tokens")
         max_steps = runtime_config.get("max_steps", DEFAULT_MAX_STEPS)
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("llm.toml runtime.max_steps must be a positive integer")
@@ -204,7 +205,7 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
                 state / "sandbox", image=os.environ.get("COLLABORATION_SANDBOX_IMAGE", "collaboration-sandbox:local"),
                 browser_image=os.environ.get("COLLABORATION_BROWSER_IMAGE"),
             )
-            runtime = Runtime(selected_model, selected_sandbox, state / "runtime.sqlite3", max_steps=max_steps)
+            runtime = Runtime(selected_model, selected_sandbox, state / "runtime.sqlite3", **runtime_config)
             teams = TeamService(runtime.db, selected_model, selected_sandbox, bootstrap)
             actual_operator_token = operator_token if operator_token is not None else operator_credential(state)
             if (configured_host_token is not None

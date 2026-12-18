@@ -35,13 +35,39 @@
 | --- | ---: | ---: |
 | 短协调、提案和结案检查 | 45 秒 | 90 秒 |
 | 正式布置、规划、执行、审核、实质复核和重排 | 180 秒 | 240 秒 |
+| 辅助历史摘要 | 最多 30 秒 | 最多 30 秒 |
 | 其他未分档请求 | 60 秒 | 240 秒 |
 
 - 支持的 DeepSeek 工作请求使用 `max`。OpenCode 的 DeepSeek Flash 在短协调时关闭思考。普通聊天最多 4 步。显式配置 `COURSE_API_TIMEOUT` 或 `COURSE_MODEL_DECISION_TIMEOUT` 会覆盖对应默认值。未分档且只设置 HTTP 等待时，总预算默认取 240 秒和 HTTP 等待中的较大值。已设置目标截止时间时会收紧决策预算，为后续审查和收尾预留时间。
-- 一次决策最多尝试 3 个 HTTP 请求。分档请求出现读超时后交给调度器处理。限流或服务繁忙时，平台读取有效的 `Retry-After`，最长采用 1 小时。连续错误会临时减少新并发。HTTP 402 会暂停模型调度，不会切换供应商。
+- 同一输入遇到暂时故障最多尝试 3 个 HTTP 请求。分档请求出现读超时后交给调度器处理。限流或服务繁忙时，平台读取有效的 `Retry-After`，最长采用 1 小时。连续错误会临时减少新并发。HTTP 402 会暂停模型调度，不会切换供应商。
 - 同一步连续两次暂时失败后，下一次决策优先使用一半上下文预算，只处理一个未完成的检查或小改动。必须保留的用户补充和最新工具回执放不下时，恢复正常预算。已执行的工具不会因压缩而重放。
 - `llm.toml` 的 `runtime.max_steps` 控制检查点窗口，默认 20。执行最多取 4 个窗口与 80 步中的较小值，审核取 3 个窗口与 60 步中的较小值，协调取 4 个窗口与 20 步中的较小值。剩 4 步时提醒收尾。新验证、提交、审核和有依据的变更才能推动正常续接。查询列表、重复读取、重复失败和与改动无关的命令不算新进展。
 - [Git 审批](../collaboration_runtime/git_approvals.py)在决定和实际执行前复核任务身份、阶段、修订、依赖版本和授权对象。旧的待批任务如果缺少可核实的范围信息，需要重新申请。推送结果不明时后台只读核对目标 ref 和 SHA，间隔逐步增至 60 秒，不会自动重推。
+
+### 模型上下文和压缩
+
+[预算计算](../collaboration_runtime/context_budget.py)按单次模型请求估算。消息包含系统指令、任务、历史和保留的推理字段，工具定义单独计入总量。估算以 UTF-8 字节数和消息开销为起点，在同一执行回合内用供应商返回的 `prompt_tokens` 校准。新执行代次重新估算。每次发送都会带上部分历史，因此累计用量不能当作当前窗口占用。
+
+| 配置项 | 含义 | 默认策略 |
+| --- | --- | --- |
+| `runtime.context_window_tokens` | 当前模型的总窗口 | 已识别的 DeepSeek V4 路由按 1,000,000 估算，其他模型按 65,536 保守估算 |
+| `runtime.output_reserve_tokens` | 为输出和推理留出的空间 | 百万窗口的已识别路由预留 393,216，其他情况预留窗口的四分之一，最多 65,536 |
+
+两个配置都可省略。已识别的路由包括 DeepSeek 的 `deepseek-flash` 和 OpenCode Go 的 `deepseek-v4.1-flash`。代理可能另有限制，请按实际路由能力填写正整数。切换模型时检查自定义值。修改 `llm.toml` 后重启单进程工作台。输出预留用于输入检查，工作请求保持原推理档位。安全余量为窗口的十六分之一，最多 65,536。扣除输出预留和安全余量后必须还容得下输入。
+
+[压缩流程](../collaboration_runtime/compaction.py)借鉴 DeepSeek 官方 [compaction-basic](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/compaction/compaction-basic/README.md) 和 [tool-result-pruner](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/compaction/compaction-tool-result-pruner/README.md) 的策略，在本项目用 Python 实现，无需安装额外客户端。模型规格和推理字段规则见 [DeepSeek 模型说明](https://api-docs.deepseek.com/quick_start/pricing/) 和 [思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。
+
+1. 日常消息以 96,000 字符为成本目标，允许当前指令和最新决策超过该目标。接近模型窗口的 80% 或可用输入上限时也会整理上下文，取两者较小值。先合并重复读取，再裁剪过长的日志和文件正文。保留工具调用与回执的配对、重要验证结果和最近的完整交互。
+2. 当前回合按整组归档已完成的旧操作，保留调用编号、消息去向、文件路径、产物版本、问题和审批编号、失败原因及验证结果。格式错误的参数只有在工具已明确拒绝时才能归档。当前任务和用户补充保留原文。必要时可省去审核辅助包，保留审核对象和固定版本。完整记录留在 SQLite，授权和验收仍由平台核对。
+3. 从旧回合末尾开始，按整轮保留近期历史。移出的历史适合摘要时，每个执行代次最多向当前模型额外请求一次，关闭工具，限制 30 秒和最多 2,048 个输出 token。摘要只作参考。过长、夹带工具调用或请求失败时，继续使用结构化状态。供应商暂停和任务取消仍然生效。
+4. 供应商明确拒绝超长输入时，按检查点重建。只有输入估算确实变小时才重发一次模型请求。正式执行或审核仍受阻时，Lead 可以缩小工作范围或修订任务。Lead 自己超窗时保留待处理的交接，等待配置修复。
+5. 一般恢复手段用尽后，工作台会提示核对模型容量。每个回合最多进入一次此类环境等待，最长 30 分钟。增加可用容量或切换模型并重启后，工作台复查任务资格，通过后自动继续。超时或任务过期则停止等待。
+
+重建请求不会执行任何工具。模型在同一回合中换了调用编号又提出已归档的相同写入或成功命令时，平台比对原始回执和参数，跳过重复操作并明确告知模型。跳过的命令不会生成新的验收证据。用户补充要求后重新判断，重新读取文件后允许有意恢复旧内容，实际修改文件后可再次运行相同命令。沙箱会在同一目录锁内比对更新前后的字节。原样写回、未改变内容的补丁、更换计时开关或调整相同挂载版本的顺序，均不会解除重复命令保护。
+
+评测报告的 `latency.model_inputs` 提供单次请求的 `estimated_input_tokens`、`tool_tokens`、`context_window_tokens`、`input_limit_tokens`、`output_reserve_tokens` 和 `calibrated`。工具用量已包含在总估算中。`latency.context_adjustments` 提供前后估算、处理方式和摘要采用情况，不包含摘要原文。实际计费用量以供应商返回的 `usage` 为准。
+
+`latency.model_decisions` 记录正式决策请求，包括缩小后重发的请求。`latency.summary_requests` 单列辅助摘要，输入观测用 `profile=compaction` 标记。总模型耗时、HTTP 尝试次数和供应商报告的用量包含这两类请求。
 
 ## 交付工具链
 
@@ -92,6 +118,7 @@ $env:RUN_LIVE_DELEGATION_TESTS = '0'
 $env:RUN_LIVE_FORK_TESTS = '0'
 $env:RUN_LIVE_SEARCH_TESTS = '0'
 $env:RUN_LIVE_COURSE_SEARCH_TESTS = '0'
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider --basetemp (Join-Path $run 'context') tests/test_compaction.py tests/test_context_management.py tests/test_context_window.py
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider --basetemp (Join-Path $run 'tests') tests/test_harness_pipeline.py tests/test_harness_wait_continuation.py tests/test_progress_budget.py tests/test_harness_queue.py
 node tests/test_harness_workbench.js
 ```

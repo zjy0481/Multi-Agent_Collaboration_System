@@ -37,6 +37,33 @@ class ModelError(Exception):
     """A model configuration, transport, or response error without secrets."""
 
 
+class ContextOverflow(ModelError):
+    """The request cannot fit the model's input window."""
+
+
+def _context_rejected(response):
+    """A generic 400/413/422 alone does not establish token overflow."""
+    if response.status_code not in (400, 413, 422):
+        return False
+    try:
+        data = response.json()
+    except ValueError:
+        data = response.text[:2048]
+    error = data.get("error", data) if isinstance(data, dict) else data
+    if isinstance(error, dict):
+        for key in ("code", "type"):
+            if str(error.get(key)).lower() in ("context_length_exceeded", "context_window_exceeded",
+                                               "context_window_overflow", "prompt_too_long"):
+                return True
+        error = error.get("message")
+    if not isinstance(error, str):
+        return False
+    message = error[:2048].lower()
+    return ("maximum context length" in message and "token" in message
+            or "context window exceeded" in message or "context length exceeded" in message
+            or "exceeds the context window" in message or "prompt is too long" in message)
+
+
 class ModelUnavailable(ModelError):
     """A transient provider failure after the retry limit or decision deadline."""
 
@@ -136,6 +163,8 @@ def _provider_config(config: dict) -> tuple[str, dict]:
 
 
 class ChatCompletionsModel:
+    supports_compaction = True
+
     def __init__(self, base_url: str, model: str, api_key: str, *, mode: str, timeout: float | None = None, decision_timeout: float | None = None):
         self._label = PROVIDER_LABELS[mode]
         self._url = _endpoint(base_url)
@@ -177,18 +206,24 @@ class ChatCompletionsModel:
     async def _complete(self, messages: list[dict], tools: list[dict], *, headers=None) -> dict:
         context = model_request_context.get()
         profile = context.get("profile")
-        profiled = profile in ("coordination", "work")
+        summarizing = profile == "compaction"
+        profiled = profile in ("coordination", "work", "compaction")
         request_timeout = self._request_timeout if self._explicit_timeout or not profiled else (45 if profile == "coordination" else 180)
         decision_timeout = self._decision_timeout if self._explicit_decision_timeout or not profiled else (90 if profile == "coordination" else 240)
+        if summarizing:
+            request_timeout = min(30, request_timeout)
+            decision_timeout = min(30, decision_timeout)
         budget = context.get("decision_budget")
         if budget is not None:
             decision_timeout = min(decision_timeout, budget)
             request_timeout = min(request_timeout, decision_timeout)
         payload = {"model": self._model, "messages": messages}
+        if summarizing:
+            payload["max_tokens"] = min(2048, context.get("output_reserve_tokens", 2048))
         if tools:
             payload["tools"] = tools
         if self._mode == "opencode" and self._model == OPENCODE_DEEPSEEK_FLASH_MODEL:
-            if profile == "coordination":
+            if profile == "coordination" or summarizing:
                 payload["thinking"] = {"type": "disabled"}
             else:
                 payload["thinking"] = {"type": "enabled"}
@@ -237,6 +272,8 @@ class ChatCompletionsModel:
                         pass
                     break
                 error = f"{self._label} returned HTTP {response.status_code}"
+                if _context_rejected(response):
+                    raise ContextOverflow(f"{self._label} rejected the request as exceeding its context window")
                 if response.status_code == 402:
                     self.paused_reason = "Course model paused after provider HTTP 402"
                     raise ModelPaused(self.paused_reason)
@@ -284,7 +321,7 @@ class ChatCompletionsModel:
                         callback(dict(record, usage=dict(usage)))
                     except Exception:
                         logger.warning("Course model attempt recorder failed")
-            if not retryable or attempt == 2 or status == "decision_timeout":
+            if summarizing or not retryable or attempt == 2 or status == "decision_timeout":
                 raise (ModelUnavailable(error) if retryable or status == "timeout" else ModelError(error)) from None
             delay = max(0.5 * (2 ** attempt), provider_wait or 0)
             if deadline - time.monotonic() <= delay:
