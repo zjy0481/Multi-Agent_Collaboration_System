@@ -18,11 +18,40 @@ def _exchanges(messages):
     return groups
 
 
+def collapse_repeated_reads(messages):
+    """Keep the latest exact authorized body, without altering the durable receipts."""
+    result = list(messages)
+    reads, seen = set(), {}
+    for i, message in enumerate(messages):
+        if message.get("role") != "tool":
+            reads = {call["id"] for call in message.get("tool_calls") or []
+                     if call.get("function", {}).get("name") == "read_artifact"}
+            continue
+        if message.get("tool_call_id") not in reads or len(message["content"]) <= 600:
+            continue
+        try:
+            receipt = json.loads(message["content"])
+            item = receipt["result"]
+            if not receipt.get("ok") or not isinstance(item["content"], str):
+                continue
+            key = (item["version_id"], json.dumps(item.get("text_range"), sort_keys=True), item["content"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if key in seen:
+            old = seen[key]
+            short = {"version_id": key[0], "text_range": item.get("text_range"),
+                     "hint": "Repeated body omitted. Consult the later read of this same version and range."}
+            result[old] = {**messages[old], "content": json.dumps({"ok": True, "result": short})}
+        seen[key] = i
+    return result
+
+
 def _compact_delivery(message, *, packet_budget=None):
     payload = json.loads(message["content"])
     keep = {key: payload[key]
             for key in ("message", "goal_id", "source_message", "fork_message", "next_goal_activation",
-                        "assignment_guidance", "platform_guidance", "proposal_action", "goal_close_ready")
+                        "assignment_guidance", "platform_guidance", "proposal_action", "goal_close_ready",
+                        "work_purpose", "acceptance_needed", "promoted_from", "prior_clarifications", "recheck")
             if key in payload}
     keep["delivery"] = {key: value for key, value in payload["delivery"].items()
                         if key in ("purpose", "event_id", "session_id", "message_id")}
@@ -90,6 +119,34 @@ def _compact_artifact_exchange(group):
     return compact if changed else None
 
 
+def _short_receipt(content):
+    """Keep structured verification facts ahead of noisy process output."""
+    if len(content) <= 1500:
+        return content
+    try:
+        result = json.loads(content)["result"]
+    except (TypeError, ValueError, KeyError):
+        result = None
+    if isinstance(result, dict) and result.get("verification_receipt_id"):
+        record = {k: result[k] for k in (
+            "verification_receipt_id", "passed", "execution_status", "exit_code", "timed_out",
+            "inputs_unchanged", "command_sha256", "package_verified", "mode"
+        ) if k in result}
+        assertions = result.get("assertions", {})
+        record["assertions"] = {k: assertions[k] for k in ("status", "total", "passed", "failed") if k in assertions}
+        checks = assertions.get("assertions", [])
+        record["failed_ids"] = [a["id"][:64] for a in checks if a.get("passed") is False][:4]
+        inputs = result.get("inputs", [])
+        record["inputs"] = [{"version_id": i["version_id"]} for i in inputs[:6]]
+        record["input_count"] = len(inputs)
+        if result.get("package"):
+            record["package_version_id"] = result["package"]["version_id"]
+        record["logs_omitted"] = True
+        return json.dumps({"ok": True, "result": record}, ensure_ascii=False)
+    return json.dumps({"excerpt": content[:1200], "omitted_chars": len(content) - 1200,
+                       "hint": "Full result retained in turn receipts; retrieve the object by ID."})
+
+
 def bounded_messages(system, history, current, budget, state):
     """History is expendable. Current input, tool pairs and later nudges stay in causal order."""
     full = [system, *history, *current]
@@ -131,10 +188,7 @@ def bounded_messages(system, history, current, budget, state):
             decision, *receipts = group
             compact = [decision]
             for receipt in receipts:
-                content = receipt["content"]
-                if len(content) > 1500:
-                    content = json.dumps({"excerpt": content[:1200], "omitted_chars": len(content) - 1200,
-                                          "hint": "Full result retained in turn receipts; retrieve the object by ID."})
+                content = _short_receipt(receipt['content'])
                 compact.append({**receipt, "content": content})
             if size(compact) > remaining:
                 # Preserve call IDs, names and pairing, replacing only oversized historical arguments.
@@ -161,3 +215,17 @@ def bounded_messages(system, history, current, budget, state):
         remaining -= cost
     return [system, *(m for group in reversed(prior) for m in group), *prefix[1:],
             *(m for i in sorted(recent) for m in recent[i])]
+
+
+def fit_delivery(system, history, current, budget, state, *, refocus, trimmed):
+    """Try a smaller input after consecutive failures, preserving mandatory messages."""
+    if refocus:
+        try:
+            return bounded_messages(system, history, current, budget // 2, state), budget // 2
+        except ModelError:
+            # A long human supplement or review may require the normal budget.
+            # A recovery optimization must not make a valid request unsendable.
+            full = [system, *history, *current]
+            if not trimmed and size(full) <= budget:
+                return full, budget
+    return bounded_messages(system, history, current, budget, state), budget

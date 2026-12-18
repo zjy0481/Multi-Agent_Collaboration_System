@@ -160,3 +160,36 @@ def test_artifact_group_is_omitted_atomically_if_excerpt_does_not_fit():
     assert decision not in messages
     assert [m.get("tool_call_id") for m in messages if m["role"] == "tool"] == ["latest"]
     assert size(messages) <= 1600
+
+
+def test_only_identical_older_artifact_bodies_are_collapsed_without_altering_the_audit():
+    from collaboration_runtime.context_window import collapse_repeated_reads
+    content = "exact content " * 250
+    batch = [{"role": "user", "content": "work"}]
+    for i, version in enumerate(("v1", "v2", "v1")):
+        batch.extend([tool("read_artifact", str(i), {"version_id": version}),
+                      {"role": "tool", "tool_call_id": str(i), "content": json.dumps(
+                          {"ok": True, "result": {"version_id": version, "content": content}})}])
+    reduced = collapse_repeated_reads(batch)
+    assert len(reduced) == len(batch) and content in batch[2]["content"]
+    assert content not in reduced[2]["content"] and "v1" in reduced[2]["content"]
+    assert reduced[4] == batch[4] and reduced[-1] == batch[-1]
+    assert [m.get("tool_call_id") for m in reduced] == [m.get("tool_call_id") for m in batch]
+
+
+def test_retry_budget_cannot_discard_required_steering_or_overflow_the_original_limit():
+    import pytest
+    from collaboration_runtime.context_window import fit_delivery
+    from collaboration_runtime.model import ModelError
+
+    system = {"role": "system", "content": "keep instructions"}
+    delivery = {"role": "user", "content": json.dumps({"delivery": {"purpose": "task.assigned"}})}
+    steering = {"role": "user", "content": "new requirement " * 60}
+    current = [delivery, steering]
+    state = {"history_compacted": True}
+    result, budget = fit_delivery(system, [], current, 1600, state, refocus=True, trimmed=False)
+    assert result == [system, delivery, steering] and budget == 1600
+    result, budget = fit_delivery(system, [], current, 1600, state, refocus=True, trimmed=True)
+    assert steering in result and json.loads(result[1]["content"]) == state and budget == 1600
+    with pytest.raises(ModelError):
+        fit_delivery(system, [], current, 750, state, refocus=True, trimmed=False)

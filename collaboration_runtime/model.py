@@ -18,6 +18,8 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import httpx
 from dotenv import dotenv_values
 
+from .backpressure import retry_after
+
 
 PROJECT_ENV = Path(__file__).resolve().parents[1] / ".env"
 COURSE_SETTINGS = ("COURSE_API_BASE_URL", "COURSE_API_MODEL", "COURSE_API_KEY")
@@ -134,13 +136,18 @@ def _provider_config(config: dict) -> tuple[str, dict]:
 
 
 class ChatCompletionsModel:
-    def __init__(self, base_url: str, model: str, api_key: str, *, mode: str, timeout: float = 60, decision_timeout: float | None = None):
+    def __init__(self, base_url: str, model: str, api_key: str, *, mode: str, timeout: float | None = None, decision_timeout: float | None = None):
         self._label = PROVIDER_LABELS[mode]
         self._url = _endpoint(base_url)
         if not isinstance(model, str) or not model.strip():
             raise ModelError(f"{self._label} model is required")
         if not isinstance(api_key, str) or not api_key.strip():
             raise ModelError(f"{self._label} key is required")
+        self._explicit_timeout = timeout is not None
+        self._explicit_decision_timeout = decision_timeout is not None
+        if timeout is None:
+            timeout = 60
+        self._request_timeout = timeout
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
             raise ModelError(f"{self._label} timeout must be a positive finite number")
         if decision_timeout is None:
@@ -168,28 +175,43 @@ class ChatCompletionsModel:
         return await self._complete(messages, tools)
 
     async def _complete(self, messages: list[dict], tools: list[dict], *, headers=None) -> dict:
+        context = model_request_context.get()
+        profile = context.get("profile")
+        profiled = profile in ("coordination", "work")
+        request_timeout = self._request_timeout if self._explicit_timeout or not profiled else (45 if profile == "coordination" else 180)
+        decision_timeout = self._decision_timeout if self._explicit_decision_timeout or not profiled else (90 if profile == "coordination" else 240)
+        budget = context.get("decision_budget")
+        if budget is not None:
+            decision_timeout = min(decision_timeout, budget)
+            request_timeout = min(request_timeout, decision_timeout)
         payload = {"model": self._model, "messages": messages}
         if tools:
             payload["tools"] = tools
         if self._mode == "opencode" and self._model == OPENCODE_DEEPSEEK_FLASH_MODEL:
-            payload["thinking"] = {"type": "enabled"}
-            payload["reasoning_effort"] = "max"
+            if profile == "coordination":
+                payload["thinking"] = {"type": "disabled"}
+            else:
+                payload["thinking"] = {"type": "enabled"}
+                payload["reasoning_effort"] = "max"
         elif self._mode == "deepseek" or (self._mode == "opencode" and self._model.startswith("deepseek-")):
             payload["thinking"] = {"type": "disabled"}
-        deadline = time.monotonic() + self._decision_timeout
+        deadline = time.monotonic() + decision_timeout
         for attempt in range(3):
             if self.paused_reason is not None:
                 raise ModelPaused(self.paused_reason)
             started = time.monotonic()
+            timestamp = time.time()
             status = "request_error"
             http_status = None
+            provider_wait = None
             usage = {}
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise asyncio.TimeoutError
+                request_options = {"timeout": httpx.Timeout(request_timeout)} if profiled or budget is not None else {}
                 response = await asyncio.wait_for(
-                    self._client.post(self._url, json=payload, headers=headers), timeout=remaining)
+                    self._client.post(self._url, json=payload, headers=headers, **request_options), timeout=remaining)
                 http_status = response.status_code
                 status = "http_error"
                 if 200 <= response.status_code < 300:
@@ -214,6 +236,11 @@ class ChatCompletionsModel:
                     self.paused_reason = "Course model paused after provider HTTP 402"
                     raise ModelPaused(self.paused_reason)
                 retryable = response.status_code in (408, 429, 500, 502, 503, 504)
+                if http_status in (429, 503):
+                    provider_wait = retry_after(response.headers.get("retry-after"))
+                    if profiled and (http_status == 429 or provider_wait):
+                        # The host persists this wait. Do not occupy a slot sleeping in the HTTP client.
+                        raise ModelUnavailable(error)
             except asyncio.CancelledError:
                 status = "cancelled"
                 raise
@@ -221,32 +248,41 @@ class ChatCompletionsModel:
                 status = "decision_timeout"
                 error = f"{self._label} model decision timed out"
                 retryable = True
-            except httpx.TimeoutException:
+            except httpx.TimeoutException as exc:
                 status = "timeout"
                 error = f"{self._label} request timed out"
-                retryable = True
+                retryable = not (profiled and isinstance(exc, httpx.ReadTimeout))
             except httpx.RequestError:
                 error = f"{self._label} request failed"
                 retryable = True
             except (ValueError, TypeError):
                 raise ModelError(f"{self._label} request failed") from None
             finally:
-                context = model_request_context.get()
-                logger.info("Course model request attempt", extra={
+                record = {
                     "goal_id": context.get("goal_id"), "turn_id": context.get("turn_id"),
                     "attempt": attempt + 1, "duration_ms": round((time.monotonic() - started) * 1000, 2),
                     "status": status, "http_status": http_status, "usage": usage,
-                    "decision_timeout_ms": round(self._decision_timeout * 1000, 2),
+                    "decision_timeout_ms": round(decision_timeout * 1000, 2),
                     "decision_remaining_ms": round(max(0, deadline - time.monotonic()) * 1000, 2),
-                })
+                    "timestamp": timestamp,
+                }
+                if provider_wait:
+                    record["retry_after_seconds"] = provider_wait
+                logger.info("Course model request attempt", extra=record)
+                callback = context.get("record_attempt")
+                if callable(callback):
+                    try:
+                        callback(dict(record, usage=dict(usage)))
+                    except Exception:
+                        logger.warning("Course model attempt recorder failed")
             if not retryable or attempt == 2 or status == "decision_timeout":
-                raise (ModelUnavailable(error) if retryable else ModelError(error)) from None
-            delay = 0.5 * (2 ** attempt)
+                raise (ModelUnavailable(error) if retryable or status == "timeout" else ModelError(error)) from None
+            delay = max(0.5 * (2 ** attempt), provider_wait or 0)
             if deadline - time.monotonic() <= delay:
                 logger.info("Course model decision budget exhausted before retry", extra={
                     "goal_id": model_request_context.get().get("goal_id"),
                     "turn_id": model_request_context.get().get("turn_id"),
-                    "attempt": attempt + 1, "decision_timeout_ms": round(self._decision_timeout * 1000, 2),
+                    "attempt": attempt + 1, "decision_timeout_ms": round(decision_timeout * 1000, 2),
                 })
                 raise ModelUnavailable(f"{self._label} model decision timed out") from None
             logger.warning("Course model request retry %s after %s; waiting %.1f seconds", attempt + 1, error, delay)
@@ -284,7 +320,7 @@ class ChatCompletionsModel:
 
 
 class CourseModel(ChatCompletionsModel):
-    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float = 60, decision_timeout: float | None = None):
+    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float | None = None, decision_timeout: float | None = None):
         super().__init__(base_url, model, api_key, mode="course", timeout=timeout, decision_timeout=decision_timeout)
 
     @classmethod
@@ -294,7 +330,7 @@ class CourseModel(ChatCompletionsModel):
 
 
 class OpenCodeModel(ChatCompletionsModel):
-    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float = 60, decision_timeout: float | None = None):
+    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float | None = None, decision_timeout: float | None = None):
         super().__init__(base_url, model, api_key, mode="opencode", timeout=timeout, decision_timeout=decision_timeout)
         self._standalone_session = uuid4().hex
 
