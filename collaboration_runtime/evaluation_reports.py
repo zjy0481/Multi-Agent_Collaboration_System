@@ -1,6 +1,7 @@
 """Recompute evaluation reports from durable assignment and acceptance facts."""
 
 from datetime import datetime
+import json
 
 from .local_auth import OPERATOR_ID
 from .report_references import project_report_references
@@ -93,6 +94,9 @@ class EvaluationReports:
         report_all_tasks = self.lifecycle._is_full_reader(team, actor)
         registered_count = len(task_ids) if report_all_tasks else len(visible_tasks)
         accepted_count = len(accepted_ids) if report_all_tasks else len(visible_accepted)
+        # The operator has goal-level acceptance metrics. Usage still requires
+        # a matching, readable formal delivery in the latency projection.
+        usage_tasks = accepted_ids if actor.is_operator else visible_accepted
 
         elapsed = ended_at = terminal_summary = metric_version = None
         if terminal is not None:
@@ -106,6 +110,24 @@ class EvaluationReports:
                 terminal_summary["evidence"] = terminal["evidence"]
         else:
             status = goal["status"] if goal is not None else "pending_registration"
+        original = self.collaboration.db.execute("""SELECT m.created_at FROM assignment_promotions p
+            JOIN team_messages m ON m.id=p.source_id WHERE p.assignment_id=? AND m.team_id=?""",
+            (assignment_id, team_id)).fetchone()
+        requested_at = original[0] if original else assignment["created_at"]
+        reported_task_ids = json.dumps(task_ids if report_all_tasks else visible_tasks)
+        first = self.db.execute("""SELECT MIN(json_extract(s.data,'$.created_at'))
+            FROM task_submissions s JOIN json_each(?) tasks ON tasks.value=s.task_id""",
+            (reported_task_ids,)).fetchone()[0]
+        first_lag = None
+        if first and (not ended_at or datetime.fromisoformat(first) <= datetime.fromisoformat(ended_at)):
+            first_lag = (datetime.fromisoformat(first) - datetime.fromisoformat(assignment["created_at"])).total_seconds()
+        first_approval = self.db.execute("""SELECT MIN(json_extract(r.data,'$.created_at'))
+            FROM task_reviews r JOIN task_submissions s ON s.id=r.submission_id
+            JOIN json_each(?) tasks ON tasks.value=s.task_id
+            WHERE json_extract(r.data,'$.decision')='approved'""", (reported_task_ids,)).fetchone()[0]
+        first_acceptance_lag = None
+        if first_approval and (not ended_at or datetime.fromisoformat(first_approval) <= datetime.fromisoformat(ended_at)):
+            first_acceptance_lag = (datetime.fromisoformat(first_approval) - datetime.fromisoformat(assignment["created_at"])).total_seconds()
         human_waits = project_human_waits(self.collaboration, team, actor, assignment_id, ended_at)
         references = project_report_references(
             self.collaboration, team, actor, assignment, goal, terminal, visible_tasks, human_waits,
@@ -116,13 +138,21 @@ class EvaluationReports:
             "goal_id": goal_id,
             "status": status,
             "assigned_at": assignment["created_at"],
+            "requested_at": requested_at,
+            "request_elapsed_seconds": (datetime.fromisoformat(ended_at) - datetime.fromisoformat(requested_at)).total_seconds()
+                                       if ended_at else None,
             "registered_at": goal["created_at"] if goal is not None else None,
             "terminal": terminal_summary,
             "metric_version": metric_version,
             "acceptance_revision": terminal["frozen"].get("acceptance_revision") if terminal is not None else None,
             "elapsed_seconds": elapsed,
+            "time_to_first_submission_seconds": first_lag,
+            "time_to_first_acceptance_seconds": first_acceptance_lag,
             "human_waits": human_waits,
-            "latency": project_latency(self.collaboration, team, actor, assignment, goal, ended_at),
+            "latency": project_latency(
+                self.collaboration, team, actor, assignment, goal, ended_at, usage_tasks,
+                terminal_event_id=terminal["event_id"] if terminal is not None else None,
+            ),
             "counts": {"registered_tasks": registered_count, "accepted_tasks": accepted_count},
             "counts_scope": "goal" if report_all_tasks else "visible_tasks",
             "task_ids": visible_tasks,
