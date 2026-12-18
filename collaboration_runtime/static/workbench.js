@@ -23,6 +23,7 @@ const state = {
   mentions: [],
   unread: new Map(),
   assignments: {},
+  promotable: [], promotions: {}, workflow: {}, openRecords: new Set(),
   activityVersion: 0,
   activityFetch: 0,
   sending: false,
@@ -43,7 +44,7 @@ const nameOf = (id) => state.participants.find(p => p.id === id)?.name || "未�
 const peers = () => state.participants.filter(p => p.id !== state.actor);
 const agents = () => state.participants.filter(p => p.id !== "local-operator");
 const statusLabel = { idle: "空闲", queued: "待处理", running: "工作中", waiting_human: "等待答复",
-  waiting_approval: "等待审批", paused: "已暂停" };
+  waiting_approval: "等待审批", retrying: "正在恢复", blocked: "需要维护", paused: "已暂停" };
 const goalLabel = {active: "活动中", queued: "排队中", completed: "已完成", failed: "未完成", cancelled: "已取消", timed_out: "已超时"};
 
 function element(tag, text, cls) {
@@ -157,7 +158,7 @@ function resetTeam() {
   state.unread.clear();
   state.approvalRequests.clear();
   Object.assign(state, {team: null, actor: null, lead: null, participants: [], messages: [],
-    goals: [], questions: [], approvals: [], assignments: {}, activityVersion: 0, view: "chat", peer: null});
+    goals: [], questions: [], approvals: [], assignments: {}, promotable: [], promotions: {}, workflow: {}, openRecords: new Set(), questionsDirty: false, activityVersion: 0, view: "chat", peer: null});
   clearDraft();
   resetTaskResults();
   resetDeliveries();
@@ -240,7 +241,7 @@ async function loadTeam(id, preserve = false, attempt = 0) {
     state.messages = s.messages;
     state.goals = s.goals;
     state.tasks = s.tasks || [];
-    state.questions = s.questions;
+    applyQuestions(s.questions || []);
     state.seq = state.messages.reduce((max, message) => Math.max(max, message.seq), 0);
     $("nav").hidden = false;
     $("identity").textContent = operator() ? "本机用户" : nameOf(state.actor);
@@ -251,6 +252,7 @@ async function loadTeam(id, preserve = false, attempt = 0) {
     render();
     $("composer").inert = false;
     connect(s.cursor, generation, attempt);
+    if (same) reconcileDrafts(generation);
     if (operator()) {
       refreshActivity();
       refreshApprovals(id, generation);
@@ -266,23 +268,75 @@ async function loadTeam(id, preserve = false, attempt = 0) {
   }
 }
 
+function pendingForQuestion(pending, id) {
+  return !!id && pending?.team === state.team && pending?.actor === state.actor &&
+    pending.body?.reply_to === id;
+}
+
+function applyQuestions(questions) {
+  state.questions = questions;
+  const closed = id => questions.some(q => q.question_id === id && (q.closed_at || q.answer_message_id));
+  if (closed(state.reply) && !pendingForQuestion(state.pending, state.reply)) {
+    state.reply = null;
+    if (state.pending !== state.inflightPending) state.pending = null;
+  }
+  for (const draft of state.drafts.values()) {
+    if (closed(draft.reply) && !pendingForQuestion(draft.pending, draft.reply)) {
+      draft.reply = null;
+      if (draft.pending !== state.inflightPending) draft.pending = null;
+    }
+  }
+}
+
+async function refreshQuestions() {
+  const generation = state.generation, team = state.team;
+  const request = state.questionFetch = (state.questionFetch || 0) + 1;
+  try {
+    const snapshot = await api(`/v1/teams/${encodeURIComponent(team)}/snapshot`);
+    if (generation !== state.generation || team !== state.team || request !== state.questionFetch) return;
+    const current = new Map(state.questions.map(q => [q.question_id, q]));
+    for (const incoming of snapshot.questions || []) {
+      const old = current.get(incoming.question_id);
+      current.set(incoming.question_id, old ? {...old, ...incoming,
+        closed_at: old.closed_at || incoming.closed_at,
+        answer_message_id: old.answer_message_id || incoming.answer_message_id} : incoming);
+    }
+    state.questionsDirty = false;
+    applyQuestions([...current.values()]);
+    render();
+  } catch (_) {
+    if (generation === state.generation && team === state.team && request === state.questionFetch) {
+      state.questionsDirty = true;
+    }
+  }
+}
+
 async function refreshActivity() {
   if (!operator() || !state.team) return;
   const generation = state.generation, request = ++state.activityFetch;
   try {
     const data = await api(teamPath() + "/activity");
     if (generation !== state.generation || request !== state.activityFetch) return;
+    if (state.questionsDirty) {
+      state.questionsDirty = false;
+      refreshQuestions();
+    }
     const assignmentsChanged = JSON.stringify(state.assignments) !== JSON.stringify(data.assignments);
+    const workflowChanged = JSON.stringify(state.workflow) !== JSON.stringify(data.workflow || {});
+    const promotionChanged = JSON.stringify([state.promotable, state.promotions]) !== JSON.stringify([data.promotable || [], data.promotions || {}]);
     const rosterChanged = data.version !== state.activityVersion;
     const statusChanged = JSON.stringify(agents()) !== JSON.stringify(data.members);
     state.participants = [{id: "local-operator", name: "用户"}, ...data.members];
     state.activityVersion = data.version;
-    state.assignments = data.assignments;
+    state.assignments = data.assignments || {};
+    state.promotable = data.promotable || [];
+    state.promotions = data.promotions || {};
+    state.workflow = data.workflow || {};
     if (rosterChanged || statusChanged) {
       renderNavigation();
       if (state.view === "observe") renderObservation();
     }
-    if (assignmentsChanged || rosterChanged) {
+    if (assignmentsChanged || rosterChanged || promotionChanged || workflowChanged) {
       renderMessages();
       renderGoals();
     }
@@ -329,7 +383,7 @@ function connect(cursor, generation, attempt = 0) {
     if (stream.readyState === EventSource.CLOSED) retryTeam(generation, attempt);
     else $("connection").textContent = "连接中断，正在重连";
   };
-  for (const type of ["message.created", "goal.registered"])
+  for (const type of ["message.created", "goal.registered", "question.closed"])
     stream.addEventListener(type, (event) => {
       if (generation !== state.generation) return;
       try {
@@ -346,12 +400,10 @@ function connect(cursor, generation, attempt = 0) {
           countUnread(data.message);
           if (data.message.kind === "assignment") refreshActivity();
         }
-        if (type === "message.created" && data.question) {
-          const index = state.questions.findIndex(
-            (q) => q.question_id === data.question.question_id,
-          );
-          if (index < 0) state.questions.push(data.question);
-          else state.questions[index] = data.question;
+        if (data.question) {
+          const questions = new Map(state.questions.map(q => [q.question_id, q]));
+          questions.set(data.question.question_id, data.question);
+          applyQuestions([...questions.values()]);
         }
         if (
           type === "goal.registered" &&
@@ -371,6 +423,8 @@ function connect(cursor, generation, attempt = 0) {
       try {
         const data = JSON.parse(event.data);
         updateGoal(data.goal);
+        if (state.questions.some(q => !q.closed_at && !q.answer_message_id)) refreshQuestions();
+        refreshActivity();
         for (const status of data.supplement_statuses || []) {
           const existing = state.messages.find(m => m.id === status.id);
           if (existing) existing.active_input = status.active_input;

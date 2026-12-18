@@ -202,7 +202,35 @@ time { color: var(--quiet); font-weight: 400; font-size: 12px; white-space: nowr
   min-width: min(360px, 100%); padding: 16px 19px 18px; border: 1px solid #dbdffe; box-shadow: var(--shadow);
   background: linear-gradient(135deg, #f4f4ff, #fafaff 90%); color: var(--ink); border-radius: 14px;
 }
+.message.formal-notice { align-items: center; margin: 0 0 9px; gap: 8px; }
+.formal-notice .message-body { flex-flow: row wrap; align-items: center; gap: 2px 12px; max-width: 100%; }
+.formal-notice .meta { margin: 0; font-size: 12px; gap: 5px; }
+.formal-notice .bubble { background: var(--soft); display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px; padding: 2px 9px; border-radius: 8px; }
+.formal-notice .bubble p, .formal-notice .mention { margin: 0; font-size: 12px; }
+.formal-notice .message-actions { margin: 0; }
+.progress-group { padding: 5px 0; color: var(--muted); font-size: 13px; }
+.progress-group > summary { color: var(--deep); background: #f4f6fb; cursor: pointer; width: fit-content; padding: 7px 12px; border-radius: 9px; }
+.progress-group > article { margin-top: 14px; color: var(--ink); }
 .message-body:has(.assignment) { width: min(80%, 620px); }
+.workflow, .acceptance-summary {
+  --accent: var(--deep); background: #ffffffbd; border: 1px solid #dee2f3;
+  border-radius: 10px; margin-top: 12px; padding: 11px 14px; text-align: left;
+  overflow-wrap: anywhere; color: var(--ink); font-size: 13px;
+}
+.workflow.waiting_approval, .workflow.waiting_human, .workflow.blocked { --accent: #8a5309; background: #fff9ee; border-color: #f0dfbf; }
+.workflow.delivered, .acceptance-summary { --accent: #116958; }
+.workflow-heading { display: flex; gap: 8px; align-items: center; }
+.workflow strong, .goal .workflow strong, .acceptance-summary strong, .goal .acceptance-summary strong { color: var(--accent); }
+.workflow-dot { background: var(--accent); height: 7px; width: 7px; border-radius: 50%; }
+.workflow p, .acceptance-summary p, .workflow small { display: block; margin: 4px 0 0; font-size: 13px; line-height: 1.55; }
+.workflow small, .workflow details p, .promoted { color: var(--muted); font-size: 12px; }
+.promoted { display: block; margin-top: 4px; }
+.workflow details { margin-top: 8px; }
+.workflow summary { color: var(--deep); cursor: pointer; font-size: 12px; }
+.workflow details p { padding-left: 10px; border-left: 2px solid #dce1f1; }
+.workflow ul { list-style: none; margin: 5px 0 0; padding: 0; }
+.workflow li a { display: block; color: var(--deep); padding: 6px 0; overflow-wrap: anywhere; }
+.workflow li + li { border-top: 1px solid #edf0f7; }
 .assignment-title { margin-bottom: 11px; color: var(--deep); }
 .pill { margin-left: auto; border-radius: 20px; font-size: 12px; }
 .mention { color: var(--deep); font-size: 13px; font-weight: 550; margin-bottom: 3px; }
@@ -284,6 +312,8 @@ time { color: var(--quiet); font-weight: 400; font-size: 12px; white-space: nowr
 .block details { background: var(--soft); margin-top: 10px; padding: 12px; border-radius: 8px; }
 .block button:not(.icon-btn) { color: var(--deep); font-size: 13px; background: var(--tint); margin-right: 5px; text-align: left; }
 .block button:enabled:not(.icon-btn):hover { background: #e2e5ff; }
+.manual-delivery summary { font-size: 13px; color: var(--deep); cursor: pointer; }
+.manual-delivery[open] > :not(summary) { margin-top: 9px; }
 .block .approval button:last-child { color: var(--danger); background: #fff1f2; }
 .question small, .goal strong { display: block; }
 .goal strong { font-size: 13px; color: var(--deep); }

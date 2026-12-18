@@ -4,6 +4,7 @@ const peerOf = m => !m.recipient_id ? null : m.sender_id === state.actor ? m.rec
 const readKey = peer => `read:${state.team}:${state.actor}:${peer || "group"}`;
 const typing = { start: -1, index: 0, members: [] };
 let displayedThread, lastMessage;
+const taskSuggestion = text => /(?:请|帮我|需要|希望).{0,20}(?:开发|创建|制作|实现|完成|设计|构建|编写)/u.test(text);
 const canAssign = () => operator() && (!state.peer || state.peer === state.lead);
 
 function markRead(peer) {
@@ -105,6 +106,60 @@ function draft() {
   return {text: $("text").value, kind: $("kind").value, mentions: state.mentions,
     reply: state.reply, steer: $("steer-active").checked, pending: state.pending};
 }
+function draftSnapshot() {
+  return {text: $("text").value, kind: $("kind").value, mentions: [...state.mentions],
+    reply: state.reply, steer: $("steer-active").checked};
+}
+function sameDraft(left, right) {
+  return !!left && !!right && left.text === right.text && left.kind === right.kind &&
+    left.reply === right.reply && !!left.steer === !!right.steer &&
+    JSON.stringify(left.mentions || []) === JSON.stringify(right.mentions || []);
+}
+function messageBody(text, current, peer) {
+  return {text, kind: current.kind, mentions: [...current.mentions],
+    ...(current.steer ? {steer_active: true} : {}),
+    ...(peer ? {recipient_id: peer} : {}),
+    ...(current.reply ? {reply_to: current.reply} : {})};
+}
+function clearConfirmedDraft(pending) {
+  // A same-team reconnect replaces the view, but not this exact request.
+  const {team, actor, peer, session} = pending;
+  if (state.session !== session || state.team !== team || state.actor !== actor) return false;
+  if (state.peer === peer) {
+    if (state.pending !== pending) return false;
+    if (pending.draft && sameDraft(draftSnapshot(), pending.draft)) clearDraft();
+    else state.pending = null;
+    return true;
+  }
+  const saved = state.drafts.get(peer);
+  if (!saved || saved.pending !== pending) return false;
+  if (pending.draft && sameDraft(saved, pending.draft)) state.drafts.delete(peer);
+  else saved.pending = null;
+  return true;
+}
+async function checkMessageReceipt(generation, pending) {
+  if (!pending?.body || pending.team !== state.team || pending.actor !== state.actor ||
+      generation !== state.generation) return false;
+  try {
+    // A read-only lookup never posts a second message or creates new work.
+    const result = await api(`/v1/teams/${encodeURIComponent(pending.team)}/messages/receipt`, {
+      method: "POST", body: JSON.stringify({...pending.body, request_id: pending.request_id}),
+      ...(typeof AbortSignal !== "undefined" && AbortSignal.timeout ? {signal: AbortSignal.timeout(5000)} : {}),
+    });
+    if (!result?.message_id || state.session !== pending.session ||
+        pending.team !== state.team || pending.actor !== state.actor) return false;
+    if (clearConfirmedDraft(pending) && state.peer === pending.peer) renderComposer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+function reconcileDrafts(generation) {
+  const candidates = new Set([state.pending, ...Array.from(state.drafts.values(), d => d.pending)]);
+  for (const pending of candidates) {
+    if (pending?.body) void checkMessageReceipt(generation, pending);
+  }
+}
 function openConversation(peer) {
   if (state.peer !== peer) {
     state.drafts.set(state.peer, draft());
@@ -173,16 +228,20 @@ function renderComposer() {
   if (state.peer) route = operator() || state.peer === "local-operator" ? "仅双方可见" : "成员私聊 · 操作者可开启旁观";
   if (answer) route = `答复 ${nameOf(target.sender_id)}`;
   else if (assignment && state.mentions.length && !state.mentions.includes(state.lead))
-    route = "仅点名成员接收，登记目标请同时点名 Lead";
+    route = "团队可见 · Lead 自动登记，点名成员同步接收";
   else if (state.mentions.length) route += state.peer ? " · 提醒对方处理" : ` · 点名 ${state.mentions.length} 位成员`;
   else if (kind === "progress") route += " · 仅同步进展";
   else if (!state.peer && operator()) route += ` · 默认由 ${nameOf(state.lead)} 接收`;
+  if (!state.peer && operator() && !target && kind === "chat" && taskSuggestion($("text").value))
+    route += " · 需要团队执行？点击“下达任务”切换";
   $("route").textContent = route;
   $("route").title = route;
 }
 
 function assignmentStatus(message) {
   const goal = state.goals.find(g => g.source_message_id === message.id);
+  const work = state.workflow?.[message.id];
+  if (work && !goalEnded(goal) && runLabels[work.status]) return runLabels[work.status];
   if (goal) return goalLabel[goal.status] || goal.status;
   const label = {pending: "待处理", running: "处理中", blocked: "等待答复", waiting_approval: "等待审批",
     cancelled: "已取消", failed: "执行失败", delivered: "已投递"};
@@ -205,7 +264,9 @@ function dateDivider(value) {
 }
 function renderMessage(m) {
   const mine = m.sender_id === state.actor, assignment = m.kind === "assignment";
-  const item = element("article", null, "message" + (mine ? " self" : ""));
+  const handoff = !m.recipient_id && m.kind === "progress" &&
+    ["task.assigned", "task.updated", "task.ready"].includes(m.notice_kind);
+  const item = element("article", null, "message" + (mine ? " self" : "") + (handoff ? " formal-notice" : ""));
   const body = element("div", null, "message-body"), meta = element("div", null, "meta");
   meta.append(element("strong", mine ? "我" : nameOf(m.sender_id)));
   if (m.sender_id === state.lead) meta.append(element("span", "Lead", "lead"));
@@ -220,15 +281,29 @@ function renderMessage(m) {
   }
   if (m.reply_to) bubble.append(element("div", messageSummary(m.reply_to), "quote"));
   if (m.mentions?.length) bubble.append(element("div", m.mentions.map(id => "@" + nameOf(id)).join(" "), "mention"));
-  bubble.append(element("p", m.text));
+  const oldNotice = m.kind === "progress" && m.recipient_id === "local-operator" && m.sender_id !== "local-operator" &&
+    /^平台执行通知：正式(?:任务|审查)未能完成（(?:缺少 review_result 正式决定|已用尽本回合的步骤预算|模型请求重试已耗尽)）。已保存检查点。请协调操作者续跑，或按现有委托流程调整安排。 续跑接口：POST \/v1\/sessions\/[^/\s]+\/turns\/[^/\s]+\/retry$/.test(m.text);
+  bubble.append(element("p", oldNotice ? "历史运行记录：任务曾中断，检查点已保存。请查看任务的当前运行状态。" : m.text));
+  const goal = assignment && state.goals.find(g => g.source_message_id === m.id);
+  if (assignment) {
+    appendRunStatus(bubble, m.id, goal);
+    if (!m.recipient_id) appendGroupResults(bubble, goal);
+  } else if (operator() && mine && state.promotions?.[m.id]) {
+    bubble.append(element("small", "已转为任务", "promoted"));
+  }
   const controls = element("div", null, "message-actions");
   if (m.active_input?.length) {
     const statuses = {applied: "已应用", fallback: "已普通投递", cancelled: "已取消", queued: "已排队"};
     bubble.append(element("small", m.active_input.map(x => `${nameOf(x.member_id)} · ${statuses[x.status] || x.status}`).join("、")));
   }
   const question = state.questions.find(q => q.question_id === m.id);
-  if (m.kind !== "question" || (operator() && question && !question.answer_message_id))
+  if (m.kind !== "question" || (operator() && question && !question.answer_message_id && !question.closed_at))
     controls.append(simpleButton(m.kind === "question" ? "答复" : "引用", "subtle", () => setReply(m)));
+  if (operator() && mine && !m.recipient_id && !m.reply_to && m.kind === "chat" &&
+      (state.promotable || []).includes(m.id) && !(state.promotions || {})[m.id]) {
+    const promote = simpleButton("转为任务", "subtle", () => promoteMessage(m.id, promote));
+    controls.append(promote);
+  }
   if (assignment && operator() && mine) {
     const goal = state.goals.find(g => g.source_message_id === m.id);
     if (goal ? ["active", "queued"].includes(goal.status) : state.assignments[m.id] !== "cancelled")
@@ -243,6 +318,11 @@ function renderMessage(m) {
   item.append(avatar(m.sender_id), body);
   return item;
 }
+function repeatedProgress(m) {
+  // Do not group task notices, private updates or requests for action.
+  return m.kind === "progress" && m.reply_to && !m.notice_kind && !m.recipient_id && !m.mentions?.length;
+}
+
 function renderMessages() {
   if (state.view !== "chat") return;
   const list = $("messages");
@@ -260,19 +340,40 @@ function renderMessages() {
     empty.append(state.peer ? avatar(state.peer) : image,
       element("h2", state.peer ? nameOf(state.peer) : "团队已就绪"),
       element("p", state.peer ? "在这里进行一对一交流。" : operator() ?
-        "发一条消息，或点击下方“布置任务”开始协作。" : "给团队发送第一条消息。"));
+        "发一条消息，或点击下方“下达任务”开始协作。" : "给团队发送第一条消息。"));
     list.append(empty);
   }
   let day;
   const roster = state.participants.map(p => p.id).join("/");
-  for (const m of visible) {
-    const next = new Date(m.created_at).toDateString();
+  for (let i = 0; i < visible.length; i++) {
+    const m = visible[i], next = new Date(m.created_at).toDateString();
     if (day !== next) writer.row(next, () => dateDivider(m.created_at));
     day = next;
+    if (repeatedProgress(m)) {
+      let end = i + 1;
+      while (end < visible.length) {
+        const n = visible[end];
+        if (!repeatedProgress(n) || n.reply_to !== m.reply_to ||
+            n.sender_id !== m.sender_id || n.text !== m.text ||
+            new Date(n.created_at).toDateString() !== day) break;
+        end++;
+      }
+      if (end - i > 1) {
+        const group = visible.slice(i, end);
+        writer.row(`${roster}:notices:${m.id}:${group.at(-1).id}`, () => {
+          const details = element("details", null, "progress-group");
+          details.append(element("summary", `${nameOf(m.sender_id)} · ${group.length} 条进展 · ${m.text.slice(0, 72)}`));
+          for (const entry of group) details.append(renderMessage(entry));
+          return details;
+        });
+        i = end - 1;
+        continue;
+      }
+    }
     const status = m.kind === "assignment" ? assignmentStatus(m) :
-      m.kind === "question" ? state.questions.find(q => q.question_id === m.id)?.answer_message_id :
+      m.kind === "question" ? JSON.stringify(state.questions.find(q => q.question_id === m.id)) :
       JSON.stringify(m.active_input);
-    writer.row(`${roster}:${m.id}:${status}`, () => renderMessage(m));
+    writer.row(`${roster}:${m.id}:${status}:${(state.promotable || []).includes(m.id)}:${(state.promotions || {})[m.id] || ""}:${JSON.stringify((state.workflow || {})[m.id])}:${JSON.stringify(state.goals.find(g => g.source_message_id === m.id)?.terminal)}`, () => renderMessage(m));
   }
   if (visible.length) writer.finish();
   const latest = visible.at(-1);
@@ -280,6 +381,22 @@ function renderMessages() {
   list.scrollTop = atBottom || sent || thread !== displayedThread ? list.scrollHeight : previous;
   displayedThread = thread;
   lastMessage = latest?.id;
+}
+
+async function promoteMessage(id, button) {
+  if (button.disabled) return;
+  const generation = state.generation, team = state.team;
+  button.disabled = true;
+  try {
+    const result = await api(`/v1/teams/${encodeURIComponent(team)}/messages/${encodeURIComponent(id)}/promote`, {method: "POST"});
+    if (generation !== state.generation || team !== state.team) return;
+    state.promotions[id] = result.message_id;
+    renderMessages();
+    refreshActivity();
+    notice("已转为任务，原消息与问答仍然保留");
+  } catch (e) {
+    if (generation === state.generation && team === state.team) notice(`${e.message}，可再次尝试`);
+  } finally { button.disabled = false; }
 }
 
 async function registerGoal(id, button) {
@@ -353,35 +470,51 @@ async function sendMessage(event) {
   const text = $("text").value.trim();
   if (!text || !state.team || state.sending) return;
   if (Array.from(text).length > 12000) return notice("消息不能超过 12000 字，请分段发送。");
-  if (state.questions.some(q => q.question_id === state.reply && q.answer_message_id))
-    return notice("该问题已有答复，请取消引用后发送其他消息。");
-  closeMentions();
-  const body = { text, kind: $("kind").value, mentions: [...state.mentions],
-    ...($("steer-active").checked ? {steer_active: true} : {}),
-    ...(state.peer ? {recipient_id: state.peer} : {}),
-    ...(state.reply ? {reply_to: state.reply} : {}) };
+  const team = state.team, actor = state.actor, peer = state.peer, generation = state.generation;
+  const current = draftSnapshot(), body = messageBody(text, current, peer);
   const signature = JSON.stringify(body);
-  if (state.pending?.signature !== signature) state.pending = {signature, request_id: key()};
-  const {generation, pending, peer} = state;
+  const retrying = !!(state.pending?.request_id && state.pending.body &&
+    state.pending.team === team && state.pending.actor === actor && state.pending.peer === peer &&
+    state.pending.signature === signature);
+  if (!retrying && state.questions.some(q => q.question_id === state.reply && (q.answer_message_id || q.closed_at)))
+    return notice("这个问题已结束，请取消引用后发送其他消息。");
+  closeMentions();
+  if (!retrying) state.pending = {team, actor, peer, session: state.session, draft: current, signature,
+    body: {...body, mentions: [...body.mentions]}, request_id: key()};
+  const pending = state.pending;
+  const requestBody = retrying ? pending.body : body;
+  state.inflightPending = pending;
   state.sending = true;
   $("composer").inert = true;
   $("send").disabled = true;
   try {
-    const sent = await post(teamPath() + "/messages", {...body, request_id: pending.request_id});
-    if (state.generation !== generation) return;
-    if (state.peer === peer && state.pending === pending) clearDraft();
-    else if (state.drafts.get(peer)?.pending === pending) state.drafts.delete(peer);
+    const sent = await post(`/v1/teams/${encodeURIComponent(team)}/messages`,
+      {...requestBody, request_id: pending.request_id});
+    const matched = clearConfirmedDraft(pending);
+    if (state.session !== pending.session || state.generation !== generation ||
+        state.team !== team || state.actor !== actor) {
+      if (matched && peer === state.peer) renderComposer();
+      return;
+    }
     const existing = state.messages.find(m => m.id === sent.message_id);
     if (existing && sent.active_input && !existing.active_input?.length) {
       existing.active_input = sent.active_input;
       renderMessages();
     }
     notice("");
-    if (body.kind === "assignment") refreshActivity();
+    if (requestBody.kind === "assignment") refreshActivity();
   } catch (err) {
-    if (state.generation === generation) notice(`${err.message}，可再次发送以重试。`);
+    if (state.generation !== generation || state.team !== team || state.actor !== actor || err.stale) return;
+    if (!err.status || err.status >= 500 || err.status === 408) {
+      const received = await checkMessageReceipt(generation, pending);
+      if (state.generation === generation && state.team === team && state.actor === actor)
+        notice(received ? "" : "暂时无法确认消息是否送达。已保留草稿，再次发送相同内容不会重复投递。");
+    } else {
+      notice(err.message);
+    }
   } finally {
-    if (state.generation === generation) {
+    if (state.inflightPending === pending) state.inflightPending = null;
+    if (state.generation === generation && state.team === team && state.actor === actor) {
       state.sending = false;
       $("composer").inert = false;
       renderComposer();
@@ -423,6 +556,7 @@ function bindChat() {
   };
   text.oninput = () => {
     resizeText();
+    renderComposer();
     const prefix = text.value.slice(0, text.selectionStart);
     const match = prefix.match(/(?:^|[^a-zA-Z0-9._-])@([^\s@]*)$/u);
     if (match) mentionMenu(prefix.lastIndexOf("@"), match[1]);

@@ -147,7 +147,7 @@ async function main() {
     await page.locator("#text").fill("单独确认");
     await page.locator("#group").click();
     assert.equal(await page.locator("#text").inputValue(), "本周计划");
-    assert.match(await page.locator("#route").textContent(), /Lead/);
+    assert.match(await page.locator("#route").textContent(), /Lead 自动登记/);
     await page.setViewportSize({width: 360, height: 740});
     await capture(page, "mobile-group");
     await page.locator("#menu").click();
@@ -341,6 +341,19 @@ async function main() {
     assert.equal(await log.locator(".exchange").count(), 0);
     await page.locator("#filter-task").selectOption(assignment.task_id);
     assert.equal(await log.locator(".decision").count(), 5);
+    const revision = page.locator("#filter-version");
+    assert.equal(await revision.count(), 1, "event revision selector is missing");
+    await revision.selectOption({label: "任务修订 1"});
+    assert.equal(await log.locator(".decision").count(), 1);
+    assert((await log.textContent()).includes("登记任务"));
+    await revision.selectOption({label: "委托第 1 版"});
+    assert.equal(await log.locator(".decision").count(), 4);
+    await page.locator('[data-filter="chat"]').click();
+    assert(await revision.isHidden());
+    assert.equal(await log.locator(".exchange").count(), 1);
+    await page.locator('[data-filter="event"]').click();
+    assert.equal(await revision.inputValue(), "");
+    assert.equal(await log.locator(".decision").count(), 5);
     await page.setViewportSize({width: 360, height: 740});
     assert(await page.locator("#observe-filters").evaluate(node => node.scrollWidth <= node.clientWidth + 1));
     await capture(page, "mobile-observe");
@@ -348,6 +361,15 @@ async function main() {
     await page.locator("#tasks-tab").click();
     await page.locator("#goals").getByText("活动中").waitFor();
     await page.locator("#delivery-list").getByText(new RegExp(assignment.task_id.slice(0,8))).waitFor();
+    const optional = page.locator("#delivery-list .manual-delivery");
+    await optional.locator("summary").waitFor();
+    assert.equal(await optional.locator("textarea").isVisible(), false);
+    await optional.locator("summary").click();
+    await optional.locator("textarea").fill("out/current.txt");
+    await page.locator("#delivery-refresh").click();
+    await optional.locator("textarea").waitFor();
+    assert.equal(await optional.locator("textarea").inputValue(), "out/current.txt");
+    await optional.locator("summary").click();
     await capture(page, "active");
     await page.close();
   });
@@ -384,10 +406,21 @@ async function main() {
       }, null, {timeout: 1500});
       await list.evaluate(el => { el.scrollTop = 30; });
       await selectText(list.getByText(/最后一行/));
-      await request(base + "/messages", {request_id: id(), text: "新的进度", kind: "progress"}, leadKey);
+      const progress = await request(base + "/messages", {request_id: id(), text: "新的进度", kind: "progress"}, leadKey);
       await list.getByText("新的进度", {exact: true}).waitFor();
       assert(Math.abs(await list.evaluate(el => el.scrollTop) - 30) < 2);
       assert.match(await page.evaluate(() => String(getSelection())), /最后一行/);
+      for (let n = 0; n < 3; n++) {
+        await request(base + "/messages", {request_id:id(), reply_to:progress.message_id,
+          text:"正在准备检查", kind:"progress"}, leadKey);
+      }
+      const folded = list.locator("details.progress-group");
+      await folded.getByText(/3 条进展/).waitFor();
+      assert.equal(await folded.locator("article").count(), 3);
+      assert(await folded.locator("article").first().isHidden());
+      await folded.locator("summary").click();
+      assert(await folded.locator("article").first().isVisible());
+      await folded.locator("summary").click();
     } finally { await page.close(); }
   });
   await check("roster preview, edit, creation and task view", async () => {
@@ -433,6 +466,165 @@ async function main() {
       assert.equal((await request("/v1/teams/" + selected + "/snapshot")).messages.length, 0);
     }
     await page.close();
+  });
+  await check("lost answer response checks one receipt and never resends the answer", async () => {
+    const group = await request("/v1/teams", {name:"断线恢复", request_id:id(), roles});
+    const groupBase = "/v1/teams/" + group.team_id;
+    const page = await pageFor();
+    try {
+      await page.locator("#teams").selectOption(group.team_id);
+      await page.locator("#conversations").getByText("内容编辑", {exact:true}).waitFor();
+      await request(groupBase + "/messages", {request_id:id(), kind:"assignment", text:"整理摘要"});
+      await page.locator("#tasks-tab").click();
+      await page.locator("#questions .question button").click({timeout:10000});
+      await page.locator("#text").fill("断线后仍是两百字");
+      const posts = [], lookups = [];
+      await page.route("**" + groupBase + "/messages", async route => {
+        posts.push(route.request().postDataJSON());
+        const saved = await route.fetch();
+        if (!saved.ok()) errors.push("answer did not reach the fixture");
+        await route.abort("connectionreset");
+      });
+      await page.route("**" + groupBase + "/messages/receipt", route => {
+        lookups.push(route.request().postDataJSON());
+        return route.continue();
+      });
+      await page.locator("#text").press("Enter");
+      await page.locator("#messages").getByText("已收到长度要求：断线后仍是两百字").waitFor({timeout:10000});
+      await page.locator("#reply").waitFor({state:"hidden"});
+      assert.equal(await page.locator("#text").inputValue(), "");
+      assert.equal(posts.length, 1);
+      assert.deepEqual(lookups, posts);
+      const final = await request(groupBase + "/snapshot");
+      const answers = final.messages.filter(m => m.text === "断线后仍是两百字");
+      assert.equal(answers.length, 1);
+      assert.equal(answers[0].id, final.questions[0].answer_message_id);
+      assert.equal(answers[0].reply_to, final.questions[0].question_id);
+    } finally { await page.close(); }
+  });
+  await check("cancelling a live question clears pending replies, preserves history and works after reload", async () => {
+    const group = await request("/v1/teams", {name: "取消与等待", request_id: id(), roles});
+    const groupBase = "/v1/teams/" + group.team_id;
+    const page = await pageFor();
+    const open = async () => {
+      await page.locator("#teams").selectOption(group.team_id);
+      await page.locator("#conversations").getByText("内容编辑", {exact:true}).waitFor();
+    };
+    try {
+      await open();
+      for (const registered of [false, true]) {
+        const source = await request(groupBase + "/messages", {
+          request_id: id(), kind: "assignment", text: registered ? "整理摘要" : "先确认再登记",
+        });
+        await page.locator("#tasks-tab").click();
+        const pending = page.locator("#questions .question");
+        await pending.waitFor({timeout:10000});
+        const prompt = registered ? "摘要需要多长？" : "是否输出表格？";
+        assert((await pending.innerText()).includes(prompt));
+        await pending.locator("button").click();
+        await page.locator("#reply").waitFor();
+        await page.locator("#text").fill("未发送的答复");
+        const snap = await request(groupBase + "/snapshot");
+        const route = registered ? "/goals/" + snap.goals[0].id : "/assignments/" + source.message_id;
+        await request(groupBase + route + "/terminate", {request_id: id(), reason: "撤回需求",
+          ...(registered ? {outcome:"cancelled", expected_revision:1} : {})});
+        await page.locator("#reply").waitFor({state:"hidden"});
+        assert.equal(await page.locator("#text").inputValue(), "未发送的答复");
+        assert.equal(await button(page, "答复").count(), 0);
+        await page.locator("#messages").getByText(prompt, {exact:true}).waitFor();
+        await page.locator("#tasks-tab").click();
+        await page.locator("#questions").getByText("暂无待答问题").waitFor();
+        await page.reload();
+        await open();
+        await page.locator("#tasks-tab").click();
+        await page.locator("#questions").getByText("暂无待答问题").waitFor();
+      }
+      const final = await request(groupBase + "/snapshot");
+      assert.equal(final.questions.length, 2);
+      assert(final.questions.every(q => q.closed_at && !q.answer_message_id));
+    } finally { await page.close(); }
+  });
+  await check("promotion handles a retry, delayed replies, team switch and real frozen downloads", async () => {
+    const group = await request("/v1/teams", {name: "四角色回放", request_id: id(),
+      roles: [...roles, {role_id:"release", name:"发布负责人", prompt:"交付正式版本"}]});
+    const page = await pageFor();
+    const open = async () => {
+      await page.locator("#teams").selectOption(group.team_id);
+      await page.locator("#conversations").getByText("发布负责人", {exact:true}).waitFor();
+    };
+    const promote = button(page, "转为任务");
+    try {
+      await open();
+      await page.locator("#text").fill("请开发一个预约网页并给出验收记录");
+      assert.match(await page.locator("#route").innerText(), /下达任务/);
+      await page.locator("#send").click();
+      await promote.waitFor({timeout: 7000});
+      await page.route("**/messages/*/promote", r => r.fulfill({
+        status:409, contentType:"application/json", body:JSON.stringify({detail:"请确认消息状态"})}), {times:1});
+      await promote.click();
+      await page.locator("#notice").filter({hasText:"可再次尝试"}).waitFor();
+      assert(await promote.isEnabled());
+      let release, reached;
+      const untilRelease = new Promise(resolve => {release = resolve;});
+      const intercepted = new Promise(resolve => {reached = resolve;});
+      await page.route("**/messages/*/promote", async route => {
+        reached();
+        await untilRelease;
+        await route.fulfill({status:409, contentType:"application/json", body:JSON.stringify({detail:"上个团队的消息"})});
+      }, {times:1});
+      await promote.click();
+      await intercepted;
+      assert(await promote.isDisabled());
+      await page.locator("#teams").selectOption(team.team_id);
+      await page.locator("#conversations").getByText("发布负责人", {exact:true}).waitFor({state:"hidden"});
+      release();
+      await page.locator("#conversations").getByText("内容编辑", {exact:true}).waitFor();
+      assert(!((await page.locator("#notice").textContent()) || "").includes("上个团队"));
+      await open();
+      await promote.click();
+      await page.locator("#messages .promoted").waitFor();
+      await page.locator("#messages .assignment").waitFor();
+      assert.equal(await promote.count(), 0);
+      await page.locator("#tasks-tab").click();
+      await page.locator("#goals .workflow").waitFor({timeout: 15000});
+      await page.locator("#goals .workflow summary").first().click();
+      await capture(page, "recovery");
+      await page.locator("#group").click();
+      const final = page.locator("#messages .delivered");
+      await final.waitFor({timeout: 44000});
+      assert.equal(await final.locator("a").count(), 3);
+      // The three formal notices belong to different tasks.
+      assert.equal(await page.locator("#messages details.progress-group").count(), 0);
+      assert.equal(await page.locator("#messages .bubble").getByText("任务已登记", {exact:true}).count(), 3);
+      assert.equal(await page.locator("#messages .assignment").count(), 1);
+      assert(!(await page.locator("#messages").innerText()).includes("/retry"));
+      const [download] = await Promise.all([
+        page.waitForEvent("download"), final.locator("a").filter({hasText:"release.txt"}).click(),
+      ]);
+      assert.equal(download.suggestedFilename(), "release.txt");
+      assert.equal(fs.readFileSync(await download.path(), "utf8"), "result 2");
+      assert.equal(await page.locator("#messages .formal-notice").count(), 3);
+      assert.equal(await page.locator("#messages .formal-notice").getByRole("button", {name:"引用"}).count(), 3);
+      await capture(page,"harness-delivery");
+      await page.setViewportSize({width:390, height:844});
+      await final.scrollIntoViewIfNeeded();
+      assert(await final.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await capture(page,"harness-mobile");
+      await page.locator("#menu").click();
+      await page.locator("#tasks-tab").click();
+      await page.locator("#goals .acceptance-summary").waitFor();
+      assert((await page.locator("#goals").innerText()).includes("必交项已验收"));
+      const history = page.locator("#goals .workflow details");
+      await history.getByText("历史运行记录").waitFor({timeout:8000});
+      if (!(await history.evaluate(d => d.open))) await history.locator("summary").click();
+      const rows = await history.locator("p").allInnerTexts();
+      assert(rows.length > 0 && rows.length <= 12);
+      assert(!rows.join("").includes("/retry"));
+      const data = await request("/v1/teams/" + group.team_id + "/snapshot");
+      assert.equal(data.goals.length, 1);
+      assert.equal(data.goals[0].status, "completed");
+    } finally { await page.close(); }
   });
   assert.deepEqual(errors, []);
 }

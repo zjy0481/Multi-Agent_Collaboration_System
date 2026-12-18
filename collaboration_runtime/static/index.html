@@ -78,7 +78,7 @@
             <textarea id="text" rows="2" aria-label="消息" placeholder="发送消息，输入 @ 点名成员"></textarea>
             <div id="mention-menu" role="group" aria-label="点名成员" hidden></div>
             <div class="compose-controls">
-              <button id="assign" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#task"/></svg>布置任务</button>
+              <button id="assign" type="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#task"/></svg>下达任务</button>
               <label id="kind-choice"><select id="kind" aria-label="消息类型">
                 <option value="chat">聊天</option><option value="progress">进展</option>
                 <option value="assignment" hidden>布置</option><option value="supplement" hidden>补充</option>
@@ -118,6 +118,7 @@
             <select id="filter-member" aria-label="按成员筛选"></select>
             <select id="filter-pair" aria-label="双方会话"></select>
             <select id="filter-task" aria-label="关联任务"></select>
+            <select id="filter-version" aria-label="按任务修订或委托版本筛选" hidden></select>
             <button class="subtle" id="clear-filters">重置</button>
           </div>
         </div>
@@ -137,7 +138,7 @@
             <section class="block"><h2><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#help"/></svg>待答问题</h2><div id="questions"></div></section>
             <section class="block" id="approval-section" hidden><h2><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#shield"/></svg>待审批推送</h2><div id="approvals"></div></section>
             <section class="block" id="delivery-section" hidden>
-              <h2><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#send"/></svg>送审当前稿<button id="delivery-refresh" type="button" class="icon-btn" aria-label="刷新送审状态" title="刷新送审状态"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#refresh"/></svg></button></h2>
+              <h2><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#send"/></svg>团队送审进度<button id="delivery-refresh" type="button" class="icon-btn" aria-label="刷新送审状态" title="刷新送审状态"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#refresh"/></svg></button></h2>
               <div id="delivery-list"></div>
             </section>
           </div>

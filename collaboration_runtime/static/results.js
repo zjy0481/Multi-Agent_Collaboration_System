@@ -35,6 +35,9 @@ function renderDeliveries() {
       const r = task.request;
       row.append(element("p", `请求 ${r.id.slice(0, 8)} · ${requestLabel[r.status] || r.status}${r.submission_id ? ` · 提交 ${r.submission_id}` : ""}${r.review_id ? ` · 审查 ${r.review_id}` : ""}${r.review_decision ? ` · ${r.review_decision}` : ""}${r.reason ? ` · ${r.reason}` : ""}`));
     }
+    list.append(row);
+    if (task.goal_status !== "active" || !["ready", "assigned", "returned"].includes(task.status)
+        || ["queued", "running"].includes(task.request?.status)) continue;
     let draft = state.deliveryDrafts.get(task.id);
     if (!draft || draft.revision !== task.revision) {
       draft = {revision: task.revision, paths: "", note: "", pending: null, busy: false};
@@ -48,11 +51,14 @@ function renderDeliveries() {
     note.oninput = () => { draft.note = note.value; };
     const button = element("button", draft.busy ? "正在请求…" : "送审当前稿");
     button.type = "button";
-    button.disabled = draft.busy || task.goal_status !== "active"
-      || !["ready", "assigned", "returned"].includes(task.status)
-      || ["queued", "running"].includes(task.request?.status);
+    button.disabled = draft.busy;
     button.onclick = () => submitDelivery(task, draft);
-    row.append(paths, note, button); list.append(row);
+    const manual = element("details", null, "manual-delivery");
+    manual.open = !!draft.open;
+    manual.addEventListener("toggle", () => { if (manual.isConnected) draft.open = manual.open; });
+    manual.append(element("summary", "提前送审当前稿"),
+      element("p", "负责人会按进度送审。需要提前检查草稿时，可在这里指定文件。"), paths, note, button);
+    row.append(manual);
   }
 }
 async function submitDelivery(task, draft) {
@@ -71,12 +77,12 @@ async function submitDelivery(task, draft) {
     if (current) current.request = result;
     state.deliveryFetch++;
     draft.pending = null;
-    notice("送审请求已接收；请查看任务回执状态。");
+    notice("送审请求已接收，可在团队送审进度中查看。");
     refreshDeliveries(team, generation);
   } catch (error) {
     if (generation !== state.generation || team !== state.team) return;
     if (error.status === 409 || error.status === 404 || error.status === 422) draft.pending = null;
-    notice(`送审请求未确认：${error.message}；请刷新状态，修订变化后重新填写。`);
+    notice(`暂时无法确认送审结果。${error.message} 请在团队送审进度中核对。`);
     refreshDeliveries(team, generation);
   } finally {
     if (generation === state.generation && team === state.team) { draft.busy = false; renderDeliveries(); }
@@ -135,14 +141,115 @@ function addResultNotes(parent, title, notes) {
   parent.append(element("strong", title), list);
 }
 
-function resultVersionList(versions) {
+const runLabels = {
+  running: "正在处理", retrying: "正在恢复", blocked: "需要维护", waiting_dependencies: "等待依赖",
+  waiting_human: "等待答复", waiting_approval: "等待审批", reviewing: "审核中", queued: "排队中",
+};
+const goalEnded = goal => ["completed", "failed", "cancelled", "timed_out"].includes(goal?.status);
+
+function appendRunStatus(parent, source, goal) {
+  const work = state.workflow?.[source];
+  if (!work) return;
+  const historical = goalEnded(goal) || (!goal && state.assignments[source] === 'cancelled');
+  if (historical && !work.records?.length) return;
+  const section = element("section", null, "workflow " + work.status);
+  const title = element("div", null, "workflow-heading");
+  const current = work.role_id && state.participants.find(p => p.role_id === work.role_id);
+  const status = runLabels[work.status] || "运行状态";
+  title.append(element("span", "", "workflow-dot"), element("strong", current ? `${current.name} · ${status}` : status));
+  if (!historical) section.append(title);
+  if (!historical && work.detail) section.append(element("p", work.detail));
+  if (!historical && work.status === "retrying" && work.next_attempt_at)
+    section.append(element("small", `下一次尝试 · ${formatTime(work.next_attempt_at)}`));
+  if (work.records?.length) {
+    const records = element("details");
+    records.append(element("summary", historical ? "历史运行记录" : "运行记录"));
+    const key = `${state.generation}/${source}`;
+    records.open = state.openRecords?.has(key) || false;
+    records.addEventListener("toggle", () => {
+      if (!records.isConnected) return;
+      if (records.open) state.openRecords?.add(key);
+      else state.openRecords?.delete(key);
+    });
+    for (const record of work.records) {
+      const member = state.participants.find(p => p.role_id === record.role_id);
+      const line = [record.at && formatTime(record.at), member?.name || record.role_id, record.detail];
+      records.append(element("p", line.filter(Boolean).join(" · ")));
+    }
+    section.append(records);
+  }
+  parent.append(section);
+}
+
+function appendAcceptance(parent, goal) {
+  const frozen = goal?.terminal?.frozen;
+  if (!frozen || !goalEnded(goal)) return;
+  const required = frozen.required_deliveries || [];
+  const missing = required.filter(item => item.accepted === false);
+  const checks = element("div", null, "acceptance-summary");
+  let shown = false;
+  if (missing.length) {
+    checks.append(element("strong", `未验收 · ${missing.length} 项`));
+    for (const item of missing) checks.append(element("p", item.name || "未命名交付项"));
+    shown = true;
+  } else if (required.length && required.every(item => item.accepted === true)) {
+    checks.append(element("strong", `必交项已验收 · ${required.length} 项`));
+    shown = true;
+  }
+  if (Array.isArray(frozen.effective_task_ids) && Array.isArray(frozen.accepted_task_ids)) {
+    const covered = new Set([...frozen.accepted_task_ids, ...required.map(item => item.task_id)]);
+    const extra = frozen.effective_task_ids.filter(id => !covered.has(id));
+    if (extra.length) {
+      checks.append(element("p", `${extra.length} 项其他任务未验收`));
+      shown = true;
+    }
+  }
+  if (goal.status === "completed") {
+    const summary = frozen.validation_summary;
+    if (summary?.checks) {
+      checks.append(element("p", `已附 ${summary.checks} 次验证 · ${summary.assertions} 项断言 · 覆盖 ${summary.covered_versions} 个最终版本`));
+      shown = true;
+    }
+    const app = (frozen.final_versions || []).some(v => /\.(zip|html?)$/i.test(v.source_path || ""));
+    if (summary?.browser_checks || app) {
+      checks.append(element("p", summary?.browser_checks
+        ? `其中使用浏览器环境 ${summary.browser_checks} 次`
+        : "未附浏览器环境验收记录"));
+      shown = true;
+    }
+  }
+  if (shown) parent.append(checks);
+}
+
+function appendGroupResults(parent, goal) {
+  if (!goalEnded(goal)) return;
+  appendAcceptance(parent, goal);
+  const versions = goal.status === "completed" ? goal.terminal?.frozen?.final_versions || [] : [];
+  if (!versions.length) return;
+  const result = element("section", null, "workflow delivered");
+  result.append(element("strong", "最终成果"));
+  const principal = versions.filter(v => /\.(zip|tar|gz|pdf)$/i.test(v.source_path || "") ||
+    /(?:readme|guide|指南|说明|测试报告|report)/i.test(v.source_path || ""));
+  const primary = (principal.length ? principal : versions).slice(0, 4);
+  result.append(resultVersionList(primary, true));
+  const remaining = versions.filter(v => !primary.includes(v));
+  if (remaining.length) {
+    const details = element("details");
+    details.append(element("summary", `其他文件 · ${remaining.length}`), resultVersionList(remaining, true));
+    result.append(details);
+  }
+  parent.append(result);
+}
+
+function resultVersionList(versions, compact = false) {
   const list = element("ul");
   for (const version of versions) {
     const link = element("a", `${version.source_path} · v${version.version}`);
     link.href = `/v1/artifacts/${encodeURIComponent(version.artifact_id)}/versions/${encodeURIComponent(version.version)}`;
     link.download = version.source_path.split(/[\\/]/).pop();
     const item = element("li");
-    item.append(link, element("div", `版本 ID：${version.version_id}`));
+    item.append(link);
+    if (!compact && version.version_id) item.append(element("div", `版本 ID · ${version.version_id}`));
     list.append(item);
   }
   return list;
@@ -270,6 +377,7 @@ function renderGoals() {
   for (const message of opening.reverse()) {
     const row = element("div", null, "goal");
     row.append(element("strong", assignmentStatus(message)), element("div", messageSummary(message.id)));
+    appendRunStatus(row, message.id);
     goals.append(row);
   }
   for (const g of [...state.goals].reverse()) {
@@ -282,6 +390,8 @@ function renderGoals() {
       element("div", `来源：${messageSummary(g.source_message_id)}`),
       element("div", `修订 ${g.revision}`),
     );
+    appendRunStatus(row, g.source_message_id, g);
+    appendAcceptance(row, g);
     const finalVersions = g.status === "completed" ? g.terminal?.frozen?.final_versions || [] : [];
     const finalIds = new Set(finalVersions.map((version) => version.version_id));
     const previews = state.actor === "local-operator"
@@ -299,7 +409,7 @@ function renderGoals() {
 function renderQuestions() {
   const list = $("questions");
   list.replaceChildren();
-  const pending = state.questions.filter((q) => !q.answer_message_id);
+  const pending = state.questions.filter((q) => !q.answer_message_id && !q.closed_at);
   if (!pending.length) list.append(element("p", "暂无待答问题", "empty"));
   for (const q of pending) {
     const message = state.messages.find((m) => m.id === q.question_id);
@@ -324,7 +434,7 @@ function renderQuestions() {
 }
 
 function renderAttention() {
-  const count = state.questions.filter(q => !q.answer_message_id).length + state.approvals.length;
+  const count = state.questions.filter(q => !q.answer_message_id && !q.closed_at).length + state.approvals.length;
   const label = count ? String(count) : "";
   $("attention").hidden = !count;
   $("attention").textContent = label;

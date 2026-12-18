@@ -6,7 +6,7 @@ function stopObservation() {
   observation?.stream?.close();
   observation = null;
   if ($("settings").open) $("settings").close();
-  for (const id of ["timeline", "filter-pair", "filter-member", "filter-task"]) $(id).replaceChildren();
+  for (const id of ["timeline", "filter-pair", "filter-member", "filter-task", "filter-version"]) $(id).replaceChildren();
   for (const id of ["observe-filters", "observe-foot", "observe-intro", "load-earlier", "timeline-scroll"])
     $(id).hidden = true;
   $("observe-state").textContent = "";
@@ -131,10 +131,16 @@ function fillFilter(id, placeholder, options) {
   for (const [value, label] of options) select.append(new Option(label, value));
   if (options.has(prior)) select.value = prior;
 }
+function eventRevision(item) {
+  if (!Number.isInteger(item.version) || item.version < 1) return "";
+  if (item.type.startsWith("task.")) return `任务修订 ${item.version}`;
+  if (item.type.startsWith("proposal.")) return `委托第 ${item.version} 版`;
+  return "";
+}
 function fillObservationFilters(items) {
   const members = new Map(agents().map(m => [m.id, m.name]));
   const goals = new Map(state.goals.map(g => [g.source_message_id, g.id]));
-  const pairs = new Map(), tasks = new Map(), proposals = new Map();
+  const pairs = new Map(), tasks = new Map(), proposals = new Map(), revisions = new Map();
   for (const item of items) {
     if (item.assignment_id && !item.goal_id) item.goal_id = goals.get(item.assignment_id) || null;
     if (isChat(item)) pairs.set(pairKey(item), pairKey(item).split("/").map(nameOf).join(" ↔ "));
@@ -143,10 +149,16 @@ function fillObservationFilters(items) {
       if (item.proposal_id) proposals.set(item.proposal_id, item.task_id);
     }
     if (item.goal_id) tasks.set("goal/" + item.goal_id, `目标 ${item.goal_id.slice(0, 8)}`);
+    const revision = eventRevision(item);
+    if (revision) revisions.set(revision, revision);
   }
   fillFilter("filter-member", "全部成员", members);
   fillFilter("filter-pair", "双方会话", pairs);
   fillFilter("filter-task", "全部任务与目标", tasks);
+  fillFilter("filter-version", "全部版本", revisions);
+  $("filter-version").hidden = observation.type !== "event";
+  $("filter-version").disabled = !revisions.size;
+  $("filter-pair").hidden = observation.type === "event";
   $("filter-pair").disabled = observation.type === "event" || !pairs.size;
   $("filter-task").disabled = !tasks.size;
   return proposals;
@@ -181,6 +193,7 @@ function renderObservation(scroll = false) {
   const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   const proposals = fillObservationFilters(items);
   const member = $("filter-member").value, pair = $("filter-pair").value, task = $("filter-task").value;
+  const revision = type === "event" ? $("filter-version").value : "";
   for (const button of document.querySelectorAll("[data-filter]"))
     button.setAttribute("aria-pressed", String(button.dataset.filter === type));
   const shown = items.filter(item => {
@@ -189,6 +202,7 @@ function renderObservation(scroll = false) {
     if (member && ![item.sender_id, item.recipient_id, item.actor_id, item.owner_id,
       item.reviewer_id, item.dispatcher_id].includes(member)) return false;
     if (pair && (!chat || pairKey(item) !== pair)) return false;
+    if (revision && revision !== eventRevision(item)) return false;
     if (task && task !== (item.task_id || proposals.get(item.proposal_id)) && task !== "goal/" + item.goal_id) return false;
     return true;
   });
@@ -230,13 +244,14 @@ function bindObservation() {
     button.onclick = () => {
       observation.type = button.dataset.filter;
       if (observation.type === "event") $("filter-pair").value = "";
+      else $("filter-version").value = "";
       renderObservation(true);
     };
   }
-  for (const name of ["member", "pair", "task"]) $("filter-" + name).onchange = () => renderObservation(true);
+  for (const name of ["member", "pair", "task", "version"]) $("filter-" + name).onchange = () => renderObservation(true);
   $("clear-filters").onclick = () => {
     observation.type = "all";
-    for (const name of ["member", "pair", "task"]) $("filter-" + name).value = "";
+    for (const name of ["member", "pair", "task", "version"]) $("filter-" + name).value = "";
     renderObservation(true);
   };
 }

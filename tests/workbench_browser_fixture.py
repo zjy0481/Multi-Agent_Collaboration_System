@@ -7,13 +7,18 @@ import sys
 from tempfile import mkdtemp
 
 import uvicorn
+from pytest import MonkeyPatch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from collaboration_runtime.api import create_app
 from collaboration_runtime.teams import LeadDecision
-from test_collaboration import OPERATOR, Sandbox
+from offline_runtime import isolate_configuration
+from test_collaboration import OPERATOR
+from test_harness_pipeline import Pipeline
+from test_scheduler import current_delivery
+from test_workspace import MemorySandbox
 
 
 async def first_member(roles):
@@ -23,7 +28,22 @@ async def first_member(roles):
 class BrowserModel:
     """Exercise real delivery, tool use and clarification resume without a remote model."""
 
+    def __init__(self):
+        self.pipeline = Pipeline()
+
     async def complete(self, messages, tools):
+        if tools:
+            p = current_delivery(messages)
+            team = self.app.state.teams.get(p["delivery"]["team_id"])
+            if team["name"] == "四角色回放":
+                flow = self.pipeline
+                flow.lead = next(m for m in team['members'] if m['member_id'] == team['lead_member_id'])
+                flow.owners = [m for m in team['members'] if m != flow.lead]
+                flow.reviewers = [flow.owners[1], flow.lead, flow.lead]
+                flow.files = ["app.txt", "check.txt", "release.txt"]
+                return await flow.complete(messages, tools)
+        else:
+            return {"role": "assistant", "content": "交付已记录"}
         last = messages[-1]
         done = {"role": "assistant", "content": "Done"}
         if last["role"] != "user":
@@ -40,6 +60,8 @@ class BrowserModel:
         if message.get("kind") == "assignment" and message["text"] == "整理摘要":
             calls = [call("register_goal", source_message_id=source),
                      call("ask_human", source_message_id=source, text="摘要需要多长？", private=True)]
+        elif message.get("kind") == "assignment" and message["text"] == "先确认再登记":
+            calls = [call("ask_human", source_message_id=source, text="是否输出表格？", private=True)]
         elif payload.get("delivery", {}).get("purpose") == "clarification.resume":
             calls = [call("send_message", recipient_id="local-operator",
                           text="已收到长度要求：" + payload["answers"][0]["text"])]
@@ -52,8 +74,11 @@ if __name__ == "__main__":
     root = ROOT / ".tmp"
     root.mkdir(exist_ok=True)
     directory = Path(mkdtemp(prefix="browser-", dir=root))
-    application = create_app(model=BrowserModel(), sandbox=Sandbox(), state_dir=directory,
+    isolate_configuration(directory, MonkeyPatch())
+    model = BrowserModel()
+    application = create_app(model=model, sandbox=MemorySandbox(), state_dir=directory,
                              bootstrap=first_member, operator_token=OPERATOR)
+    model.app = application
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         print(sock.getsockname()[1], flush=True)
