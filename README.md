@@ -32,7 +32,7 @@ if (-not (Test-Path -LiteralPath '.env')) {
 | `opencode` | `OPENCODE_API_KEY` | 默认 OpenCode Go 的 `deepseek-v4.1-flash`，可修改 `[opencode].model` |
 
 - OpenCode 使用 [Go 订阅的 Console API](https://opencode.ai/docs/console/go/)，不调用 OpenCode CLI。请使用 Go 工作区的 Key，以及支持 Chat Completions 和工具调用的模型；默认 DeepSeek 模型可能需要管理员在 Console 隐私设置中允许 `Global` 区域。
-- OpenCode Go 的 `deepseek-v4.1-flash` 在短协调时关闭思考，在实现与审核时开启思考并使用 `max`。DeepSeek 官方 API 和 OpenCode Go 上的其他 DeepSeek 模型显式关闭思考模式。运行记录区分 `course`、`deepseek` 和 `opencode`。`COLLABORATION_MODEL_MODE=course` 是兼容旧配置的联网模式，会读取 `llm.toml`，设为 `mock` 则始终离线。缺少所选 Key 时启动报错，不会换用其他供应商。
+- 在 DeepSeek 官方 API 和 OpenCode Go 的 DeepSeek 模型上，正式规划、实现、测试、审核和故障重排都用 `max`。短协调关闭思考，普通聊天沿用相应模型的默认配置。切换到其他模型前请确认它支持相关参数。运行记录区分 `course`、`deepseek` 和 `opencode`。`COLLABORATION_MODEL_MODE=course` 是兼容旧配置的联网模式，会读取 `llm.toml`，设为 `mock` 则始终离线。缺少所选 Key 时启动报错，不会换用其他供应商。
 - 切换后，新供应商可能收到既有会话历史。建议先结束进行中的回合；若不希望转发旧会话，可用新的 `COLLABORATION_STATE_DIR` 启动。课程 HKGAI 专项测试仍需选择 `hkgai`。
 
 ### 设置自动检查点
@@ -93,7 +93,7 @@ $team.members | Select-Object role_id, name
 
 1. 在「团队群聊」点击「下达任务」，输入要求，或点击回形针导入 `.md` 或 `.txt` 任务正文。核对后点击「下达任务」。文件仅填入编辑框，每条消息最多 12000 字。按 Enter 发送，Shift + Enter 换行。
 2. 正式任务会交给 Lead 登记。输入 `@` 选择成员可让他们同步接收。聊天中提出的需求可以在原群聊消息上点「转为任务」，已回答的问题会随原消息保留。未答问题需要先答复，私聊内容不会因此发到群里。要更改已下达的要求，在原任务卡片选择「补充要求」，可勾选在当前工具操作结束后立即应用。
-3. 点击左侧成员打开一对一会话。「进展」默认只记录消息，需要对方处理时用 `@` 点名。私聊只能点名当前对方。遇到提问，点击消息中的「答复」，或从「任务与成果」中的「待答问题」返回对应会话。另发普通消息无法解除该问题的阻塞。
+3. 点击左侧成员打开一对一会话。「进展」默认只记录消息，需要对方处理时用 `@` 点名。私聊只能点名当前对方。已开始的任务可从原卡片点「询问进度」，检查写入 Lead 私聊的草稿后自行发送。已有草稿会保留。遇到提问，点击消息中的「答复」，或从「任务与成果」中的「待答问题」返回对应会话。另发普通消息无法解除该问题的阻塞。
 4. 同一团队内切换会话会保留当前页面的未发草稿。切换团队、重新加载网页或退出登录会清空草稿。第一题结束后可继续布置第二题，沿用既有协作记录。三组角色及题目见[官方样例](<test samples/README.md>)。
 
 ### 3. 观察 Agent 协作
@@ -110,7 +110,9 @@ $team.members | Select-Object role_id, name
 
 请求团队提前展示草稿时，成员可以把已发布的具体版本共享给操作者。「目标与最终成果」会立刻显示「候选预览（未验收）」和下载链接，供正式送审前查看。
 
-遇到暂时的模型故障，工作台会保存进度并安排有限重试。可展开「运行记录」查看谁正在执行、等待什么、是否安排了恢复。答复问题和批准或拒绝外部操作后，平台会继续调度。任务结束后可展开「历史运行记录」，最终版本和可核实的验证范围以交付卡为准。
+展开「运行记录」可对照任务条件和实际执行状态。模型暂时不可用时，平台从检查点有限重试。连续失败后缩小请求，仍未解决的执行或审核交给 Lead 重新安排。纯文字承诺无法解除阻塞。无可执行后续时，平台复查其他工作和等待项，保留已交付版本并显示失败原因。答复问题或处理审批后，平台会继续调度。
+
+Docker 或镜像持续不可用时，「任务与成果」会合并展示同类环境求助。恢复对应依赖后，系统会自动复查，无需再发消息。已开始但结果未知的外部操作需要核实，平台不会盲目重放。分阶段交付、验证要求、恢复期限、报告口径和离线复验见 [Harness 迭代记录](docs/validation/harness-45-iteration.md)。
 
 检索支持上游状态和受控原文读取，具体接入条件见[本地环境配置指南](docs/environment-setup.md)。
 
@@ -120,9 +122,12 @@ $team.members | Select-Object role_id, name
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q tests/test_team_editor.py tests/test_observation.py tests/test_collaboration.py
+.\.venv\Scripts\python.exe -m pytest -q tests/test_harness_replay.py tests/test_work_handoffs.py tests/test_environment_waits.py
 node tests/test_goal_workbench.js
 node tests/test_delivery_workbench.js
 node tests/test_harness_workbench.js
+node tests/chat_handoff.test.js
+node tests/test_team_reconnect.js
 ```
 
 浏览器检查需要本机 Chrome 和 Node.js。测试脚本在 `.tmp` 建立临时数据库，启动独立的回环服务，用模拟模型和工作区执行真实消息调度。以下可选命令把浏览器依赖装在 `.tmp`。
