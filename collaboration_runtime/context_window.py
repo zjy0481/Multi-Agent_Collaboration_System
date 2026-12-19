@@ -80,6 +80,8 @@ def _compact_delivery(message, *, packet_budget=None):
             keep[key] = {k: v for k, v in payload[key].items() if k in
                          ("id", "revision", "submission_id", "review_id", "version", "status")}
     if request := payload.get("review_request"):
+        if "review_state" in payload:
+            keep["review_state"] = payload["review_state"]
         submission = request["submission"]
         keep["review_request"] = {"submission": {
             **{key: submission[key] for key in ("id", "task_id", "task_revision")},

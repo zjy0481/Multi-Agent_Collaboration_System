@@ -19,6 +19,7 @@ from .work_scan import repair_task_deliveries
 STEP_LIMIT_ERROR = "Turn exceeded its model step limit"
 PLAN_LIMIT_ERROR = "Delivery replanning did not produce a registered task"
 REVIEW_INCOMPLETE_ERROR = "Review ended without a formal decision"
+REVIEW_BLOCKED_ERROR = "Review needs Lead coordination"
 RETRY_EVENT_TYPES = {STEP_LIMIT_ERROR: "model.step_limit", REVIEW_INCOMPLETE_ERROR: "review.incomplete"}
 READY_TO_SUBMIT = {"assigned", "ready", "returned"}
 LEASE_SECONDS = 45
@@ -621,6 +622,10 @@ class Recovery:
             self.runtime._event(turn_id, kind, generation=checkpoint['generation'])
         elif status != 'failed' or not self.current(work, payload, preserve_closure_budget=True):
             self._set(turn_id, 'finished', 'superseded')
+            return
+        elif work['error'] == REVIEW_BLOCKED_ERROR and payload.get('review_request'):
+            if not self.handoffs.issue(work, payload, 'review.blocked'):
+                self.handoffs.fail(turn_id)
             return
         else:
             try:

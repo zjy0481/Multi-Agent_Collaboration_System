@@ -64,6 +64,11 @@ def test_tool_batch_breaks_a_stop_streak_and_review_can_pass_sixty_decisions(tmp
                 return tool("submit_result", "submit", {**submission(self.version), "task_id": self.task})
             if payload.get("review_request"):
                 self.checks += 1
+                if self.checks in (21, 41):
+                    return tool("record_review_progress", str(self.checks), {
+                        "updates": [{"criterion": 1, "status": "pending", "evidence": "Output located"}],
+                        "next_criterion": 1, "next_check": "Verify the submitted output",
+                    })
                 if self.checks < 60:
                     return tool("list_artifacts", str(self.checks), {})
                 if self.checks == 60:

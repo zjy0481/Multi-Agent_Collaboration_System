@@ -24,7 +24,8 @@ from .journal import ExecutionJournal, GOAL_CONFIRMATION_PHASE
 from .local_auth import OPERATOR_ID, Principal
 from .model import ContextOverflow, ModelError, ModelPaused, ModelUnavailable, complete_model, model_request_context
 from .progress import OWNER_DELIVERIES, Progress
-from .recovery import READY_TO_SUBMIT, REVIEW_INCOMPLETE_ERROR, STEP_LIMIT_ERROR, Recovery
+from .recovery import READY_TO_SUBMIT, REVIEW_BLOCKED_ERROR, REVIEW_INCOMPLETE_ERROR, STEP_LIMIT_ERROR, Recovery
+from .review_window import DECISION_TOOLS, NOTE, PROGRESS_TOOL, ReviewWindow
 from .resource_limits import GoalModelLimits
 from .sandbox import SandboxError, container_call
 from .teams import TeamNotFound
@@ -117,6 +118,7 @@ class UnknownToolOutcome(Exception):
 
 # These tools either only read or enforce their own stable business request key.
 REPLAYABLE_TOOLS = {
+    NOTE,
     "ask_human", "get_message", "list_participants", "register_goal", "send_message",
     "list_artifacts", "list_workspace_readers", "read_artifact", "read_file", "get_search_result", "get_source",
     "get_git_action", "prepare_git_branch", "request_push",
@@ -939,6 +941,14 @@ class Runtime:
             while phase == "tools" or step < step_budget:
                 self._check_generation(turn)
                 check_scope()
+                review = None
+                if formal and payload.get("review_request"):
+                    review = ReviewWindow(self.db, turn.id, step - int(phase == "tools"), self.max_steps, payload)
+                    if phase == "model" and review.blocker:
+                        with self.db:
+                            self._event(turn.id, "review.blocked", generation=turn.generation, blocker=review.blocker)
+                            self._write_finish(turn.id, "failed", error=REVIEW_BLOCKED_ERROR, history=current)
+                        return
                 if phase == "tools":
                     pause = None
                     proposal_confirmed = False
@@ -950,6 +960,10 @@ class Runtime:
                             check_scope()
                         restriction = tool_restriction(call, scope, payload, refocus=restricted) if scope else None
                         name = call["function"]["name"]
+                        if name == NOTE and (not review or len(current[-1]["tool_calls"]) != 1):
+                            restriction = "Record progress alone during a pending formal review."
+                        if review and review.checkpoint and name not in DECISION_TOOLS:
+                            restriction = "Decision required. Use review_result, record_review_progress or get_task."
                         if not restriction and position in repeats and not (name == "run_command" and files_changed):
                             restriction = ("This exact operation already completed before compaction. No new action "
                                            "was taken. Use the recorded outcome, inspect the file before restoring it, "
@@ -967,7 +981,7 @@ class Runtime:
                         result, pause = await self._apply_tool(
                             role, turn, step, position, call, workspace_id, scheduled=scheduled, pause=pause,
                             candidate=candidate, submitted=batch_submitted, decided=batch_decided,
-                            restriction=restriction,
+                            restriction=restriction, review=review,
                             owner_delivery=bool(delivery_task and member and delivery_task["terms"]["owner_id"] == member.id),
                         )
                         if file_changed(name, result):
@@ -1078,6 +1092,10 @@ class Runtime:
                 if scope:
                     restricted = refocus
                     tools = scope_tools(tools, refocus=restricted, **scope)
+                if review:
+                    tools.append(PROGRESS_TOOL)
+                    if review.checkpoint:
+                        tools = [t for t in tools if t["function"]["name"] in DECISION_TOOLS]
                 call_limit = decision_call_limit(refocus=refocus, maximum=MAX_TOOL_CALLS_PER_DECISION)
                 model_identity = getattr(self.model, "identity", {"mode": "injected", "endpoint": None, "model": None})
                 with self.db:
@@ -1102,6 +1120,8 @@ class Runtime:
                         current.append({"role": "user", "content": new_text})
                     self._advance(turn, step, phase, current)
                     hints = GOAL_NUDGE if nudge else ""
+                    if review:
+                        hints += review.instructions()
                     if nudge and payload.get("review_request"):
                         hints += " Record the outstanding review using review_result for the current submission."
                     if refocus:
@@ -1117,8 +1137,12 @@ class Runtime:
                 if scheduled and goal_id is None:
                     goal_id = self.collaboration.goal_for_message(actor.team_id, message["id"])
                 decision_input = current
+                if review:
+                    # Project the latest receipts without persisting a second copy in history.
+                    view = json.dumps({**payload, "review_state": review.state()}, ensure_ascii=False)
+                    decision_input = [{"role": "user", "content": view}, *current[1:]]
                 if overflowed:
-                    decision_input = [*current, {"role": "user", "content": (
+                    decision_input = [*decision_input, {"role": "user", "content": (
                         f"The previous decision was discarded without execution because it exceeded the host limit "
                         f"of {call_limit} tool calls. Replan within that limit."
                     )}]
@@ -1157,9 +1181,13 @@ class Runtime:
                 step += 1
                 phase = "tools" if count else "model"
                 with self.db:
+                    if review and review.checkpoint:
+                        self._event(turn.id, "review.checkpoint", step=step, generation=turn.generation)
                     self._event(turn.id, "model.completed", step=step, generation=turn.generation,
                                 tool_count=count, refocused=restricted, archived_repeats=repeats)
                     self._advance(turn, step, phase, current)
+                    if not count and review and review.checkpoint:
+                        continue
                     if not count and not self.journal.checkpoint(turn.id)["pending"]:
                         reply = assistant.get("content")
                         if scheduled and payload.get("review_request") and member is not None:
@@ -1307,7 +1335,8 @@ class Runtime:
         return None
 
     async def _apply_tool(self, role, turn, step, position, call, workspace_id, *, scheduled, pause,
-                          candidate=None, submitted=False, decided=False, owner_delivery=False, restriction=None):
+                          candidate=None, submitted=False, decided=False, owner_delivery=False, restriction=None,
+                          review=None):
         self._check_generation(turn)
         name = call["function"]["name"]
         call_id = call["id"]
@@ -1382,9 +1411,12 @@ class Runtime:
 
         try:
             close_call = CloseGoalCall(turn, step, position, call_id) if name == "close_goal" else None
-            result = await self._execute_tool(role, turn, call_id, name, arguments, workspace_id, scheduled,
-                                              close_call=close_call, prior_effect=effect,
-                                              on_task_result=record_result)
+            if name == NOTE and review:
+                result = review.record(arguments)
+            else:
+                result = await self._execute_tool(role, turn, call_id, name, arguments, workspace_id, scheduled,
+                                                  close_call=close_call, prior_effect=effect,
+                                                  on_task_result=record_result)
             outcome = "success" if result.get("ok") else "error"
             if name in ("create_file", "update_file", "apply_patch") and file_changed(name, result):
                 command_status["workspace_changed"] = True

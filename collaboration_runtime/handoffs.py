@@ -112,8 +112,17 @@ class Handoffs:
                                             (row["turn_id"],)).fetchone())
 
     def describe(self, row):
-        return {"stage": row["stage"], "cause": row["failure"],
-                "can_resume": self.can_resume(row, self._checkpoint(row))}
+        result = {"stage": row["stage"], "cause": row["failure"],
+                  "can_resume": self.can_resume(row, self._checkpoint(row))}
+        if row["failure"] == "review.blocked":
+            event = self.db.execute("""
+                SELECT payload FROM events WHERE turn_id=? AND type='review.blocked'
+                AND json_extract(payload,'$.generation')=? ORDER BY seq DESC LIMIT 1
+            """, (row["turn_id"], row["generation"])).fetchone()
+            if event:
+                # Never forward private review notes, command output or test logs.
+                result["review"] = json.loads(event[0])["blocker"]
+        return result
 
     def resume(self, role, turn, arguments, record):
         """Only the authenticated Lead can resume this exact obligation."""
