@@ -48,7 +48,7 @@ const peers = () => state.participants.filter(p => p.id !== state.actor);
 const agents = () => state.participants.filter(p => p.id !== "local-operator");
 const statusLabel = { idle: "空闲", queued: "待处理", running: "工作中", waiting_human: "等待答复",
   waiting_environment: "等待环境", replanning: "重新规划",
-  waiting_approval: "等待审批", retrying: "正在恢复", blocked: "需要维护", paused: "已暂停" };
+  waiting_approval: "等待审批", retrying: "正在恢复", blocked: "暂时受阻", paused: "已暂停" };
 const goalLabel = {active: "活动中", queued: "排队中", completed: "已完成", failed: "未完成", cancelled: "已取消", timed_out: "已超时"};
 
 function element(tag, text, cls) {
@@ -344,7 +344,12 @@ async function refreshActivity() {
       refreshQuestions();
     }
     const assignmentsChanged = JSON.stringify(state.assignments) !== JSON.stringify(data.assignments);
-    const workflowChanged = JSON.stringify(state.workflow) !== JSON.stringify(data.workflow || {});
+    const previousWorkflow = state.workflow || {};
+    const nextWorkflow = data.workflow || {};
+    const workflowChanged = JSON.stringify(previousWorkflow) !== JSON.stringify(nextWorkflow);
+    const workflowStructureChanged =
+      JSON.stringify(workflowStructureSnapshot(previousWorkflow)) !==
+      JSON.stringify(workflowStructureSnapshot(nextWorkflow));
     const promotionChanged = JSON.stringify([state.promotable, state.promotions]) !== JSON.stringify([data.promotable || [], data.promotions || {}]);
     const rosterChanged = data.version !== state.activityVersion;
     const statusChanged = JSON.stringify(agents()) !== JSON.stringify(data.members);
@@ -353,21 +358,28 @@ async function refreshActivity() {
     state.assignments = data.assignments || {};
     state.promotable = data.promotable || [];
     state.promotions = data.promotions || {};
-    state.workflow = data.workflow || {};
+    state.workflow = nextWorkflow;
     if (JSON.stringify(state.environmentRequests) !== JSON.stringify(data.environment_requests || [])) {
       state.environmentRequests = data.environment_requests || [];
       renderAttention();
     }
-    if (workflowChanged) state.executionDirty = true;
+    // A waiting question can stay first in the goal summary while a different role streams.
+    // Check visible task labels on the existing poll, even if the summary has not changed.
+    const activeTask = state.deliveryTasks.some(task => task.goal_status === "active" &&
+      ["running", "reviewing"].includes(task.execution?.status));
+    if (workflowStructureChanged || statusChanged ||
+        (!state.executionRefresh && (workflowChanged || activeTask))) state.executionDirty = true;
     if (state.deliveryLoad === "retry") refreshDeliveries(state.team, generation);
     else if (!state.deliveryLoad && state.executionDirty) refreshExecutionLabels();
     if (rosterChanged || statusChanged) {
       renderNavigation();
       if (state.view === "observe") renderObservation();
     }
-    if (assignmentsChanged || rosterChanged || promotionChanged || workflowChanged) {
+    if (assignmentsChanged || rosterChanged || promotionChanged || workflowStructureChanged) {
       renderMessages();
       renderGoals();
+    } else if (workflowChanged) {
+      syncWorkflowRuntimeViews();
     }
   } catch (err) {
     if (generation !== state.generation || request !== state.activityFetch) return;

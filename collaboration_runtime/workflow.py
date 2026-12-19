@@ -2,7 +2,9 @@
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
+import time
 
+from .journal import WORK_TURNS
 from .local_auth import OPERATOR_ID, Principal
 
 
@@ -27,7 +29,7 @@ DETAIL = {
     "blocked": "自动恢复已暂停，已保留现有成果。需要维护人员检查。",
     "handoff": "已保留进度，负责人正在安排下一步。",
     "revision": "正在等待任务修订获得确认。",
-    "exhausted": "本阶段自动恢复失败。系统将在 90 秒后复查，若仍无可执行的工作，将保留成果并结束目标。",
+    "exhausted": "本阶段自动恢复失败。系统将在 90 秒后复查剩余工作。若届时仍无法继续，将结束目标并保留运行记录和已有成果。",
     "finished": "本阶段已处理。",
     "superseded": "工作状态已变化，已跳过旧操作。",
     "publication": "已保存一个交付版本。",
@@ -44,7 +46,21 @@ PRIORITY = ("waiting_human", "waiting_approval", "waiting_environment", "blocked
             "waiting_dependencies")
 
 
-def _projection(row):
+def _live_activity(runtime, row):
+    turn = runtime.active.get(row["session_id"])
+    if not turn or turn.id != row["turn_id"] or turn.generation != row["generation"]:
+        return None
+    signal = turn.model_activity
+    if not signal or signal["phase"] not in ("waiting", "reasoning", "answer", "tool"):
+        return None
+    return {"phase": signal["phase"], "started_at": iso(signal["started_at"]),
+            "last_output_at": iso(signal["last_output_at"]),
+            "idle_timeout_seconds": signal["idle_timeout_seconds"],
+            "prolonged": time.time() - signal["started_at"] >= 240,
+            "repetitive": bool(signal["repetitive"])}
+
+
+def _projection(row, runtime=None):
     state, reason = row["state"], row["reason"]
     intent = json.loads(row["action_key"] or "[]")
     if reason in ("handoff", "revision"):
@@ -56,10 +72,21 @@ def _projection(row):
               "next_attempt_at": iso(row["next_at"]) if state in ("retrying", "waiting_environment") else None}
     if reason == "handoff" and row["next_at"]:
         result.update(expires_at=iso(row["next_at"]), detail="正在等负责人接手，5 分钟内无人领取将自动复核。")
+    if runtime is not None:
+        if getattr(runtime.model, "paused_reason", None) and state in ("running", "queued", "retrying", "reviewing"):
+            result.update(status="blocked", detail=DETAIL["paused"], next_attempt_at=None)
+        elif state in ("running", "reviewing") and (signal := _live_activity(runtime, row)):
+            result["model_activity"] = signal
+        if result["status"] in ("running", "reviewing", "retrying", "replanning"):
+            fact = runtime.db.execute(f"""SELECT kind, occurred_at FROM work_evidence
+                WHERE turn_id IN ({WORK_TURNS}) AND kind != 'edit'
+                ORDER BY occurred_at DESC LIMIT 1""", {"turn": row["turn_id"]}).fetchone()
+            if fact and fact["kind"] in DETAIL:
+                result["last_progress"] = {"detail": DETAIL[fact["kind"]], "at": fact["occurred_at"]}
     return result
 
 
-def task_execution(db, task):
+def task_execution(db, task, runtime=None):
     """Called only after task visibility is established. Never return raw events."""
     row = db.execute("""SELECT r.*,m.role_id FROM work_recovery r JOIN members m USING(session_id)
             JOIN team_goals g ON g.source_message_id=r.source_id AND g.team_id=m.team_id
@@ -67,17 +94,18 @@ def task_execution(db, task):
               AND json_extract(r.action_key,'$[1]') IN ('owner','review','recheck')
               AND json_extract(r.action_key,'$[2]')=? AND json_extract(r.action_key,'$[3]')=?
             ORDER BY r.updated_at DESC LIMIT 1""", (task["goal_id"], task["id"], task["revision"])).fetchone()
-    return _projection(row) if row else None
+    return _projection(row, runtime) if row else None
 
 
 def _records(db, source_id, team_id):
     result = []
     for row in db.execute("""SELECT m.role_id, e.type, e.payload FROM work_recovery r
         JOIN members m USING(session_id) JOIN events e ON e.turn_id=r.turn_id
-        WHERE r.source_id=? AND m.team_id=? AND e.type IN ('work.transition','work.progress','work.stalled','work.narrowed')
+        WHERE r.source_id=? AND m.team_id=? AND e.type IN ('work.transition','work.progress','work.stalled',
+                                                            'work.narrowed','work.focused')
         ORDER BY e.seq DESC LIMIT 12""", (source_id, team_id)):
         data = json.loads(row["payload"])
-        reason = {"work.stalled": "stalled", "work.narrowed": "refocused"}.get(
+        reason = {"work.stalled": "stalled", "work.narrowed": "refocused", "work.focused": "refocused"}.get(
             row["type"], data.get("reason", data.get("kind")))
         if reason in DETAIL:
             result.append({"at": data.get("occurred_at"), "role_id": row["role_id"],
@@ -94,11 +122,8 @@ def activity(runtime, team_id, members):
             LEFT JOIN goal_terminal_facts f ON f.source_message_id=r.source_id
             WHERE m.team_id=? AND f.source_message_id IS NULL AND r.state!='finished'
             ORDER BY r.updated_at DESC""", (team_id,)):
-        projected = _projection(row)
+        projected = _projection(row, runtime)
         state = projected["status"]
-        if getattr(runtime.model, "paused_reason", None) and state in ("running", "queued", "retrying", "reviewing"):
-            state = "blocked"
-            projected.update(status=state, detail=DETAIL["paused"], next_attempt_at=None)
         member = by_role[row["role_id"]]
         if member["status"] in ("idle", "paused", "retrying") and state in ("retrying", "blocked", "waiting_environment", "replanning"):
             member["status"] = state
@@ -106,7 +131,8 @@ def activity(runtime, team_id, members):
 
     result = {}
     for source, items in by_source.items():
-        first = min(items, key=lambda i: (PRIORITY.index(i["status"]), i["next_attempt_at"] or ""))
+        first = min(items, key=lambda i: (PRIORITY.index(i["status"]), "model_activity" not in i,
+                                          i["next_attempt_at"] or ""))
         result[source] = {**first, "records": _records(db, source, team_id)}
     for row in db.execute("""SELECT id, source_message_id, created_at, status FROM team_goals
             WHERE team_id=? AND status IN ('queued','active')""", (team_id,)):

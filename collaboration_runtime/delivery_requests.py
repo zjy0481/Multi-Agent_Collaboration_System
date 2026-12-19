@@ -117,7 +117,7 @@ class DeliveryRequests:
                 continue
             tasks.append({'id': task['id'], 'goal_id': task['goal_id'], 'revision': task['revision'],
                           'goal_status': goal['status'],
-                          'execution': task_execution(self.db, task),
+                          'execution': task_execution(self.db, task, self.collaboration.runtime),
                           'owner_id': task['terms']['owner_id'], 'reviewer_id': task['terms']['reviewer_id'],
                           'status': self.delegation.results.status(task), 'request': self._projection(row) if row else None})
         return {'tasks': tasks}

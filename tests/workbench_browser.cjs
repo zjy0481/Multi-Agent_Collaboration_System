@@ -390,6 +390,47 @@ async function main() {
     await capture(page, "active");
     await page.close();
   });
+  await check("long reasoning, live tool transition and automatic recovery preserve a user's open work", async () => {
+    const page = await openTeam();
+    try {
+      const source = (await request(base + "/snapshot")).goals.find(g => g.status === "active").source_message_id;
+      const at = seconds => new Date(Date.now() - seconds * 1000).toISOString();
+      const stable = {role_id: "author", status: "running", detail: "正在处理任务。", updated_at: at(425),
+        last_progress: {at: at(427), detail: "已检查工作区改动。"},
+        records: [{at: at(427), detail: "已检查工作区改动。", role_id: "author", kind: "checked_change"}]};
+      const activity = {phase: "reasoning", prolonged: true, repetitive: false,
+        started_at: at(420), last_output_at: at(1), idle_timeout_seconds: 180};
+      let view = {...stable, model_activity: activity};
+      await page.route("**/activity", async route => {
+        const response = await route.fetch();
+        const data = await response.json();
+        await route.fulfill({response, json: {...data, workflow: {...data.workflow, [source]: view}}});
+      });
+      await page.locator("#tasks-tab").click();
+      const live = page.locator(`#goals [data-work-live="${source}"]`);
+      await live.getByText("模型正在推理", {exact: true}).waitFor({timeout: 12000});
+      assert(!(await live.innerText()).includes("长时间无有效输出"));
+      await live.locator("summary").click();
+      const history = await live.locator("details").elementHandle();
+      const draft = page.locator("#delivery-list .manual-delivery");
+      await draft.locator("summary").click();
+      await draft.locator("textarea").fill("out/preserve.txt");
+      await capture(page, "stream-progress");
+      view = {...stable, model_activity: {...activity, phase: "tool", last_output_at: at(0)}};
+      await live.getByText("模型正在生成工具参数", {exact: true}).waitFor({timeout: 12000});
+      assert(await history.evaluate(el => el.isConnected && el.open));
+      assert.equal(await draft.locator("textarea").inputValue(), "out/preserve.txt");
+      await page.setViewportSize({width: 360, height: 740});
+      await live.locator(".model-activity").scrollIntoViewIfNeeded();
+      assert(await live.locator(".model-activity").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      await capture(page, "stream-progress-mobile");
+      view = {...stable, status: "retrying", detail: "请求中断，系统将自动继续。", next_attempt_at: at(-30)};
+      await live.getByText("系统正在恢复", {exact: true}).waitFor({timeout: 12000});
+      assert(!(await live.innerText()).includes("正在生成工具参数"));
+      assert.equal(await draft.locator("textarea").inputValue(), "out/preserve.txt");
+      await capture(page, "stream-retry-mobile");
+    } finally { await page.close(); }
+  });
   await check("an open timeline follows late goal registration without losing the selected filters", async () => {
     const page = await openTeam();
     try {

@@ -6,6 +6,7 @@ import math
 
 from .collaboration import READABLE_MESSAGE
 from .local_auth import OPERATOR_ID
+from .telemetry import safe_stream_metrics
 
 
 INPUT_FIELDS = ("message_chars", "tool_chars", "tools", "available_tools", "max_calls",
@@ -67,8 +68,12 @@ def _context_adjustment(payload):
 class _HarnessMetrics:
     """Count only events selected by the report's delivery ACL and time cutoff."""
 
-    def __init__(self, accepted):
+    def __init__(self, accepted, assigned_at):
         self.accepted = set(accepted)
+        self.assigned_at = assigned_at
+        self.first = {}
+        self.active_ms = Counter()
+        self.longest_active_ms = None
         self.by_task = {}
         self.other_tokens = []
         self.counts = Counter()
@@ -84,6 +89,17 @@ class _HarnessMetrics:
     def record(self, row, event, data, when):
         turn = row["turn_id"]
         task_id = row["task_id"]
+        if key := row["work_key"]:
+            # Sum active decision and tool time, not operator waits, backoff, or time in the queue.
+            if event in ("model.timing", "tool.timing") and _measurement(data.get("duration_ms")):
+                self.active_ms[key] += data["duration_ms"]
+                self.longest_active_ms = max(self.longest_active_ms or 0, self.active_ms[key])
+            if event == "work.progress":
+                self.active_ms[key] = 0
+            if event == "tool.timing" and data.get("workspace_changed") is True:
+                self.first["write"] = min(when, self.first.get("write", when))
+            if event == "work.progress" and data.get("kind") in ("verified", "checked_change", "finding"):
+                self.first["check"] = min(when, self.first.get("check", when))
         if event in ("model.timing", "model.attempt"):
             tokens = _usage(data).get("total_tokens")
             if task_id in self.accepted:
@@ -151,6 +167,9 @@ class _HarnessMetrics:
         accepted_tokens = _observed(self.by_task.values(), "total_reported_tokens")
         request_wait = _observed(attempts, "request_wait_ms")
         response_handling = _observed(attempts, "response_handling_ms")
+        streams = [a for a in attempts if a.get("streamed")]
+        milestones = {key: round(max(0, (value - self.assigned_at).total_seconds()), 3)
+                      for key, value in self.first.items()}
         input_sizes = {}
         for field in INPUT_FIELDS:
             values = _observed(inputs, field)
@@ -160,6 +179,18 @@ class _HarnessMetrics:
                                    if t["name"] in VALIDATION_TOOLS)
         return {
             "model_decisions": len(models), "model_attempts": len(attempts),
+            "streamed_attempts": len(streams),
+            "stream_failures": dict(Counter(a.get("stream_failure") or a.get("timeout_phase") or a["outcome"]
+                                            for a in streams if a["outcome"] != "success")),
+            "time_to_first_write_seconds": milestones.get("write"),
+            "time_to_first_check_seconds": milestones.get("check"),
+            "longest_active_without_progress_seconds": (
+                round(self.longest_active_ms / 1000, 3) if self.longest_active_ms is not None else None),
+            "interrupted_streams": sum(a["outcome"] in ("stream_error", "timeout", "decision_timeout") for a in streams),
+            "repetitive_streams": sum(bool(a.get("repetitive")) for a in streams),
+            "high_reasoning_attempts": sum(t >= 32768 for t in _observed(usages, "reasoning_tokens")),
+            "longest_silence_ms": max(_observed(streams, "max_silence_ms"), default=None),
+            "longest_first_output_ms": max(_observed(streams, "first_output_ms"), default=None),
             "model_input_observations": len(inputs), "model_input_sizes": input_sizes,
             "request_wait_seconds": _seconds(request_wait), "request_wait_attempts": len(request_wait),
             "response_handling_seconds": _seconds(response_handling),
@@ -312,7 +343,7 @@ def project_latency(collaboration, team, actor, assignment, goal, ended_at, acce
     )
     message_ids = scope["message_ids"]
     rows = db.execute(f"""
-        SELECT s.turn_id, s.session_id, d.message_id, d.purpose, m.created_at,
+        SELECT s.turn_id, s.session_id, d.message_id, d.purpose, m.created_at, w.action_key AS work_key,
             CASE WHEN json_extract(w.action_key,'$[1]') IN ('owner','review','replan','recheck')
                  THEN json_extract(w.action_key,'$[2]') END AS task_id
         FROM scheduled_turns s JOIN message_deliveries d USING(event_id, session_id, purpose)
@@ -328,7 +359,7 @@ def project_latency(collaboration, team, actor, assignment, goal, ended_at, acce
           "terminal_event": terminal_event_id}).fetchall()
     queues, models, summaries, tools, attempts, inputs, adjustments = [], [], [], [], [], [], []
     visible_attempts = set()
-    metrics = _HarnessMetrics(accepted_tasks)
+    metrics = _HarnessMetrics(accepted_tasks, datetime.fromisoformat(assignment["created_at"]))
     members = {member["session_id"]: member["member_id"] for member in team["members"]}
     end = datetime.fromisoformat(ended_at) if ended_at else None
     message_metrics, replan_ids = _message_metrics(db, team_id, actor, assignment["id"], scope, end, terminal_event_id)
@@ -354,7 +385,7 @@ def project_latency(collaboration, team, actor, assignment, goal, ended_at, acce
                              AND type IN ('turn.started','turn.execution_started','model.timing','tool.timing',
                                           'model.attempt','work.transition','model.retry_requested','work.effect_reused',
                                           'model.context_compacted','model.context_retained','model.input',
-                                          'environment.requested') ORDER BY seq""",
+                                          'environment.requested','work.progress') ORDER BY seq""",
                             (row["turn_id"], through, through)).fetchall()
         if through is not None and not events:
             continue
@@ -410,6 +441,7 @@ def project_latency(collaboration, team, actor, assignment, goal, ended_at, acce
             item = {**base, "seconds": elapsed_ms / 1000 if _measurement(elapsed_ms) else None,
                     "outcome": payload["outcome"]}
             if event["type"] == "model.attempt":
+                item.update(safe_stream_metrics(payload))
                 item.update(_measurements(payload, ("attempt", "http_status", "decision_timeout_ms",
                                                    "decision_remaining_ms", "retry_after_seconds",
                                                    "request_wait_ms", "response_handling_ms")))

@@ -165,11 +165,282 @@ function addResultNotes(parent, title, notes) {
 
 const runLabels = {
   waiting_environment: "等待环境恢复", replanning: "重新规划",
-  running: "正在处理", retrying: "正在恢复", blocked: "需要维护", waiting_dependencies: "等待依赖",
+  running: "正在处理", retrying: "正在恢复", blocked: "暂时受阻", waiting_dependencies: "等待依赖",
   waiting_human: "等待答复", waiting_approval: "等待审批", reviewing: "审核中", queued: "排队中",
 };
 const goalEnded = goal => ["completed", "failed", "cancelled", "timed_out"].includes(goal?.status);
 const assignmentEnded = id => ["cancelled", "registration_failed"].includes(state.assignments[id]);
+
+const modelPhaseLabels = {
+  waiting: "等待模型首个有效响应",
+  reasoning: "模型正在推理",
+  answer: "模型正在生成回答",
+  tool: "模型正在生成工具参数",
+};
+const modelActiveStatuses = new Set(["running", "reviewing"]);
+const modelProgressStatuses = new Set(["running", "reviewing", "retrying", "replanning"]);
+const activityViews = new Set();
+let activityTimer = null;
+
+function parseActivityTime(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const text = value.trim();
+  const explicitZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(text);
+  const parsed = Date.parse(explicitZone ? text : text + "Z");
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function durationLabel(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  if (total < 300) return `${total} 秒`;
+  if (total < 3600) return `${Math.floor(total / 60)} 分 ${total % 60} 秒`;
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  return `${hours} 小时 ${minutes} 分 ${total % 60} 秒`;
+}
+
+function timeoutLabel(seconds) {
+  return `${Number.isInteger(seconds) ? seconds : Math.round(seconds * 10) / 10} 秒`;
+}
+
+function modelActivityState(work, now = Date.now()) {
+  if (!work || typeof work !== "object" || !modelActiveStatuses.has(work.status)) return null;
+  const raw = work.model_activity;
+  if (!raw || typeof raw !== "object") return null;
+  const label = Object.hasOwn(modelPhaseLabels, raw.phase) && modelPhaseLabels[raw.phase];
+  const startedAt = parseActivityTime(raw.started_at);
+  const timeoutSeconds = raw.idle_timeout_seconds;
+  if (!label || startedAt === null || typeof timeoutSeconds !== "number" ||
+      !Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) return null;
+  const lastOutputAt = raw.last_output_at == null ? null : parseActivityTime(raw.last_output_at);
+  return {
+    phase: raw.phase, label, startedAt, lastOutputAt, timeoutSeconds,
+    timeoutMs: timeoutSeconds * 1000,
+    prolonged: raw.prolonged === true, repetitive: raw.repetitive === true,
+  };
+}
+
+function safeProgressState(work) {
+  if (!work || typeof work !== "object" || !modelProgressStatuses.has(work.status)) return null;
+  const raw = work.last_progress;
+  if (!raw || typeof raw !== "object" || typeof raw.detail !== "string") return null;
+  const at = parseActivityTime(raw.at);
+  const detail = raw.detail.replace(/\s+/g, " ").trim();
+  if (at === null || !detail) return null;
+  const chars = Array.from(detail);
+  return {
+    at,
+    rawAt: raw.at.trim(),
+    detail: chars.length > 160 ? chars.slice(0, 160).join("") + "…" : detail,
+  };
+}
+
+function workflowStructureSnapshot(workflow) {
+  const result = {};
+  for (const [source, work] of Object.entries(workflow || {})) {
+    if (!work || typeof work !== "object") {
+      result[source] = work;
+      continue;
+    }
+    const {model_activity, last_progress, ...stable} = work;
+    result[source] = stable;
+  }
+  return result;
+}
+
+function setActivityText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function registerActivityView(view) {
+  activityViews.add(view);
+  if (activityTimer === null && typeof setInterval === "function") {
+    activityTimer = setInterval(() => tickActivityViews(Date.now()), 1000);
+  }
+}
+
+function updateActivityView(view, now) {
+  if (view.kind === "model") {
+    const elapsedMs = Math.max(0, now - view.startedAt);
+    const idleBase = view.lastOutputAt == null ? view.startedAt : Math.max(view.startedAt, view.lastOutputAt);
+    const idleMs = Math.max(0, now - idleBase);
+    const remainingMs = view.timeoutMs - idleMs;
+    const elapsedSeconds = Math.floor(elapsedMs / 1000);
+    setActivityText(view.elapsed, `${view.phase === "waiting" ? "已等待" : "已持续"} ${durationLabel(elapsedSeconds)}`);
+    if (view.idle) setActivityText(view.idle, `距上次有效输出 ${durationLabel(Math.floor(idleMs / 1000))}`);
+    if (remainingMs > 0) {
+      const remaining = durationLabel(Math.ceil(remainingMs / 1000));
+      setActivityText(view.remaining,
+        `等待输出还剩 ${remaining} · 超过 ${view.timeoutLabel}无有效输出将自动恢复`);
+    } else if (idleMs > view.timeoutMs) {
+      setActivityText(view.remaining, `已超过 ${view.timeoutLabel}无有效输出，系统将自动恢复`);
+    } else {
+      setActivityText(view.remaining, `无有效输出已满 ${view.timeoutLabel}，系统将自动恢复`);
+    }
+  } else if (view.kind === "recovery") {
+    if (view.targetAt === null) {
+      setActivityText(view.remaining, "等待系统自动继续");
+    } else if (view.targetAt > now) {
+      setActivityText(view.remaining, `剩余 ${durationLabel(Math.ceil((view.targetAt - now) / 1000))}`);
+    } else {
+      setActivityText(view.remaining, "已到计划尝试时间，即将继续");
+    }
+  } else if (view.kind === "progress") {
+    const age = Math.max(0, now - view.at);
+    setActivityText(view.node, `${durationLabel(Math.floor(age / 1000))}前`);
+  }
+}
+
+function tickActivityViews(now = Date.now()) {
+  for (const view of activityViews) {
+    if (!view.node.isConnected) {
+      activityViews.delete(view);
+      continue;
+    }
+    if (!document.hidden) updateActivityView(view, now);
+  }
+  if (!activityViews.size && activityTimer !== null) {
+    if (typeof clearInterval === "function") clearInterval(activityTimer);
+    activityTimer = null;
+  }
+}
+
+function progressNode(work, now = Date.now()) {
+  const progress = safeProgressState(work);
+  if (!progress) return null;
+  const line = element("p", null, "activity-progress");
+  const age = element("time", null, "activity-progress-age");
+  age.setAttribute("data-activity-field", "progress-age");
+  age.setAttribute("datetime", progress.rawAt);
+  age.dateTime = progress.rawAt;
+  age.title = formatTime(progress.rawAt);
+  line.append(
+    element("span", "最近进展：", "activity-progress-label"),
+    element("span", progress.detail, "activity-progress-detail"),
+    element("span", " · ", "activity-progress-sep"),
+    age,
+  );
+  const view = {node: age, kind: "progress", at: progress.at};
+  registerActivityView(view);
+  updateActivityView(view, now);
+  return line;
+}
+
+function modelActivityNode(work, now = Date.now()) {
+  const activity = modelActivityState(work, now);
+  if (!activity) return null;
+  const classes = ["model-activity", activity.phase];
+  if (activity.prolonged) classes.push("prolonged");
+  if (activity.repetitive) classes.push("repetitive");
+  const panel = element("div", null, classes.join(" "));
+  panel.setAttribute("role", "group");
+  panel.setAttribute("data-activity-view", "model");
+  panel.setAttribute("aria-label", `模型活动：${activity.label}`);
+
+  const status = element("strong", null, "activity-state");
+  status.setAttribute("role", "status");
+  status.append(element("span", activity.label, "activity-name"));
+  if (activity.prolonged) status.append(element("span", "本次响应用时较长", "activity-flag"));
+  if (activity.repetitive) status.append(element("span", "模型输出重复", "activity-flag"));
+
+  const metrics = element("div", null, "activity-metrics");
+  const elapsed = element("span", null, "activity-metric");
+  elapsed.setAttribute("data-activity-field", "elapsed");
+  metrics.append(elapsed);
+  let idle = null;
+  if (activity.lastOutputAt !== null) {
+    idle = element("span", null, "activity-metric");
+    idle.setAttribute("data-activity-field", "idle");
+    metrics.append(idle);
+  }
+  const remaining = element("span", null, "activity-metric activity-remaining");
+  remaining.setAttribute("data-activity-field", "remaining");
+  metrics.append(remaining);
+  panel.append(status, metrics);
+
+  const progress = progressNode(work, now);
+  if (progress) panel.append(progress);
+  const view = {
+    node: panel, kind: "model", phase: activity.phase, startedAt: activity.startedAt,
+    lastOutputAt: activity.lastOutputAt, timeoutMs: activity.timeoutMs,
+    timeoutLabel: timeoutLabel(activity.timeoutSeconds), elapsed, idle, remaining,
+  };
+  registerActivityView(view);
+  updateActivityView(view, now);
+  return panel;
+}
+
+function recoveryNode(work, now = Date.now()) {
+  if (!work || work.status !== "retrying") return null;
+  const rawTarget = typeof work.next_attempt_at === "string" ? work.next_attempt_at.trim() : null;
+  const targetAt = parseActivityTime(rawTarget);
+  const panel = element("div", null, "model-activity recovering");
+  panel.setAttribute("role", "group");
+  panel.setAttribute("aria-label", "系统恢复状态");
+  panel.setAttribute("data-activity-view", "recovery");
+  const status = element("strong", "系统正在恢复", "activity-state");
+  status.setAttribute("role", "status");
+  const metrics = element("div", null, "activity-metrics");
+  const remaining = element("span", null, "activity-metric activity-remaining");
+  remaining.setAttribute("data-activity-field", "recovery");
+  metrics.append(remaining);
+  panel.append(status, metrics);
+  if (targetAt !== null) {
+    const absolute = element("small", null, "activity-next");
+    const time = element("time", formatTime(rawTarget));
+    time.setAttribute("datetime", rawTarget);
+    time.dateTime = rawTarget;
+    absolute.append(element("span", "下一次尝试 · "), time);
+    panel.append(absolute);
+  }
+  const view = {node: panel, kind: "recovery", targetAt, remaining};
+  registerActivityView(view);
+  updateActivityView(view, now);
+  return panel;
+}
+
+function buildModelRuntime(work, now = Date.now()) {
+  const runtime = element("div", null, "model-runtime");
+  const activity = modelActivityNode(work, now);
+  if (activity) {
+    runtime.append(activity);
+    return runtime;
+  }
+  if (work?.status === "retrying") {
+    const recovery = recoveryNode(work, now);
+    if (recovery) runtime.append(recovery);
+  }
+  if (modelProgressStatuses.has(work?.status)) {
+    const progress = progressNode(work, now);
+    if (progress) runtime.append(progress);
+  }
+  return runtime.children.length ? runtime : null;
+}
+
+function appendModelRuntime(card, work) {
+  const runtime = buildModelRuntime(work);
+  if (!runtime) return;
+  card.append(runtime);
+  card._modelRuntimeNode = runtime;
+}
+
+function replaceModelRuntime(card, work) {
+  const next = buildModelRuntime(work);
+  const previous = card._modelRuntimeNode || null;
+  if (previous) {
+    if (next) previous.replaceWith(next);
+    else previous.remove();
+  } else if (next) {
+    card.append(next);
+  }
+  card._modelRuntimeNode = next || null;
+}
+
+function syncWorkflowRuntimeViews() {
+  for (const node of document.querySelectorAll("[data-work-live]")) {
+    replaceModelRuntime(node, state.workflow?.[node.getAttribute("data-work-live")]);
+  }
+}
 
 function renderExecution(node, task, work) {
   const stage = taskStatus[task.status] || task.status;
@@ -180,6 +451,7 @@ function renderExecution(node, task, work) {
   const card = element("section", null, "workflow " + work.status);
   card.append(element("strong", `执行 · ${runLabels[work.status] || "处理中"}`));
   if (work.detail) card.append(element("p", work.detail));
+  appendModelRuntime(card, work);
   if (work.expires_at) card.append(element("small", `接手截止 · ${formatTime(work.expires_at)}`));
   node.append(card);
 }
@@ -199,12 +471,13 @@ async function refreshExecutionLabels() {
       state.executionDirty = true;
       return;
     }
-    for (const task of result.tasks || []) {
-      const current = state.deliveryTasks.find(row => row.id === task.id && row.revision === task.revision);
-      if (!current) continue;
-      current.execution = task.execution;
-      const node = $(`execution-${task.id}`);
-      if (node) renderExecution(node, task, task.execution);
+    const latest = new Map((result.tasks || []).map(task => [task.id, task]));
+    for (const current of state.deliveryTasks) {
+      const task = latest.get(current.id);
+      const same = task && task.revision === current.revision;
+      current.execution = same && task.goal_status === "active" ? task.execution : null;
+      const node = $(`execution-${current.id}`);
+      if (node) renderExecution(node, same ? task : current, current.execution);
     }
   } catch {
     // The next activity poll retries even if its workflow snapshot is unchanged.
@@ -226,12 +499,14 @@ function appendRunStatus(parent, source, goal) {
   title.append(element("span", "", "workflow-dot"), element("strong", current ? `${current.name} · ${status}` : status));
   if (!historical) section.append(title);
   if (!historical && work.detail) section.append(element("p", work.detail));
-  if (!historical && work.status === "retrying" && work.next_attempt_at)
-    section.append(element("small", `下一次尝试 · ${formatTime(work.next_attempt_at)}`));
   if (!historical && work.status === "waiting_environment" && work.next_attempt_at)
     section.append(element("small", `下次复检 · ${formatTime(work.next_attempt_at)}`));
   if (!historical && work.status === "replanning" && work.expires_at)
     section.append(element("small", `接手截止 · ${formatTime(work.expires_at)}`));
+  if (!historical) {
+    appendModelRuntime(section, work);
+    section.setAttribute("data-work-live", source);
+  }
   if (work.records?.length) {
     const records = element("details");
     records.append(element("summary", historical ? "历史运行记录" : "运行记录"));
