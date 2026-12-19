@@ -106,7 +106,7 @@ def test_new_priority_traffic_does_not_starve_yielded_chat(tmp_path):
         assert resumed[1] == ordinary[1]
 
 
-def test_displaced_formal_delivery_has_one_bounded_safe_continuation(tmp_path):
+def test_displaced_chat_gets_a_turn_between_formal_checkpoints(tmp_path):
     import json
     from test_collaboration import send
     from test_delivery_priority import run_one
@@ -161,6 +161,15 @@ def test_displaced_formal_delivery_has_one_bounded_safe_continuation(tmp_path):
             await queue.runtime.active[target[0]].task
 
         client.portal.call(launch_target)
+        # The older chat gets the next slot, then the owner keeps its checkpoint.
+        resumed = client.portal.call(queue._claim_one)
+        assert resumed[1] == old_id
+
+        def finish_chat():
+            with queue.db:
+                queue.runtime._write_finish(old_id, "completed")
+
+        client.portal.call(finish_chat)
         assert client.portal.call(run_one, queue) == target[1]
         assert client.portal.call(run_one, queue) == target[1]
 
@@ -168,11 +177,7 @@ def test_displaced_formal_delivery_has_one_bounded_safe_continuation(tmp_path):
             db = queue.db
             return (db.execute("SELECT status FROM turns WHERE id=?", (target[1],)).fetchone()[0],
                     db.execute("SELECT count(*) FROM artifact_versions").fetchone()[0],
-                    [json.loads(x[0])["source"] for x in db.execute(
-                        "SELECT payload FROM events WHERE turn_id=? AND type='model.retry_requested' ORDER BY seq",
-                        (target[1],))], queue._claim_one()[1])
+                    db.execute("SELECT count(*) FROM events WHERE turn_id=? AND type='work.checkpoint'",
+                               (target[1],)).fetchone()[0])
 
-        status, versions, sources, next_turn = client.portal.call(inspect)
-        assert (status, versions) == ("failed", 1)
-        assert sources == ["automatic", "automatic_displaced"]
-        assert next_turn == old_id
+        assert client.portal.call(inspect) == ("yielded", 1, 3)

@@ -93,7 +93,8 @@ def test_lead_failure_is_finite_and_visible_across_restart(tmp_path, response):
                 base, lead, owner, reviewer, tokens, goal, model.task, model.version = build(client)
             queue = scheduler(client)
             sweep(client, queue, rounds=7)
-            assert len(model.handoffs) == (1 if response == "text" else 3)
+            assert len(model.handoffs) == 3
+            assert len({p["delivery"]["event_id"] for p, _ in model.handoffs}) == 1
             assert model.owner_calls == 4
             entry, = workflow(client, base).values()
             assert entry["status"] == "blocked"
@@ -161,7 +162,7 @@ def test_budget_exhaustion_freezes_failure_after_recheck_and_releases_queue(tmp_
     with TestClient(service(tmp_path, model, Sandbox())) as client:
         base, lead, owner, reviewer, tokens, goal, model.task, model.version = build(client)
         queue = scheduler(client)
-        sweep(client, queue)
+        sweep(client, queue, rounds=5)
         assert rows(client, queue, "SELECT status FROM team_goals") == [{"status": "active"}]
 
         def expire():
@@ -174,7 +175,8 @@ def test_budget_exhaustion_freezes_failure_after_recheck_and_releases_queue(tmp_
         assert len(facts) == 1 and facts[0]["outcome"] == "failed" and facts[0]["actor_kind"] == "host"
         assert "SECRET" not in str(facts)
         assert rows(client, queue, "SELECT status FROM team_goals") == [{"status": "failed"}]
-        assert len(model.handoffs) == 1
+        assert len(model.handoffs) == 3
+        assert "次数已耗尽" not in facts[0]["reason"]
 
 
 def test_lead_and_operator_see_execution_in_addition_to_business_state(tmp_path):
@@ -329,7 +331,7 @@ def test_unclaimed_handoff_has_a_visible_deadline_and_expires_once(tmp_path):
 
         def no_capacity_until_deadline():
             with queue.db:
-                queue.db.execute("UPDATE work_handoffs SET created_at=0")
+                queue.db.execute("UPDATE work_recovery SET next_at=0 WHERE reason='handoff'")
                 queue.runtime.recovery.next_sweep = 0
                 queue.runtime.recovery.maintain()
         client.portal.call(no_capacity_until_deadline)

@@ -115,6 +115,10 @@ class _HarnessMetrics:
             elif event == "model.attempt" and tokens is not None:
                 self.other_tokens.append(tokens)
         if event == "work.transition":
+            if data.get("reason") == "checkpoint":
+                self.counts["extensions"] += 1
+            elif data.get("reason") == "nudged":
+                self.counts["automatic_nudges"] += 1
             if data.get("state") == "retrying":
                 self.waiting.setdefault(turn, when)
             elif began := self.waiting.pop(turn, None):
@@ -215,6 +219,7 @@ class _HarnessMetrics:
             "recovered_turns": len(self.recovered),
             "recovered_turn_ratio": len(self.recovered) / len(self.automatic) if self.automatic else None,
             "recovery_wait_seconds": round(self.wait_seconds, 3), "manual_retries": counts["manual"],
+            "automatic_nudges": counts["automatic_nudges"],
             "checkpoint_extensions": counts["extensions"], "reused_effects": counts["reused"],
             "compacted_contexts": sum(a.get("reduced") is True for a in adjustments),
             "retained_contexts": sum(a.get("reduced") is False for a in adjustments),

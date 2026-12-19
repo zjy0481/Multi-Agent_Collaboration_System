@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from . import goal_budget
 from .chat_delivery import PrivateChatDelivery
 from .progress import OWNER_DELIVERIES
 from .workflow import activity as workflow_activity
@@ -235,6 +236,7 @@ class CollaborationService:
             self.db.execute("ALTER TABLE human_questions ADD COLUMN goal_id TEXT")
         if "closed_at" not in question_columns:
             self.db.execute("ALTER TABLE human_questions ADD COLUMN closed_at TEXT")
+        goal_budget.ensure_tables(self.db)
 
     def team(self, team_id: str, actor: Principal):
         if not actor.is_operator and actor.team_id != team_id:
@@ -311,7 +313,12 @@ class CollaborationService:
             environment = getattr(self.runtime, "environment", None)
             if environment is not None and (requests := environment.requests(team_id)):
                 result["environment_requests"] = requests
+        if requests := goal_budget.pending_requests(self.db, team_id):
+            result["budget_requests"] = requests
         return result
+
+    def decide_budget_request(self, team_id, actor, pause_id, decision):
+        return goal_budget.decide(self, team_id, actor, pause_id, decision)
 
     def _event(self, team_id, event_type, object_id):
         return self.db.execute(

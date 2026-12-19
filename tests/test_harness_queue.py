@@ -272,12 +272,14 @@ def test_temporary_close_block_cannot_reset_recovery(tmp_path, before_wait, inte
         for _ in range(4):
             due(client, queue, sweep=True)
             run_until_idle(client, queue)
-        assert model.attempts == 3
-        assert client.portal.call(closure_plans) == [("blocked", 2)]
+        # A superseded reply never executed a tool and was not a request failure.
+        extra = int(interrupt == "in_flight_reply")
+        assert model.attempts == 3 + extra
+        assert client.portal.call(closure_plans) == [("blocked", 2 + extra)]
         assert acceptance(client, base, lead_token, gid, 2, [("revised", task)]).is_success
         due(client, queue, sweep=True)
         run_until_idle(client, queue)
-        assert model.attempts == 4
+        assert model.attempts == 4 + extra
 
 
 def test_activation_question_binds_running_work_even_when_the_original_brief_is_waiting(tmp_path):
@@ -426,20 +428,11 @@ def test_lead_reads_answers_before_closing_even_with_a_due_retry(tmp_path, sourc
         for _ in range(3):
             sweep()
         if delayed:
-            assert states == ["blocked" if spent else "waiting_human"]
+            assert states == ["waiting_human"]
             assert refused == [True]
             assert sandbox.commands == []
-        if spent:
-            assert not consumed and not model.closed
-            assert lifecycle(client, base, lead_token, gid)["goal"]["status"] == "active"
-            remaining = client.portal.call(lambda: [tuple(row) for row in queue.db.execute("""
-                SELECT w.state,w.attempts,w.next_at,d.status FROM work_recovery w
-                JOIN scheduled_turns s USING(turn_id)
-                JOIN message_deliveries d USING(event_id,session_id,purpose)
-                WHERE s.purpose='clarification.resume'""")])
-            assert remaining == [("blocked", 2, None, "completed" if source == "spent_tool" else "failed")]
-            assert terminate(client, base, OPERATOR, gid, 2, "cancelled").is_success
-            return
+        # The successful question reset prior request failures. The answer must be
+        # consumed, including when the next decision was interrupted by a correction.
         expected = (None, False) if source == "separate" else ("goal.close_ready", True)
         assert consumed == [("需要，请先补充材料", *expected)]
         assert model.closed == 0
@@ -454,7 +447,7 @@ def test_lead_reads_answers_before_closing_even_with_a_due_retry(tmp_path, sourc
         counts = client.portal.call(lambda: tuple(queue.db.execute("""
             SELECT COUNT(DISTINCT action_key), MAX(attempts), COUNT(*) FROM work_recovery
             WHERE json_extract(action_key,'$[1]')='close'""").fetchone()))
-        assert counts == (1, 2 if delayed else 1, 1 if source == "separate" else 3)
+        assert counts == (1, 1 + int(delayed) + int(spent), 1 if source == "separate" else 3)
 
 
 @pytest.mark.parametrize("timeout", [False, True])

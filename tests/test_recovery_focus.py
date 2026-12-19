@@ -1,6 +1,4 @@
-"""A narrower recovery is durable until it earns new evidence."""
-import json
-
+"""Recovery constraints depend on request health and permissions."""
 from fastapi.testclient import TestClient
 
 from collaboration_runtime.model import ModelUnavailable
@@ -50,7 +48,7 @@ def exercise(tmp_path, model):
         return [c["maximum"] for c in calls], sandbox, receipts, rows(client, queue, "SELECT id FROM task_submissions")
 
 
-def test_repeated_lookup_and_raw_edit_do_not_disable_single_action_mode(tmp_path):
+def test_first_successful_decision_restores_normal_calls_after_consecutive_failures(tmp_path):
     class Trial(RecoveryTrial):
         def act(self, index):
             if index <= 2:
@@ -58,8 +56,8 @@ def test_repeated_lookup_and_raw_edit_do_not_disable_single_action_mode(tmp_path
             if index == 3:
                 return tool("get_current_work", "read", {})
             if index == 4:
-                proposal = tool("run_command", "ignored1", {"command": "must-not-run-1"})
-                proposal["tool_calls"] += tool("run_command", "ignored2", {"command": "must-not-run-2"})["tool_calls"]
+                proposal = tool("run_command", "ignored1", {"command": "check-1"})
+                proposal["tool_calls"] += tool("run_command", "ignored2", {"command": "check-2"})["tool_calls"]
                 return proposal
             if index == 5:
                 return tool("create_file", "write", {"path": "result.txt", "content": "checked"})
@@ -68,40 +66,30 @@ def test_repeated_lookup_and_raw_edit_do_not_disable_single_action_mode(tmp_path
 
     model = Trial()
     limits, sandbox, _, submissions = exercise(tmp_path, model)
-    assert limits == [8, 8, 1, 1, 1, 1, 8]
-    assert len(submissions) == 1 and [c for _, c, _ in sandbox.runs] == ["test -s result.txt"]
-    assert "limit of 1 tool" in json.dumps(model.instructions[4])
-    assert "at most 8 tool" not in model.instructions[3][0]["content"]
+    assert limits == [8, 8, 1, 8, 8, 8, 8]
+    assert len(submissions) == 1
+    assert [c for _, c, _ in sandbox.runs] == ["check-1", "check-2", "test -s result.txt"]
+    assert "at most 8 tool" in model.instructions[3][0]["content"]
 
 
-def test_second_replan_without_progress_requires_a_distinct_checkable_step(tmp_path):
+def test_lead_may_repeat_a_step_and_add_optional_guidance(tmp_path):
     original = "Build the service, interface and tests."
-    details = {"completed": "No implementation verified.", "expected_result": "One result.txt file.",
-               "verification": "test -s result.txt", "deferred": "Interface and release."}
+    details = {"verification": "test -s result.txt"}
 
     class Trial(RecoveryTrial):
         def act(self, index):
             if len(self.plans) < 2:
                 raise ModelUnavailable("model request timed out PRIVATE")
-            if len(list(self.plans.values())[-1]) >= 3:
-                return None
-            return tool("get_current_work", "lookup", {})
+            return None
 
         def plan(self, handoff, attempt):
-            if handoff == 1:
-                return tool("resume_work", "legacy", {"next_step": original})
-            if attempt == 1:
-                return tool("resume_work", "vague", {"next_step": "Try the entire thing again."})
-            if attempt == 2:
-                return tool("resume_work", "same", {**details, "next_step": " BUILD the service, interface and tests! "})
-            return tool("resume_work", "focus", {**details, "next_step": "Create only result.txt."})
+            return tool("resume_work", "resume", {"next_step": original, **(details if handoff == 2 else {})})
 
     model = Trial()
     limits, sandbox, receipts, submissions = exercise(tmp_path, model)
     first, second = model.plans.values()
-    assert len(first) == 1 and len(second) == 3
-    assert second[0][0]["requires_narrower_step"] is True
+    assert len(first) == len(second) == 1
+    assert "requires_narrower_step" not in second[0][0]
     assert "PRIVATE" not in str(second)
-    assert not json.loads(second[1][1]["content"])["ok"] and not json.loads(second[2][1]["content"])["ok"]
     assert all(value in str(model.instructions[-1]) for value in details.values())
-    assert len(receipts) == 4 and len(submissions) == 1 and limits[-1] == 1
+    assert len(receipts) == 2 and len(submissions) == 1

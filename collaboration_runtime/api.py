@@ -13,9 +13,9 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from typing import Annotated
+from typing import Annotated, Literal
 
 from .artifacts import ArtifactError, ArtifactNotFound
 from .collaboration import CollaborationForbidden, CollaborationInvalid, CollaborationService, GoalInput, MessageInput
@@ -60,6 +60,11 @@ STATIC = Path(__file__).with_name("static")
 
 class TurnInput(BaseModel):
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12_000)]
+
+
+class BudgetDecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["continue", "stop"]
 
 
 Roster = Annotated[str, StringConstraints(min_length=1, max_length=250_000)]
@@ -147,6 +152,7 @@ Identity = Annotated[Principal, Depends(_authenticated)]
 async def _require_operator(actor: Identity):
     if not actor.is_operator:
         raise HTTPException(status_code=403, detail="This action requires the local operator")
+    return actor
 
 
 async def _team_identity(request: Request, team_id: str, actor: Identity):
@@ -189,9 +195,9 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
         runtime_config = config.get("runtime", {})
         if not isinstance(runtime_config, dict) or runtime_config.keys() - {
                 "max_steps", "context_window_tokens", "output_reserve_tokens",
-                "max_goal_model_decisions", "max_goal_reported_tokens"}:
+                "max_goal_model_decisions", "max_goal_reported_tokens", "max_goal_model_seconds"}:
             raise ValueError("llm.toml [runtime] supports max_steps, context_window_tokens, output_reserve_tokens, "
-                             "max_goal_model_decisions and max_goal_reported_tokens")
+                             "max_goal_model_decisions, max_goal_reported_tokens and max_goal_model_seconds")
         max_steps = runtime_config.get("max_steps", DEFAULT_MAX_STEPS)
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("llm.toml runtime.max_steps must be a positive integer")
@@ -361,6 +367,13 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
     @app.get("/v1/teams/{team_id}/activity", dependencies=[Depends(_require_operator)])
     async def team_activity(team_id: str):
         return app.state.collaboration.activity(team_id)
+
+    @app.post("/v1/teams/{team_id}/budget-requests/{pause_id}/decision")
+    async def decide_budget_request(
+        team_id: str, pause_id: str, body: BudgetDecisionInput,
+        actor: Annotated[Principal, Depends(_require_operator)],
+    ):
+        return app.state.collaboration.decide_budget_request(team_id, actor, pause_id, body.decision)
 
     @app.get("/v1/teams/{team_id}/contracts/{version}", dependencies=[Depends(_team_identity)])
     async def get_contract(team_id: str, version: int):

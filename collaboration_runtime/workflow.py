@@ -38,6 +38,10 @@ DETAIL = {
     "finding": "发现新的验证问题。",
     "transition": "已更新协作进度。",
     "reviewing": "审核人正在核对提交版本与验收条件。",
+    "directed": "负责人已安排从原检查点继续。",
+    "budget": "本目标已达到模型额度，等待你决定是否继续。",
+    "checkpoint": "已保存检查点，等待继续执行。",
+    "nudged": "任务尚未交付，已提醒成员继续执行。",
     "refocused": "已收窄本轮工作范围。",
     "stalled": "当前步骤缺少新进展，已暂停重复尝试。",
     "paused": "模型服务已暂停，进度已保存。",
@@ -73,7 +77,11 @@ def _projection(row, runtime=None):
     if reason == "handoff" and row["next_at"]:
         result.update(expires_at=iso(row["next_at"]), detail="正在等负责人接手，5 分钟内无人领取将自动复核。")
     if runtime is not None:
-        if getattr(runtime.model, "paused_reason", None) and state in ("running", "queued", "retrying", "reviewing"):
+        if (state in ("queued", "retrying", "replanning") and
+                runtime.model_limits.paused(runtime.db, row["source_id"])):
+            result.update(status="blocked", detail=DETAIL["budget"], next_attempt_at=None)
+            result.pop("expires_at", None)
+        elif getattr(runtime.model, "paused_reason", None) and state in ("running", "queued", "retrying", "reviewing"):
             result.update(status="blocked", detail=DETAIL["paused"], next_attempt_at=None)
         elif state in ("running", "reviewing") and (signal := _live_activity(runtime, row)):
             result["model_activity"] = signal
@@ -127,6 +135,8 @@ def activity(runtime, team_id, members):
         member = by_role[row["role_id"]]
         if member["status"] in ("idle", "paused", "retrying") and state in ("retrying", "blocked", "waiting_environment", "replanning"):
             member["status"] = state
+        elif member["status"] == "paused" and state == "queued" and row["reason"] == "checkpoint":
+            member["status"] = "queued"
         by_source[row["source_id"]].append(projected)
 
     result = {}
@@ -190,6 +200,10 @@ def activity(runtime, team_id, members):
                     "finding": "曾发现验证问题。",
                     "transition": "曾更新协作进度。",
                     "reviewing": "曾审核提交版本。",
+                    "directed": "负责人曾安排从原检查点继续。",
+                    "budget": "曾等待模型额度决定。",
+                    "checkpoint": "曾保存检查点并让出执行名额。",
+                    "nudged": "系统曾提醒成员继续交付。",
                     "refocused": "曾收窄工作范围。",
                     "stalled": "曾暂停缺少进展的步骤。",
                     "paused": "模型服务曾暂停，进度已保存。",

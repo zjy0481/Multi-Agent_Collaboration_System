@@ -302,6 +302,7 @@ def test_confirmed_overflow_retries_only_smaller_decision_then_hands_off(tmp_pat
 def test_unrecoverable_overflow_requests_configuration_help_only_after_lead(tmp_path, monkeypatch, change):
     from collaboration_runtime.model import ContextOverflow
     from test_environment_waits import activity, recheck
+    from test_work_handoffs import sweep
 
     class Blocked:
         identity = {"mode": "course", "model": "class-model"}
@@ -331,6 +332,9 @@ def test_unrecoverable_overflow_requests_configuration_help_only_after_lead(tmp_
         queue = scheduler(client)
         run_until_idle(client, queue)
         assert model.attempts == 3 and model.handoffs == 1
+        assert not activity(client, base).get("environment_requests")
+        sweep(client, queue, rounds=2)
+        assert model.attempts == 3 and model.handoffs == 3
         wait, = activity(client, base)["environment_requests"]
         assert wait["dependency"] == "model_context" and "llm.toml" in wait["action"]
         assert "自动" in wait["condition"] and "r" * 100 not in str(wait)
@@ -447,8 +451,7 @@ def test_repeated_archived_writes_are_declined_and_changed_workspace_can_be_rete
             if attempt == 2 or handoff and attempt == 3:
                 raise ContextOverflow("model context length exceeded")
             retry = 3 + int(handoff)
-            # A Lead refocus now enforces one call until new checked progress.
-            # Keep exercising the archived-receipt guard for all three effects.
+            # Exercise replay protection for both batched and separate decisions.
             last_retry = retry + (2 if handoff else 0)
             if attempt == 1 or retry <= attempt <= last_retry:
                 calls = [tool("create_file", f"create-{attempt}", {"path": "a.py", "content": "draft"}),

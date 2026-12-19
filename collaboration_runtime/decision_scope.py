@@ -3,7 +3,7 @@
 import json
 
 from .local_auth import OPERATOR_ID
-from .progress import OWNER_DELIVERIES, hard_limit
+from .progress import OWNER_DELIVERIES
 from .telemetry import request_profile
 
 
@@ -33,10 +33,9 @@ def is_conversation(scope):
     return scope["private"] or (scope["purpose"] == "message" and scope["kind"] in {"chat", "nudge", "progress"})
 
 
-def decision_step_limit(window, kind, scope):
-    """Starting a turn and granting a retry must agree on the total budget."""
-    limit = hard_limit(window, kind)
-    return min(limit, 4) if scope and is_conversation(scope) else limit
+def decision_step_limit(window, scope):
+    """Bound one-off requests. Formal work uses renewable checkpoint windows."""
+    return min(window * 5, 4) if scope and is_conversation(scope) else window * 5
 
 
 def scope_tools(tools, *, purpose, kind=None, private=False, refocus=False):

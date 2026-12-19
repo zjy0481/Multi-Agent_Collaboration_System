@@ -4,8 +4,8 @@ import json
 import time
 
 from .collaboration import CollaborationForbidden, CollaborationInvalid
-from .focus import FIELDS, fingerprint, focus_at, parse_plan, record_focus
-from .progress import hard_limit, stage
+from .focus import parse_plan
+from .progress import stage
 from .teams import TeamConflict, TeamNotFound
 
 
@@ -97,7 +97,7 @@ class Handoffs:
         event = delegation.results._event(live, delegation.results.status(live), "task.replan")
         notice = delegation._notify(
             work["team_id"], actor, event, recipient=recipient.id, targets=[recipient.session_id],
-            text="当前工作暂时没有新进展，请核对现有成果，按验收条件重排剩余任务。",
+            text="当前工作尚未交付，请检查中断原因，安排继续执行或调整任务。",
             mentions=[], purpose="task.replan")
         issued = time.time()
         self.db.execute("""INSERT INTO work_handoffs VALUES (?,?,?,?,?,?,?,?,'pending',?)""",
@@ -107,24 +107,16 @@ class Handoffs:
         return True
 
     def can_resume(self, row, checkpoint):
-        runtime = self.recovery.runtime
-        step = checkpoint["step"]
-        window = runtime.max_steps + runtime.journal.granted_steps(row["turn_id"])
-        return (step < min(window, hard_limit(runtime.max_steps, row["stage"]))
-                and step - runtime.progress.last(row["turn_id"]) < 12
-                and not self.db.execute("SELECT 1 FROM execution_receipts WHERE turn_id=? AND state='started'",
-                                        (row["turn_id"],)).fetchone())
+        return bool(checkpoint and checkpoint["phase"] == "model"
+                    and not self.db.execute("SELECT 1 FROM execution_receipts WHERE turn_id=? AND state='started'",
+                                            (row["turn_id"],)).fetchone())
 
     def describe(self, row):
-        checkpoint = self._checkpoint(row)
-        info = {"stage": row["stage"], "cause": row["failure"],
-                "can_resume": bool(checkpoint and self.can_resume(row, checkpoint))}
-        if info["can_resume"] and focus_at(self.recovery.runtime, row["turn_id"], lead_only=True):
-            info["requires_narrower_step"] = True
-        return info
+        return {"stage": row["stage"], "cause": row["failure"],
+                "can_resume": self.can_resume(row, self._checkpoint(row))}
 
     def resume(self, role, turn, arguments, record):
-        """Only the authenticated replan can narrow its exact failed obligation."""
+        """Only the authenticated Lead can resume this exact obligation."""
         invalid = {"ok": False, "error": "This delivery cannot resume that checkpoint."}
         try:
             args = json.loads(arguments)
@@ -132,7 +124,7 @@ class Handoffs:
             args = None
         plan = parse_plan(args)
         if not plan:
-            return {"ok": False, "error": "Provide " + ", ".join(FIELDS) + " (each 1-500 characters)."}
+            return {"ok": False, "error": "Provide next_step. Each supplied field must contain 1-500 characters."}
         runtime = self.recovery.runtime
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -146,23 +138,16 @@ class Handoffs:
             row = self.origin(payload)
             checkpoint = self._checkpoint(row)
             if not self.can_resume(row, checkpoint):
-                return {"ok": False, "error": "Step budget exhausted. Propose a task revision instead."}
+                return invalid
             origin = row["turn_id"]
-            previous = focus_at(runtime, origin, lead_only=True)
-            if previous:
-                if plan.keys() != FIELDS.keys():
-                    return {"ok": False, "error": "No new evidence. Narrow the prior plan using " + ", ".join(FIELDS)}
-                if fingerprint(plan["next_step"]) == previous[1]:
-                    return {"ok": False, "error": "This repeats the previous step. Choose a smaller different "
-                            "operation on one file, assertion or criterion, or formally revise the task."}
             checkpoint["history"].append({"role": "user", "content": json.dumps({
                 "type": "lead_next_step", **plan,
-                "constraint": "One operation at a time within existing terms and permissions. Reuse completed receipts.",
+                "constraint": "Keep existing terms and permissions. Reuse completed receipts.",
             }, ensure_ascii=False)})
-            record_focus(runtime, origin, checkpoint["step"], plan["next_step"])
+            runtime._event(origin, "work.directed", step=checkpoint["step"])
             runtime.journal.advance(origin, row["generation"], checkpoint["step"], "model", checkpoint["history"])
             self.db.execute("UPDATE work_handoffs SET outcome='resumed' WHERE notice_id=?", (row["notice_id"],))
-            self.recovery.continue_checkpoint(origin, "refocused")
+            self.recovery.continue_checkpoint(origin, "directed")
             receipt = {"task_id": row["task_id"], "revision": row["revision"], "status": "queued"}
             record(receipt)
             return {"ok": True, "result": receipt}
@@ -201,6 +186,14 @@ class Handoffs:
             self.recovery._set(row["turn_id"], "blocked", "exhausted")
         self.recovery._set(turn_id, "blocked", "exhausted")
 
+    def restart_pickup(self, source):
+        """A pending handoff must not expire while its goal is paused for the operator."""
+        now = time.time()
+        self.db.execute("""
+            UPDATE work_recovery SET next_at=?
+            WHERE source_id=? AND reason='handoff' AND next_at IS NOT NULL
+        """, (now + HANDOFF_CLAIM_LIMIT, source))
+
     def repair(self):
         """Only revisit issued handoffs. Pre-upgrade blocked turns are not replay authority."""
         chat = self.recovery.collaboration
@@ -217,14 +210,17 @@ class Handoffs:
                 self.fail(row["turn_id"])
             else:
                 self.recovery._set(row["turn_id"], "finished", "superseded")
-        for row in self.db.execute("SELECT * FROM work_handoffs WHERE outcome='pending'").fetchall():
+        for row in self.db.execute("""SELECT h.*, r.next_at AS pickup_deadline
+                FROM work_handoffs h JOIN work_recovery r USING(turn_id)
+                WHERE h.outcome='pending' AND NOT EXISTS (SELECT 1 FROM goal_budget_pauses b
+                    WHERE b.source_id=r.source_id AND b.decision IS NULL)""").fetchall():
             try:
                 actor = chat.auth.member(row["lead_session"])
                 if actor and self._checkpoint(row):
                     task = chat.delegation._visible_task(actor.team_id, actor, row["task_id"])
                     if self.current(task, actor, {"message": {"id": row["notice_id"]}}):
                         message = chat.get_message(actor.team_id, actor, row["notice_id"])
-                        if (time.time() - row["created_at"] >= HANDOFF_CLAIM_LIMIT
+                        if (row["pickup_deadline"] is not None and time.time() >= row["pickup_deadline"]
                                 and not self.db.execute("""SELECT 1 FROM scheduled_turns
                                     WHERE event_id=? AND session_id=? AND purpose='task.replan'""",
                                     (message["seq"], actor.session_id)).fetchone()):
@@ -246,6 +242,8 @@ class Handoffs:
     def _still_exhausted(self, candidate):
         """Recheck the same failed obligation under the goal's terminal write lock."""
         source, turn_id = candidate["source_id"], candidate["turn_id"]
+        if self.recovery.runtime.model_limits.paused(self.db, source):
+            return False
         if not self.db.execute("""SELECT 1 FROM work_recovery
                 WHERE turn_id=? AND generation=? AND state='blocked' AND reason='exhausted'
                 AND updated_at<=?""", (turn_id, candidate["generation"], time.time() - FAILURE_GRACE)).fetchone():
@@ -304,7 +302,7 @@ class Handoffs:
                 lifecycle._host_terminal(
                     row["team_id"], row["goal_id"], row["revision"], "failed",
                     f"exhausted:{row['turn_id']}:{row['generation']}",
-                    "可用的自动恢复次数已耗尽，复检后仍无法继续。运行记录和已有成果可在工作台查看。",
+                    "任务仍未交付，复查后没有可继续执行的安排。运行记录和已有成果可在工作台查看。",
                     [f"执行记录 {row['turn_id']}，检查点代次 {row['generation']}，已无可执行的后续安排。"],
                     guard=lambda: self._still_exhausted(row),
                     unregistered_source=row["source_id"] if row["goal_id"] is None else None)

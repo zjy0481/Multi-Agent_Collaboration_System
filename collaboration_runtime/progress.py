@@ -1,4 +1,4 @@
-"""Checkpoint windows earned by new evidence, with bounded no-progress recovery."""
+"""Record deduplicated facts for the activity view and reports only."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -7,7 +7,6 @@ import json
 import re
 
 from .journal import WORK_TURNS
-from .recovery_budget import PROGRESS_EVIDENCE_KINDS
 
 OWNER_DELIVERIES = ("task.assigned", "task.updated", "task.ready", "task.returned")
 
@@ -30,18 +29,6 @@ def stage(payload):
             or payload.get("message", {}).get("kind") == "assignment"):
         return "coordination"
     return None
-
-
-def hard_limit(window, kind):
-    # Smaller host windows scale down the work/review caps. A small coordination
-    # window can still cross a checkpoint to finish a multi-step registration.
-    if kind == "owner":
-        return min(80, 4 * window)
-    if kind == "review":
-        return min(60, 3 * window)
-    if kind == "coordination":
-        return min(20, 4 * window)
-    return window * 5
 
 
 class Progress:
@@ -72,7 +59,6 @@ class Progress:
                 return
             args = json.loads(raw)
             digest = value.get("sha256") or hashlib.sha256(args["content"].encode()).hexdigest()
-            # An edit is a candidate. Rewriting the same bytes cannot earn another window.
             self._remember(turn_id, step, "edit", [value["path"], digest])
         elif name == "publish_artifact" and value.get("sha256"):
             self._remember(turn_id, step, "publication", [value["source_path"], value["sha256"]])
@@ -123,43 +109,4 @@ class Progress:
                     AND kind=:kind AND fingerprint=:fingerprint)""",
             {"turn": turn_id, "step": step, "kind": kind, "fingerprint": _digest(value), "now": now})
         if row.rowcount and kind != "edit":
-            if kind in PROGRESS_EVIDENCE_KINDS:
-                self.runtime.recovery.budgets.note_evidence(turn_id, kind)
             self.runtime._event(turn_id, "work.progress", step=step, kind=kind, occurred_at=now)
-
-    def last(self, turn_id):
-        return self.db.execute(f"""SELECT COALESCE(MAX(step),0) FROM work_evidence
-            WHERE turn_id IN ({WORK_TURNS}) AND kind!='edit'""", {"turn": turn_id}).fetchone()[0]
-
-    def guidance(self, turn_id, step, budget, kind):
-        """Persist hints once per boundary, never as fabricated user messages."""
-        if not kind:
-            return ""
-        since = step - self.last(turn_id)
-        hints = []
-        if budget - step <= 4:
-            if budget - step == 4:
-                self._mark(turn_id, "work.budget_warning", step)
-            hints.append(f"{budget-step} decisions left until the checkpoint. Save concrete work and verification now.")
-        if since >= 6:
-            if since == 6:
-                self._mark(turn_id, "work.narrowed", step)
-            hints.append("No new verified progress. Stop repeating listings, reads and failed checks. "
-                         "Pick the smallest unfinished criterion. Change one file or run a decisive test.")
-        plan = self.db.execute("SELECT attempts FROM work_recovery WHERE turn_id=?", (turn_id,)).fetchone()
-        if plan and plan[0]:
-            hints.append(f"Automatic recovery {plan[0]}. Keep prior tool receipts. Avoid repeating effects. "
-                         "Use one small tool call at a time. Split large edits with apply_patch.")
-        if not hints:
-            return ""
-        hints.append({
-            "owner": "Use prepare_delivery then submit_with_evidence for the current versions. Text alone does not deliver.",
-            "review": "Check remaining criteria and record an evidence-based decision via review_result.",
-            "coordination": "Complete the required coordination action and yield. Never request an operator retry.",
-        }[kind])
-        return "\n\n" + " ".join(hints)
-
-    def _mark(self, turn_id, event, step):
-        if not self.db.execute("""SELECT 1 FROM events WHERE turn_id=? AND type=?
-                                  AND json_extract(payload, '$.step')=?""", (turn_id, event, step)).fetchone():
-            self.runtime._event(turn_id, event, step=step)

@@ -110,6 +110,46 @@ def test_wait_releases_role_and_preserves_effects_and_budget(tmp_path, monkeypat
         client.portal.call(verify)
 
 
+def test_formal_answer_keeps_its_owner_obligation_across_many_windows(tmp_path):
+    class OwnerWithQuestion:
+        decisions = 0
+
+        async def complete(self, messages, tools):
+            payload = current_delivery(messages)
+            if payload.get("work_purpose", payload["delivery"]["purpose"]) == "task.assigned":
+                if payload["delivery"]["purpose"] == "task.assigned":
+                    return tool("ask_human", "wait", {
+                        "source_message_id": payload["task"]["source_message_id"], "text": "使用周一吗？"})
+                self.decisions += 1
+                if self.decisions <= 12:
+                    return tool("list_artifacts", str(self.decisions), {})
+                return tool("submit_result", "submit", {**submission(self.version), "task_id": payload["task"]["id"]})
+            if payload.get("review_request"):
+                return tool("review_result", "review", {**decision(), "task_id": payload["task"]["id"],
+                            "submission_id": payload["review_request"]["submission"]["id"]})
+            return {"role": "assistant", "content": "Noted"}
+
+    model = OwnerWithQuestion()
+    with TestClient(service(tmp_path, model, Sandbox())) as client:
+        base, _, owner, _, tokens, _, task, model.version = build(client)
+        queue = scheduler(client)
+        queue.runtime.max_steps = 2
+        run_until_idle(client, queue)
+        question, = snapshot(client, base, OPERATOR)["questions"]
+        send(client, base, OPERATOR, request_id=key(), text="是", reply_to=question["question_id"])
+        run_until_idle(client, queue)
+        assert model.decisions == 13
+        result = client.get(f"{base}/tasks/{task}", headers=auth(tokens[owner["member_id"]])).json()
+        assert result["status"] == "accepted"
+
+        def answer_events():
+            return list(queue.db.execute("""SELECT e.type, json_extract(r.action_key,'$[1]') FROM events e
+                JOIN scheduled_turns s USING(turn_id) JOIN work_recovery r USING(turn_id)
+                WHERE s.purpose='clarification.resume' AND e.type IN ('work.checkpoint','model.step_limit')"""))
+
+        assert [tuple(row) for row in client.portal.call(answer_events)] == [("work.checkpoint", "owner")] * 6
+
+
 def test_restart_after_approval_request_commit_resumes_only_on_decision(tmp_path, monkeypatch):
     async def idle(self):
         await asyncio.Event().wait()
@@ -207,7 +247,7 @@ def test_automatic_failure_budget_is_shared_across_answers(tmp_path):
             due(client, queue, sweep=True)
             run_until_idle(client, queue)
         # Asking a question is a completed model decision. It breaks the failure streak,
-        # but neither asking nor answering earns evidence or refunds the first recovery.
+        # and the first recovery is still counted in the audit trail.
         assert model.attempts == 5
         history = client.portal.call(lambda: queue.db.execute("""
             SELECT state, attempts, action_key, failure_count, recovery_count

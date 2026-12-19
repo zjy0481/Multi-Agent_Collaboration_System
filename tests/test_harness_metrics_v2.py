@@ -215,6 +215,8 @@ def test_validation_replan_and_environment_counts_recorded_events_only(tmp_path)
                 event("tool.timing", 0, name="verify_package", outcome="success", validation_mode="test",
                       command_outcome="assertion_failed")
                 event("tool.timing", 0, name="run_validation", outcome="success", command_outcome="passed")
+                event("work.transition", 0, state="queued", reason="checkpoint")
+                event("work.transition", 0, state="running", reason="nudged")
                 event("work.transition", 1, state="waiting_environment", reason="checking_environment")
                 event("environment.requested", 3, dependency="docker")
                 event("work.transition", 3, state="waiting_environment", reason="waiting_environment")
@@ -232,6 +234,8 @@ def test_validation_replan_and_environment_counts_recorded_events_only(tmp_path)
         metrics = own["harness"]
         assert metrics.get("validation_modes") == {"probe": 1, "test": 1, "unknown": 1}
         assert [row.get("validation_mode") for row in own["tools"]] == ["probe", "test", None]
+        assert metrics["checkpoint_extensions"] == metrics["automatic_nudges"] == 1
+        assert metrics["recovery_attempts"] == metrics["manual_retries"] == 0
         assert metrics["environment_help_requests"] == 1
         assert metrics["environment_waits"] == 1
         assert metrics["environment_wait_seconds"] == 5
@@ -240,6 +244,7 @@ def test_validation_replan_and_environment_counts_recorded_events_only(tmp_path)
         outsider = report(client, goal_id, tokens[others[1]["member_id"]])["latency"]["harness"]
         assert outsider["replan_requests"] == 0 and outsider["environment_help_requests"] == 0
         assert outsider["environment_wait_seconds"] is None
+        assert outsider["checkpoint_extensions"] == outsider["automatic_nudges"] == 0
 
         def start_open_wait():
             with queue.db:

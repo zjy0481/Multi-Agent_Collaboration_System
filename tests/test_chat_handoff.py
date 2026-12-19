@@ -273,7 +273,8 @@ def test_ordinary_private_status_exposes_only_sanitized_visible_execution(tmp_pa
     model = TimedOut(response="text")
     with TestClient(service(tmp_path, model, Sandbox())) as client:
         base, lead, owner, reviewer, tokens, goal, model.task, model.version = build(client)
-        sweep(client, scheduler(client))
+        sweep(client, scheduler(client), rounds=5)
+        assert len(model.handoffs) == 3
         source = send(client, base, OPERATOR, request_id=key(), text="怎么还没好？", recipient_id=lead["member_id"])
         _, payload = client.portal.call(claim, client, source, lead)
         task, = payload["visible_work"]

@@ -198,7 +198,7 @@ def handoffs(client, queue):
     return len(rows(client, queue, "SELECT outcome FROM work_handoffs"))
 
 
-def test_no4_interleaved_successes_and_timeouts_finish_within_four_recoveries(tmp_path):
+def test_interleaved_successes_and_timeouts_finish_without_handoff(tmp_path):
     sandbox = ValidationSandbox()
     model = Scripted([
         "list", "timeout",
@@ -232,27 +232,22 @@ def test_three_consecutive_timeouts_at_the_same_step_hand_off(tmp_path):
         assert handoffs(client, queue) == 1
 
 
-@pytest.mark.parametrize("waste", ["list", "progress", "command"])
-def test_unproductive_actions_do_not_refresh_the_recovery_budget(tmp_path, waste):
+@pytest.mark.parametrize("action", ["list", "progress", "command"])
+def test_any_complete_decision_breaks_the_failure_streak(tmp_path, action):
     sandbox = ValidationSandbox()
-    model = Scripted([
-        "timeout",
-        waste, "timeout",
-        waste, "timeout",
-        waste, "timeout",
-        waste, "timeout",
-    ], sandbox)
+    model = Scripted(["timeout"] + [action, "timeout"] * 5 + ["submit"], sandbox)
     with TestClient(service(tmp_path, model, sandbox)) as client:
-        _, _, _, _, _, _, _, _ = setup(client, model, sandbox)
+        base, _, owner, _, tokens, _, task, _ = setup(client, model, sandbox)
         queue = scheduler(client)
         run_until_idle(client, queue)
-        recover(client, queue, 5)
-        assert model.calls == 9
-        assert owner_attempts(client, queue) == 4
-        assert handoffs(client, queue) == 1
+        recover(client, queue, 6)
+        assert model.calls == 12
+        assert owner_attempts(client, queue) == 6
+        assert handoffs(client, queue) == 0
+        assert accepted(client, base, owner, tokens, task)
 
 
-def test_new_deduplicated_evidence_refreshes_the_no_progress_budget(tmp_path):
+def test_verification_is_recorded_independently_of_retries(tmp_path):
     sandbox = ValidationSandbox()
     model = Scripted([
         "timeout",
@@ -280,99 +275,62 @@ def test_new_deduplicated_evidence_refreshes_the_no_progress_budget(tmp_path):
         """)) == 1
 
 
-def test_bare_edit_is_only_a_candidate_and_does_not_refresh(tmp_path):
+def test_duplicate_publication_is_audited_once_across_retries(tmp_path):
     sandbox = ValidationSandbox()
-    model = Scripted([
-        "timeout",
-        "list", "timeout",
-        "list", "timeout",
-        "list", "timeout",
-        "create", "timeout",
-    ], sandbox)
+    model = Scripted(["create", "publish", "timeout"] + ["list", "timeout"] * 3 +
+                     ["publish", "timeout", "submit"], sandbox)
     with TestClient(service(tmp_path, model, sandbox)) as client:
-        _, _, _, _, _, _, _, _ = setup(client, model, sandbox)
+        base, _, owner, _, tokens, _, task, _ = setup(client, model, sandbox)
         queue = scheduler(client)
         run_until_idle(client, queue)
         recover(client, queue, 5)
-        assert model.calls == 9
-        assert owner_attempts(client, queue) == 4
-        assert handoffs(client, queue) == 1
-        assert rows(client, queue, "SELECT kind FROM work_evidence ORDER BY kind") == [{"kind": "edit"}]
-
-
-def test_duplicate_publication_does_not_refresh_the_budget(tmp_path):
-    sandbox = ValidationSandbox()
-    model = Scripted([
-        "create", "publish", "timeout",
-        "list", "timeout",
-        "list", "timeout",
-        "list", "timeout",
-        "publish", "timeout",
-    ], sandbox)
-    with TestClient(service(tmp_path, model, sandbox)) as client:
-        _, _, _, _, _, _, _, _ = setup(client, model, sandbox)
-        queue = scheduler(client)
-        run_until_idle(client, queue)
-        recover(client, queue, 5)
-        assert model.calls == 11
-        assert owner_attempts(client, queue) == 4
-        assert handoffs(client, queue) == 1
+        assert accepted(client, base, owner, tokens, task)
+        assert owner_attempts(client, queue) == 5
+        assert handoffs(client, queue) == 0
         assert rows(client, queue, """
-            SELECT kind FROM work_evidence ORDER BY rowid
+            SELECT kind FROM work_evidence WHERE kind IN ('edit','publication') ORDER BY rowid
         """) == [{"kind": "edit"}, {"kind": "publication"}]
 
 
-def test_manual_retry_shares_the_no_progress_budget_and_cannot_bypass_it(tmp_path):
+def test_manual_retry_respects_consecutive_failures_even_after_many_recoveries(tmp_path):
     sandbox = ValidationSandbox()
-    model = Scripted([
-        "timeout",
-        "list", "timeout",
-        "list", "timeout",
-        "list", "timeout",
-        "list", "timeout",
-    ], sandbox)
+    model = Scripted(["timeout"] + ["list", "timeout"] * 4 + ["timeout", "timeout"], sandbox)
     with TestClient(service(tmp_path, model, sandbox)) as client:
         _, _, owner, _, _, _, _, _ = setup(client, model, sandbox)
         queue = scheduler(client)
         run_until_idle(client, queue)
         endpoint = f"/v1/sessions/{owner['session_id']}/turns/{owner_turn(client, queue, owner)}/retry"
-        for _ in range(4):
+        for _ in range(6):
             assert client.post(endpoint, headers=auth(OPERATOR)).status_code == 202
             run_until_idle(client, queue)
-        assert model.calls == 9
-        assert owner_attempts(client, queue) == 4
+        assert model.calls == 11
+        assert owner_attempts(client, queue) == 6
         assert handoffs(client, queue) == 1
         assert client.post(endpoint, headers=auth(OPERATOR)).status_code == 409
 
 
-def test_waiting_for_an_answer_and_restart_do_not_refresh_the_budget(tmp_path):
+def test_waiting_for_an_answer_and_restart_preserve_history_without_a_retry_cap(tmp_path):
     sandbox = ValidationSandbox()
-    model = Scripted([
-        "timeout",
-        "list", "timeout",
-        "ask",
-        "timeout",
-        "list", "timeout",
-        "list", "timeout",
-    ], sandbox)
+    model = Scripted(["timeout", "list", "timeout", "ask", "timeout", "list", "timeout",
+                      "list", "timeout", "submit"], sandbox)
     with TestClient(service(tmp_path, model, sandbox)) as client:
-        base, _, owner, _, _, _, _, _ = setup(client, model, sandbox)
+        base, _, owner, _, tokens, _, task, _ = setup(client, model, sandbox)
         queue = scheduler(client)
         run_until_idle(client, queue)
-        recover(client, queue, 2)
+        recover(client, queue, 4)
         question, = snapshot(client, base, OPERATOR)["questions"]
         assert model.calls == 4
         assert owner_attempts(client, queue) == 2
-        question_id = question["question_id"]
 
     with TestClient(service(tmp_path, model, sandbox)) as client:
-        send(client, base, OPERATOR, request_id=key(), text="继续", reply_to=question_id)
+        send(client, base, OPERATOR, request_id=key(), text="继续", reply_to=question["question_id"])
         queue = scheduler(client)
         run_until_idle(client, queue)
-        recover(client, queue, 2)
-        assert model.calls == 9
-        assert owner_attempts(client, queue) == 4
-        assert handoffs(client, queue) == 1
+        recover(client, queue, 3)
+        assert model.calls == 10
+        assert owner_attempts(client, queue) == 5
+        assert handoffs(client, queue) == 0
+        assert accepted(client, base, owner, tokens, task)
 
 
 def test_legacy_database_with_attempts_one_gets_only_the_old_remaining_retry(tmp_path):
@@ -429,31 +387,17 @@ def test_legacy_database_with_attempts_two_stays_exhausted(tmp_path):
         assert handoffs(client, queue) == 1
 
 
-def test_evidence_refresh_keeps_consecutive_failure_count_independent(tmp_path):
+def test_nudges_and_request_failures_have_independent_streaks(tmp_path):
     sandbox = ValidationSandbox()
-    model = Scripted(["timeout", "timeout"], sandbox)
+    model = Scripted(["timeout", "timeout", "done", "done", "submit"], sandbox)
     with TestClient(service(tmp_path, model, sandbox)) as client:
-        _, _, owner, _, _, _, _, _ = setup(client, model, sandbox)
+        base, _, owner, _, tokens, _, task, _ = setup(client, model, sandbox)
         queue = scheduler(client)
         run_until_idle(client, queue)
-        recover(client, queue, 1)
-        assert model.calls == 2
-
-        def budget_row():
-            return dict(queue.db.execute("""
-                SELECT failure_count, recovery_count FROM work_recovery_budget
-                WHERE json_extract(action_key, '$[1]')='owner'
-            """).fetchone())
-
-        before = client.portal.call(budget_row)
-        assert before == {"failure_count": 2, "recovery_count": 1}
-        turn_id = owner_turn(client, queue, owner)
-        client.portal.call(lambda: queue.runtime.recovery.budgets.note_evidence(
-            turn_id, "verified",
-        ))
-        assert client.portal.call(budget_row) == {
-            "failure_count": 2, "recovery_count": 0,
-        }
+        recover(client, queue, 4)
+        assert model.calls == 5
+        assert handoffs(client, queue) == 0
+        assert accepted(client, base, owner, tokens, task)
 
 
 def test_retry_delay_uses_consecutive_failures_and_preserves_other_limits(
@@ -477,8 +421,8 @@ def test_retry_delay_uses_consecutive_failures_and_preserves_other_limits(
         assert client.portal.call(delay) == pytest.approx(2)
 
         recover(client, queue, 1)
-        # Non-model recovery keeps its cumulative-attempt backoff.
-        assert client.portal.call(delay) == pytest.approx(4)
+        # The first unfinished stop has its own backoff.
+        assert client.portal.call(delay) == pytest.approx(2)
 
         recover(client, queue, 1)
         # A complete decision reset the failure streak even though attempts grew.
@@ -521,6 +465,6 @@ def test_recovery_budgets_are_scoped_to_an_action_key(tmp_path):
         run_until_idle(client, queue)
         recover(client, queue, 4)
         assert sorted(counts.values()) == [3, 9]
-        assert handoffs(client, queue) == 2
+        assert handoffs(client, queue) == 1
         assert rows(client, queue, "SELECT COUNT(DISTINCT action_key) AS count FROM work_recovery"
                     " WHERE json_extract(action_key, '$[1]')='owner'") == [{"count": 2}]

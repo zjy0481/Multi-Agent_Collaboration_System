@@ -12,7 +12,7 @@ from test_streaming_model import DONE, event
 from test_streaming_runtime import response
 
 
-@pytest.mark.parametrize("trace, handoffs", [("STSTTSTT", [8]), ("STSTTSTW", [])])
+@pytest.mark.parametrize("trace, handoffs", [("STSTTSTT", []), ("STSTTSTW", [])])
 def test_no4_mixed_failures_keep_work_moving_without_replaying_writes(tmp_path, monkeypatch, trace, handoffs):
     tried, coordinated = [], []
 
@@ -72,4 +72,4 @@ def test_no4_mixed_failures_keep_work_moving_without_replaying_writes(tmp_path, 
     assert sample["actions"]["create_file"] == 3 and sample["actions"]["close_goal"] == 1
     assert not sample["errors"] and not sample["questions"]
     assert sample["metrics"]["interrupted_streams"] == trace.count("T")
-    assert sample["metrics"]["recovery_attempts"] == 4
+    assert sample["metrics"]["recovery_attempts"] == trace.count("T")

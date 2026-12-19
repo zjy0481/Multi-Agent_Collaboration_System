@@ -99,7 +99,9 @@ def test_proposal_answer_restores_the_exact_participant_and_version_across_resta
             send(client, base, OPERATOR, request_id=key(), reply_to=question["question_id"], text="可以")
         queue = scheduler(client)
         sweep(client, queue)
-        assert len(answered) == (2 if claimed_before_upgrade in {"text", "timeout"} else 1)
+        # A historical retry before the successful question is not one of the
+        # consecutive failures while processing this answer.
+        assert len(answered) == {"text": 2, "timeout": 3}.get(claimed_before_upgrade, 1)
         payload, tools = answered[0]
         assert payload["proposal"]["id"] == pid and payload["work_purpose"] == "delegation.proposal"
         assert "confirm_proposal" in tools and "run_command" not in tools
@@ -113,6 +115,8 @@ def test_proposal_answer_restores_the_exact_participant_and_version_across_resta
                 assert calls[:2] == [{"call_id": "old-read", "step": 1}, {"call_id": "confirm", "step": 8}]
             if claimed_before_upgrade == "timeout":
                 assert recovery["reason"] == "exhausted"
+                assert rows(client, queue, "SELECT failure_count FROM work_recovery_budget WHERE action_key=?",
+                            (recovery["action_key"],)) == [{"failure_count": 3}]
                 age_exhaustion(client, queue)
                 sweep(client, queue)
                 assert rows(client, queue, "SELECT outcome FROM goal_terminal_facts") == [{"outcome": "failed"}]

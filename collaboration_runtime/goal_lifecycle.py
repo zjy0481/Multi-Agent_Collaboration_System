@@ -9,6 +9,7 @@ from uuid import uuid4
 from pydantic import Field, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
+from . import goal_budget
 from .artifacts import ArtifactError, ArtifactNotFound
 from .collaboration import (
     CollaborationForbidden,
@@ -980,6 +981,7 @@ class GoalLifecycle:
               outcome, actor_id, actor_kind, reason,
               json.dumps(evidence, ensure_ascii=False),
               json.dumps(frozen, ensure_ascii=False), server_time, event_id, host_event_key))
+        goal_budget.finish(self.db, team_id, source_message_id, outcome, server_time)
         return terminal_id, server_time
 
     @staticmethod
@@ -1055,7 +1057,7 @@ class GoalLifecycle:
         return caller is not None and (caller["scheduled_turn_id"] is None
                                        or caller["message_id"] in scope["message_ids"])
 
-    def terminate_goal(self, team_id, actor, goal_id, body: TerminalInput, *, close_call=None):
+    def terminate_goal(self, team_id, actor, goal_id, body: TerminalInput, *, close_call=None, budget_pause_id=None):
         key = (team_id, actor.id, "terminate_goal", body.request_id)
         payload = body.model_dump(exclude={"request_id"})
         if body.confirmation is None:
@@ -1076,6 +1078,8 @@ class GoalLifecycle:
                 return replay
             if goal["status"] not in {"active", "queued"}:
                 raise TeamConflict("Goal is already terminal")
+            if budget_pause_id:
+                goal_budget.finish(self.db, team_id, goal["source_message_id"], body.outcome, _now(), budget_pause_id)
             if body.expected_revision != goal["revision"]:
                 raise TeamConflict("Goal acceptance revision changed")
             if body.outcome == "completed" and goal["status"] != "active":
@@ -1143,7 +1147,7 @@ class GoalLifecycle:
         return receipt
 
     def terminate_before_registration(self, team_id, actor, source_message_id,
-                                      body: PreRegistrationTerminationInput):
+                                      body: PreRegistrationTerminationInput, *, budget_pause_id=None):
         key = (team_id, actor.id, "terminate_assignment", body.request_id)
         digest = self.collaboration._digest({"source_message_id": source_message_id,
                                              "reason": body.reason})
@@ -1162,6 +1166,8 @@ class GoalLifecycle:
                 raise TeamConflict("Goal is already registered")
             if self._terminal(source_message_id=source["id"]) is not None:
                 raise TeamConflict("Original assignment is already terminal")
+            if budget_pause_id:
+                goal_budget.finish(self.db, team_id, source["id"], "cancelled", _now(), budget_pause_id)
             scope = self._scope_objects(team_id, None, source["id"])
             scope["source_message_id"] = source["id"]
             reason = body.reason or "用户主动终止"

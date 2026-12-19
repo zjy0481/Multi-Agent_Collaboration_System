@@ -6,12 +6,11 @@ import random
 import time
 
 from .collaboration import CollaborationForbidden, CollaborationInvalid
-from .decision_scope import decision_step_limit, delivery_scope
+from .decision_scope import decision_step_limit, delivery_scope, is_conversation
 from .handoffs import Handoffs
-from .progress import OWNER_DELIVERIES, stage
-from .recovery_budget import RecoveryBudgets
+from .progress import OWNER_DELIVERIES
+from .recovery_budget import MAX_CONSECUTIVE_FAILURES, MAX_UNFINISHED_STOPS, RecoveryBudgets
 from .teams import TeamNotFound
-from .telemetry import request_profile
 from .waits import repair_waits
 from .workflow import iso
 from .work_scan import repair_task_deliveries
@@ -452,8 +451,7 @@ class Recovery:
         if not source:
             return
         now = time.time()
-        # A continuation has a fresh delivery ID, not a fresh allowance. The
-        # absolute step also scopes new evidence to the current checkpoint window.
+        # Preserve the absolute step and audit totals across answers and approvals.
         prior_step, attempts = self.db.execute("""
             SELECT COALESCE(MAX(c.step),0), COALESCE(MAX(r.attempts),0) FROM work_recovery r
             JOIN execution_checkpoints c USING(turn_id) WHERE r.action_key=?""", (key,)).fetchone()
@@ -477,10 +475,26 @@ class Recovery:
             (turn_id, source, work['role'], generation, attempts, now, key, now + LEASE_SECONDS))
         self.budgets.on_claim(key)
         if work["purpose"] == "task.replan":
-            # Once claimed, the coordinator has a separate bounded execution budget.
+            # Once claimed, the handoff no longer needs a pickup deadline.
             self.db.execute("""UPDATE work_recovery SET next_at=NULL WHERE reason='handoff'
                 AND (turn_id,generation) IN (SELECT turn_id,generation FROM work_handoffs WHERE notice_id=?)""",
                 (work["message_id"],))
+
+    def formal_work(self, turn_id, scope):
+        """Only a durable assignment obligation may renew its execution window."""
+        return bool(scope and not is_conversation(scope) and self.db.execute("""
+            SELECT 1 FROM work_recovery WHERE turn_id=? AND action_key IS NOT NULL
+                AND json_extract(action_key,'$[1]')!='clarification'
+        """, (turn_id,)).fetchone())
+
+    def checkpoint_window(self, turn, payload, step, history):
+        """Yield the session between decisions, without spending a retry or replaying tools."""
+        work = self.scheduled(turn.id)
+        if not self._unfinished(work, payload) and not self.runtime.journal.checkpoint(turn.id)["pending"]:
+            self.runtime._write_finish(turn.id, "completed", history=history)
+            return
+        self.runtime._event(turn.id, "work.checkpoint", generation=turn.generation, step=step)
+        self.continue_checkpoint(turn.id, "checkpoint")
 
     def continue_checkpoint(self, turn_id, reason):
         # Queue without acquiring the session: it may already have other work.
@@ -501,6 +515,7 @@ class Recovery:
 
     def resume(self, turn_id, generation):
         self.db.execute("""UPDATE work_recovery SET generation=?, lease_until=?, state='running',
+                           reason=CASE WHEN reason IN ('budget','checkpoint') THEN 'resuming' ELSE reason END,
                            updated_at=? WHERE turn_id=? AND state IN ('running', 'queued')""",
                         (generation, time.time() + LEASE_SECONDS, time.time(), turn_id))
 
@@ -613,17 +628,17 @@ class Recovery:
             except RetryRejected:
                 kind = 'context_overflow' if self.context_blocked(turn_id) else None
         attempts = prior['attempts'] if prior else 0
-        action_key = prior['action_key'] if prior else None
-        budgeted = bool(
-            action_key and kind == 'model.failed' and request_profile(payload) == 'work'
-        )
-        exhausted = (
-            not self.budgets.can_schedule(action_key)
-            if budgeted
-            else attempts >= 2
-        )
+        if kind in ('work.unfinished', 'review.incomplete'):
+            streak = self.budgets.unfinished_streak(turn_id)
+            exhausted = streak >= MAX_UNFINISHED_STOPS
+        elif kind == 'model.failed' and budget_row:
+            streak = budget_row['failure_count']
+            exhausted = streak >= MAX_CONSECUTIVE_FAILURES
+        else:
+            streak = attempts + 1
+            exhausted = attempts >= 2
         reasons = {'model.failed': 'transient', 'review.incomplete': 'incomplete', 'work.unfinished': 'unfinished'}
-        if exhausted or kind not in reasons or (replan and kind == 'work.unfinished'):
+        if exhausted or kind not in reasons:
             if replan:
                 self.handoffs.fail(turn_id, self.handoffs.origin(payload))
             elif (kind in (*reasons, 'model.step_limit', 'context_overflow')
@@ -639,7 +654,6 @@ class Recovery:
             else:
                 self._set(turn_id, 'blocked', 'blocked')
             return
-        streak = budget_row['failure_count'] if budgeted and budget_row else attempts + 1
         delay = (2 ** max(1, streak)) * random.uniform(0.9, 1.1)
         delay = max(delay, self.runtime.pressure.wait_seconds())
         if payload.get('goal_close_confirmation') and not self.current(work, payload):
@@ -697,33 +711,37 @@ class Recovery:
                     payload["delivery"], self.collaboration.auth.member(role), payload)
             except (TeamNotFound, CollaborationForbidden, CollaborationInvalid) as exc:
                 raise RetryRejected("The original scope is no longer available") from exc
-            granted = self.runtime.journal.granted_steps(turn_id)
-            limit = decision_step_limit(self.runtime.max_steps, stage(payload), delivery_scope(payload))
-            extra_steps = min(self.runtime.max_steps, limit - (self.runtime.max_steps + granted))
-            if extra_steps <= 0:
-                raise RetryRejected("Turn reached its total model step budget")
+            scope = delivery_scope(payload)
+            if not self.formal_work(turn_id, scope):
+                granted = self.runtime.journal.granted_steps(turn_id)
+                limit = decision_step_limit(self.runtime.max_steps, scope)
+                extra_steps = min(self.runtime.max_steps, limit - (self.runtime.max_steps + granted))
+                if extra_steps <= 0:
+                    raise RetryRejected("Turn reached its total model step budget")
         plan = self.db.execute("SELECT * FROM work_recovery WHERE turn_id=?", (turn_id,)).fetchone()
+        if plan and self.runtime.model_limits.paused(self.db, plan["source_id"]):
+            raise RetryRejected("An operator decision is required for the goal budget")
         if plan and plan["state"] == "blocked" and plan["reason"] in ("handoff", "revision"):
             raise RetryRejected("The Lead is already coordinating this work")
-        budgeted = bool(
-            plan and plan['action_key'] and kind == 'model.failed'
-            and request_profile(payload) == 'work'
-        )
-        old_attempt_limit = not budgeted and plan is not None and plan['attempts'] >= 2
-        if automatic and (not plan or plan['state'] != 'retrying' or old_attempt_limit
+        if automatic and (not plan or plan['state'] != 'retrying'
                           or plan['generation'] != checkpoint['generation'] or plan['next_at'] > time.time()):
             raise RetryRejected("Recovery is no longer scheduled")
-        if budgeted and not self.budgets.reserve_recovery(plan['action_key'], turn_id):
-            raise RetryRejected("Recovery budget exhausted", budget_exhausted=True)
+        if (plan and plan['action_key'] and kind == 'model.failed'
+                and not self.budgets.reserve_recovery(plan['action_key'], turn_id)):
+            raise RetryRejected("Consecutive model failures require coordination", budget_exhausted=True)
+        nudge = automatic and kind in ('work.unfinished', 'review.incomplete')
         self.db.execute("UPDATE turns SET status='recoverable', error=NULL WHERE id=?", (turn_id,))
         self.db.execute("""UPDATE message_deliveries SET status='running'
                            WHERE event_id=? AND session_id=? AND purpose=?""",
                         (work['event_id'], role, work['purpose']))
         if plan:
             self.db.execute("UPDATE work_recovery SET attempts=attempts+1 WHERE turn_id=?", (turn_id,))
-            self._set(turn_id, 'running', 'resuming')
-        self.runtime._event(turn_id, 'model.retry_requested', extra_steps=extra_steps,
-                            source='recovery' if automatic else 'operator')
+            self._set(turn_id, 'running', 'nudged' if nudge else 'resuming')
+        if nudge:
+            self.runtime._event(turn_id, 'work.nudged', step=checkpoint['step'], generation=checkpoint['generation'])
+        else:
+            self.runtime._event(turn_id, 'model.retry_requested', extra_steps=extra_steps,
+                                source='recovery' if automatic else 'operator')
         return 'recoverable'
 
     def _repair_proposals(self):
@@ -819,6 +837,15 @@ class Recovery:
                 self.db.execute("UPDATE turns SET status='recoverable' WHERE id=?", (row['turn_id'],))
                 self.runtime._event(row['turn_id'], 'work.lease_expired', occurred_at=iso(now))
 
+        # A restart or a lost lease can interrupt the pause before the role yields.
+        # Only release a model checkpoint. Unfinished tools still need reconciliation.
+        for row in self.db.execute("""SELECT w.turn_id FROM goal_budget_pauses b
+                JOIN work_recovery w ON w.source_id=b.source_id
+                JOIN turns t ON t.id=w.turn_id
+                JOIN execution_checkpoints c ON c.turn_id=w.turn_id
+                WHERE b.decision IS NULL AND t.status='recoverable' AND c.phase='model'""").fetchall():
+            self.continue_checkpoint(row['turn_id'], 'budget')
+
         repair_task_deliveries(self)
         self.handoffs.repair()
         # A scheduled retry keeps next_at when held by another work item's
@@ -832,7 +859,10 @@ class Recovery:
         self.maintain()
         # Same write transaction as the scheduler claim, no sleeping coroutines.
         due = self.db.execute("""SELECT turn_id, session_id, state, next_at FROM work_recovery w
-                WHERE state='retrying' AND next_at<=? AND NOT EXISTS (
+                WHERE state='retrying' AND next_at<=?
+                  AND NOT EXISTS (SELECT 1 FROM goal_budget_pauses b
+                                  WHERE b.source_id=w.source_id AND b.decision IS NULL)
+                  AND NOT EXISTS (
                     SELECT 1 FROM turns t WHERE t.role=w.session_id AND t.status IN ('running','recoverable'))
                 ORDER BY next_at LIMIT 16""", (time.time(),)).fetchall()
         for plan in due:

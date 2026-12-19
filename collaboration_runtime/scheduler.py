@@ -84,12 +84,11 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                            'current terms. Wait for the required confirmations before updating the task.',
         }[payload['recheck']['action']]}
     if purpose == 'task.replan':
-        return {'replan': ('Check blocker and get_goal. If can_resume, call resume_work. Identify completed work '
-                           'from evidence, a next_step on one file, test or criterion, its expected_result, '
-                           'verification, and deferred work. Preserve all criteria. If requires_narrower_step, '
-                           'choose a different smaller operation. Correct rejected plans in this turn or propose '
-                           'a revision of this exact task, with normal confirmations. Do not finish with a '
-                           'progress message, authorize on behalf of others or ask for a technical retry.')}
+        return {'replan': ('Check the blocker and current assignment. If can_resume, call resume_work with '
+                           'next_step to continue from the checkpoint. Additional guidance is optional: '
+                           'completed, expected_result, verification and deferred. Preserve all criteria. '
+                           'For changed terms propose a revision of this exact task with normal confirmations. '
+                           'A progress message alone does not resume work. Do not authorize on behalf of others.')}
     if payload.get('acceptance_needed'):
         return {'acceptance': ('Use get_goal to check all required outputs and update_goal_acceptance for the '
                                'original assignment. Close only when the complete current scope has passed review.')}
@@ -271,14 +270,18 @@ class DeliveryScheduler:
                     AND s.session_id = d.session_id AND s.purpose = d.purpose
                 LEFT JOIN turns t ON t.id = s.turn_id
                 LEFT JOIN waiting w ON w.role = d.session_id
+                LEFT JOIN work_recovery r ON r.turn_id=s.turn_id
                 WHERE ((t.status IN ('recoverable', 'yielded') AND d.status = 'running')
                        OR (s.turn_id IS NULL AND d.status = 'pending'))
+                  AND NOT EXISTS (SELECT 1 FROM goal_budget_pauses b
+                                  WHERE b.source_id=r.source_id AND b.decision IS NULL)
                   AND NOT EXISTS (
                       SELECT 1 FROM turns live WHERE live.role = d.session_id
                       AND live.status IN ('running', 'recoverable')
                       AND (s.turn_id IS NULL OR live.id != s.turn_id)
                   )
                 ORDER BY CASE WHEN t.status = 'recoverable' THEN 0
+                              WHEN t.status='yielded' AND r.reason='checkpoint' THEN 5
                               WHEN d.purpose = 'task.replan' THEN 0
                               WHEN d.purpose IN ('clarification.resume','clarification.correction')
                                    AND s.turn_id IS NULL THEN 0
@@ -294,8 +297,14 @@ class DeliveryScheduler:
                                   'task.submitted', 'task.approved', 'delegation.proposal', 'message.correction',
                                   'clarification.resume', 'clarification.correction') THEN 2
                               WHEN d.purpose IN ('task.assigned', 'task.updated', 'task.ready', 'task.returned') THEN 3
-                              ELSE 5 END, d.event_id
+                              ELSE 5 END,
+                         -- A renewable checkpoint joins the back of the current queue.
+                         -- Later chats wait until the next window, even under constant traffic.
+                         CASE WHEN t.status='yielded' THEN julianday(COALESCE(r.updated_at,0),'unixepoch')
+                              ELSE julianday(m.created_at) END, d.event_id
             ''').fetchall()
+            paused_sources = {r[0] for r in self.db.execute(
+                "SELECT source_id FROM goal_budget_pauses WHERE decision IS NULL")}
             for row in candidates:
                 delivery = dict(row)
                 session = delivery['session_id']
@@ -343,6 +352,8 @@ class DeliveryScheduler:
                                 continue
                             payload['next_goal_activation'] = activation
                         key = self.runtime.recovery.prepare(delivery, payload, principal)
+                        if key and paused_sources and self.runtime.recovery._source(delivery, payload) in paused_sources:
+                            continue
                         if key is False:
                             self.db.execute("""INSERT OR IGNORE INTO consumed_notices VALUES (?,?,?)""",
                                             (delivery['event_id'], session, delivery['purpose']))

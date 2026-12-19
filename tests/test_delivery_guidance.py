@@ -278,8 +278,8 @@ def test_owner_gets_scoped_environment_and_first_change_guidance(tmp_path):
 
 
 def test_lead_receives_replanning_constraints():
-    payload = {"delivery": {"purpose": "task.replan"}, "blocker": {"requires_narrower_step": True}}
+    payload = {"delivery": {"purpose": "task.replan"}, "blocker": {"can_resume": True}}
     guidance = _delivery_guidance(payload)["replan"]
     for field in ("completed", "next_step", "expected_result", "verification", "deferred"):
         assert field in guidance
-    assert "one file" in guidance and "revision" in guidance
+    assert "optional" in guidance and "revision" in guidance

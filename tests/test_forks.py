@@ -117,6 +117,16 @@ def fork_delivery(tmp_path):
                 await runtime.active[job[0]].task
 
         client.portal.call(drain, scheduler._claim_one)
+
+        def defer_fixture_owner():
+            # The dummy owner only acknowledged task.assigned. Its automatic
+            # nudge is unrelated to the private fork delivery under test.
+            with runtime.db:
+                runtime.db.execute("""UPDATE work_recovery SET next_at=?
+                    WHERE session_id=? AND state='retrying' AND reason='unfinished'""",
+                    (time.time() + 3600, contact["session_id"]))
+
+        client.portal.call(defer_fixture_owner)
         client.portal.call(drain, scheduler._claim_assistant)
         model.inputs.clear()
         yield client, runtime, scheduler, model, drain, base, lead_token, contact, tokens, goal, task, task_terms, helper, artifact, newer

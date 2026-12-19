@@ -1,15 +1,7 @@
-"""Durable recovery credits for long-running work actions.
+"""Consecutive request failures are scoped to a durable action.
 
-``work_recovery.attempts`` remains the cumulative audit count. Long-running
-work also has two independent limits:
-
-* three consecutive transient request failures, reset by a completed model
-  decision;
-* four recovery requests without new deduplicated work evidence.
-
-State is keyed by action. Runtime polling observes only new terminal model
-events for the current turn after its stored cursor. Only startup migration
-scans existing work_recovery rows, never events or work_evidence.
+Attempts and the legacy recovery_count are audit counters only. A completed
+model decision breaks the failure streak regardless of the tools it chose.
 """
 from __future__ import annotations
 
@@ -18,11 +10,7 @@ import time
 
 
 MAX_CONSECUTIVE_FAILURES = 3
-MAX_AUTOMATIC_RETRIES = 2
-MAX_NO_PROGRESS_RECOVERIES = 4
-PROGRESS_EVIDENCE_KINDS = frozenset({
-    "verified", "finding", "publication", "checked_change", "transition",
-})
+MAX_UNFINISHED_STOPS = 3
 
 
 class RecoveryBudgets:
@@ -45,12 +33,8 @@ class RecoveryBudgets:
     @staticmethod
     def _legacy_counts(attempts, *, retrying=False):
         attempts = max(0, int(attempts or 0))
-        # Old rows had at most two automatic retries in total. Give historical
-        # rows only the remaining retries instead of four fresh credits.
-        remaining = max(0, MAX_AUTOMATIC_RETRIES - attempts)
-        recovery_count = MAX_NO_PROGRESS_RECOVERIES - remaining
-        failure_count = min(MAX_CONSECUTIVE_FAILURES - 1, attempts + int(retrying))
-        return failure_count, recovery_count
+        # Without a cursor, count a pending failure and the retries already attempted.
+        return min(MAX_CONSECUTIVE_FAILURES, attempts + int(retrying))
 
     def _backfill_legacy(self):
         """One-time conservative migration; later polling uses primary keys."""
@@ -66,14 +50,14 @@ class RecoveryBudgets:
         now = time.time()
         with self.db:
             for row in rows:
-                failure_count, recovery_count = self._legacy_counts(
+                failure_count = self._legacy_counts(
                     row["attempts"], retrying=bool(row["retrying"]),
                 )
                 self.db.execute("""
                     INSERT OR IGNORE INTO work_recovery_budget
                     (action_key, failure_count, recovery_count, event_seq, updated_at)
                     VALUES (?, ?, ?, ?, ?)
-                """, (row["action_key"], failure_count, recovery_count, cursor, now))
+                """, (row["action_key"], failure_count, row["attempts"], cursor, now))
 
     def _get(self, action_key):
         if not action_key:
@@ -122,43 +106,33 @@ class RecoveryBudgets:
         """, (failure_count, events[-1]["seq"], time.time(), action_key))
         return self._get(action_key)
 
-    def can_schedule(self, action_key):
-        row = self._get(action_key)
-        return bool(
-            row
-            and row["failure_count"] < MAX_CONSECUTIVE_FAILURES
-            and row["recovery_count"] < MAX_NO_PROGRESS_RECOVERIES
-        )
-
     def reserve_recovery(self, action_key, turn_id):
-        """Spend one shared no-progress credit for an actual recovery request."""
+        """The caller serializes the decision with the turn's state transition."""
         row = self.observe(turn_id, action_key)
-        if (not row
-                or row["failure_count"] >= MAX_CONSECUTIVE_FAILURES
-                or row["recovery_count"] >= MAX_NO_PROGRESS_RECOVERIES):
+        if not row or row["failure_count"] >= MAX_CONSECUTIVE_FAILURES:
             return False
-        cursor = self.db.execute("""
-            UPDATE work_recovery_budget
-            SET recovery_count=recovery_count+1, updated_at=?
-            WHERE action_key=? AND recovery_count<?
-              AND failure_count<?
-        """, (
-            time.time(), action_key, MAX_NO_PROGRESS_RECOVERIES,
-            MAX_CONSECUTIVE_FAILURES,
-        ))
-        return cursor.rowcount == 1
-
-    def note_evidence(self, turn_id, kind):
-        """New deduplicated evidence refreshes only the no-progress allowance."""
-        if kind not in PROGRESS_EVIDENCE_KINDS:
-            return
-        work = self.db.execute(
-            "SELECT action_key FROM work_recovery WHERE turn_id=?", (turn_id,),
-        ).fetchone()
-        if work is None or not work["action_key"]:
-            return
         self.db.execute("""
-            UPDATE work_recovery_budget
-            SET recovery_count=0, updated_at=?
+            UPDATE work_recovery_budget SET recovery_count=recovery_count+1, updated_at=?
             WHERE action_key=?
-        """, (time.time(), work["action_key"]))
+        """, (time.time(), action_key))
+        return True
+
+    def unfinished_streak(self, turn_id):
+        """Count successive stops, never judge tool choice, output or evidence.
+
+        A tool batch, new input or Lead instruction ends a run of text-only
+        stops. A new answer delivery naturally starts a new conversation turn.
+        """
+        recent = self.db.execute("""
+            SELECT type FROM events WHERE turn_id=? AND (
+                type IN ('work.unfinished','review.incomplete','turn.input_applied','work.directed')
+                OR (type='model.completed' AND json_extract(payload,'$.tool_count')>0
+                    AND NOT COALESCE(json_extract(payload,'$.discarded'),0)))
+            ORDER BY seq DESC LIMIT ?
+        """, (turn_id, MAX_UNFINISHED_STOPS))
+        count = 0
+        for event in recent:
+            if event["type"] not in ("work.unfinished", "review.incomplete"):
+                break
+            count += 1
+        return count

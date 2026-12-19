@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from collaboration_runtime.model import ModelUnavailable
-from test_collaboration import OPERATOR, auth, snapshot
+from test_collaboration import auth
 from test_delegation import ok
 from test_delivery_priority import scheduler
 from test_harness_recovery import build, due, service, run_until_idle, workflow
@@ -34,7 +34,9 @@ class Windows:
             self.calls += 1
             n = self.calls
             self.instructions.append(messages[0]['content'])
-            if self.strategy == 'finish' and n == 43:
+            if self.strategy == 'stop':
+                return {"role": "assistant", "content": "I will continue shortly."}
+            if n == 43:
                 return tool("submit_result", "submit", {**submission(self.version), "task_id": self.task})
             if self.strategy == 'list':
                 return tool("list_artifacts", str(n), {})
@@ -71,42 +73,22 @@ def test_verified_changes_can_cross_twenty_and_forty_steps_without_chat(tmp_path
         assert model.calls == 43
         assert len(sandbox.runs) == 21
         assert ok(client.get(f"{base}/tasks/{model.task}", headers=auth(token)))['status'] == 'accepted'
-        assert [e['step'] for e in event_data(client, queue, 'model.step_limit')] == [20, 40]
-        assert [e['step'] for e in event_data(client, queue, 'work.budget_warning')] == [16, 36]
-        assert "4 decisions" in model.instructions[16]
+        assert [e["step"] for e in event_data(client, queue, "work.checkpoint")] == [20, 40]
         assert len(event_data(client, queue, "work.progress")) >= 21
         assert not model.replans
 
 
 @pytest.mark.parametrize("strategy", ["list", "same", "noop", "shell", "other"])
-def test_unproductive_loops_narrow_then_request_one_private_replan(tmp_path, strategy):
+def test_tool_selection_does_not_affect_checkpoint_continuation(tmp_path, strategy):
     model, sandbox = Windows(strategy), MemorySandbox()
     with TestClient(service(tmp_path, model, sandbox)) as client:
-        queue, base, token, lead = setup(client, model, sandbox, window=20)
-        run_until_idle(client, queue)
-        for _ in range(3):
-            due(client, queue, sweep=True)
-            run_until_idle(client, queue)
-        assert 12 <= model.calls <= 15
-        assert len(event_data(client, queue, "work.narrowed")) == 1
-        assert len(event_data(client, queue, "work.stalled")) == 1
-        assert len(model.replans) == 1 and model.replans[0]["delivery"]["session_id"] == lead["session_id"]
-        assert model.replans[0]["task"]["id"] == model.task
-        assert all("重排" not in m["text"] and "/retry" not in m["text"]
-                   for m in snapshot(client, base, OPERATOR)["messages"])
-        assert ok(client.get(f"{base}/tasks/{model.task}", headers=auth(token)))['status'] == 'ready'
-        assert next(iter(workflow(client, base).values()))["status"] == "blocked"
-
-
-def test_even_continuous_progress_has_a_hard_limit(tmp_path):
-    model, sandbox = Windows("always"), MemorySandbox()
-    with TestClient(service(tmp_path, model, sandbox)) as client:
         queue, base, token, _ = setup(client, model, sandbox, window=2)
-        run_until_idle(client, queue)
-        assert model.calls == 8
-        assert [e['granted_steps'] for e in event_data(client, queue, 'model.step_limit')] == [4, 6, 8, 8]
-        assert next(iter(workflow(client, base).values()))["status"] == 'blocked'
-        assert len(model.replans) == 1
+        run_until_idle(client, queue, limit=40)
+        assert model.calls == 43
+        assert len(event_data(client, queue, "work.checkpoint")) == 21
+        assert not event_data(client, queue, "work.stalled")
+        assert not model.replans
+        assert ok(client.get(f"{base}/tasks/{model.task}", headers=auth(token)))["status"] == "accepted"
 
 
 def test_replan_is_one_obligation_and_recovers_a_transient_lead_failure(tmp_path):
@@ -118,19 +100,26 @@ def test_replan_is_one_obligation_and_recovers_a_transient_lead_failure(tmp_path
                 raise ModelUnavailable("model decision timed out")
             return await super().complete(messages, tools)
 
-    model, sandbox = LeadTimeout("list"), MemorySandbox()
+    model, sandbox = LeadTimeout("stop"), MemorySandbox()
     with TestClient(service(tmp_path, model, sandbox)) as client:
         queue, base, _, lead = setup(client, model, sandbox, window=20)
         run_until_idle(client, queue)
+        for _ in range(2):
+            assert not model.replans
+            due(client, queue, sweep=True)
+            run_until_idle(client, queue)
         assert len(model.replans) == 1
+        assert model.replans[0]["blocker"]["cause"] == "work.unfinished"
+        assert model.replans[0]["blocker"]["can_resume"]
         due(client, queue, sweep=True)
         run_until_idle(client, queue)
         assert len(model.replans) == 2
         assert model.replans[0]["delivery"]["event_id"] == model.replans[1]["delivery"]["event_id"]
         assert model.replans[1]["delivery"]["session_id"] == lead["session_id"]
-        assert model.calls == 12
+        assert model.calls == 3
         for _ in range(3):
             due(client, queue, sweep=True)
             run_until_idle(client, queue)
-        assert len(model.replans) == 2
+        assert len(model.replans) == 4
+        assert len({p["delivery"]["event_id"] for p in model.replans}) == 1
         assert next(iter(workflow(client, base).values()))["status"] == "blocked"

@@ -19,11 +19,11 @@ from .decision_scope import (decision_call_limit, decision_profile, decision_ste
 from .delegation_tools import TOOLS as DELEGATION_TOOLS
 from .environment import EnvironmentWaits
 from .experience import ExperienceTools
-from .focus import FIELDS as FOCUS_FIELDS, focus_at, record_focus
+from .focus import FIELDS as FOCUS_FIELDS
 from .journal import ExecutionJournal, GOAL_CONFIRMATION_PHASE
 from .local_auth import OPERATOR_ID, Principal
 from .model import ContextOverflow, ModelError, ModelPaused, ModelUnavailable, complete_model, model_request_context
-from .progress import OWNER_DELIVERIES, Progress, stage
+from .progress import OWNER_DELIVERIES, Progress
 from .recovery import READY_TO_SUBMIT, REVIEW_INCOMPLETE_ERROR, STEP_LIMIT_ERROR, Recovery
 from .resource_limits import GoalModelLimits
 from .sandbox import SandboxError, container_call
@@ -53,7 +53,7 @@ ROLES = {
 }
 
 
-def _tool(name, description, properties):
+def _tool(name, description, properties, *, required=None):
     return {
         "type": "function",
         "function": {
@@ -62,7 +62,7 @@ def _tool(name, description, properties):
             "parameters": {
                 "type": "object",
                 "properties": properties,
-                "required": list(properties),
+                "required": list(properties) if required is None else required,
                 "additionalProperties": False,
             },
         },
@@ -77,10 +77,15 @@ WORKSPACE_TOOL = _tool(
 
 RESUME_WORK_TOOL = _tool(
     "resume_work",
-    "As Lead, queue one narrower next step for the stalled owner or reviewer. Keeps existing terms, "
+    "As Lead, resume the owner or reviewer with next_step and optional guidance. Keeps existing terms, "
     "permissions and checkpoint. To change the assignee or terms, propose a revision instead.",
     {field: {"type": "string", "minLength": 1, "maxLength": 500, "description": description}
-     for field, description in FOCUS_FIELDS.items()},
+     for field, description in FOCUS_FIELDS.items()}, required=["next_step"],
+)
+
+GOAL_NUDGE = (
+    "\n\n当前目标尚未完成。请检查已有工作和剩余任务，从上次执行的位置继续推进，直到完成交付。"
+    "如果存在无法自行解决的阻碍，请明确提出。"
 )
 
 TOOLS = [
@@ -184,8 +189,8 @@ class CloseGoalCall:
 class Runtime:
     def __init__(self, model, sandbox, database: Path, max_steps: int = DEFAULT_MAX_STEPS, *,
                  context_window_tokens=None, output_reserve_tokens=None, max_goal_model_decisions=None,
-                 max_goal_reported_tokens=None):
-        self.model_limits = GoalModelLimits(max_goal_model_decisions, max_goal_reported_tokens)
+                 max_goal_reported_tokens=None, max_goal_model_seconds=None):
+        self.model_limits = GoalModelLimits(max_goal_model_decisions, max_goal_reported_tokens, max_goal_model_seconds)
         self.model = model
         self._model_session_scope = str(Path(database).resolve())
         self.sandbox = sandbox
@@ -231,6 +236,7 @@ class Runtime:
                     REFERENCES message_deliveries(event_id, session_id, purpose)
             );
         """)
+        self.model_limits.initialize(self.db)
         self.journal = ExecutionJournal(self.db)
         self.recovery = Recovery(self)
         self.environment = EnvironmentWaits(self)
@@ -492,6 +498,10 @@ class Runtime:
     async def _complete_model(self, role, turn_id, goal_id, messages, tools, *, profile=None, meter=None):
         active = self.active.get(role)
         if self.collaboration and not self.model_limits.admit(self, turn_id, asyncio.current_task()):
+            # The request has not started. Release the role at this exact decision,
+            # including when the next request would have been a compaction.
+            with self.db:
+                self.recovery.continue_checkpoint(turn_id, "budget")
             raise StaleTurn
 
         def record_activity(signal):
@@ -895,38 +905,37 @@ class Runtime:
                 payload = json.loads(current[0]["content"])
                 self.fork_messages.add_delivery_versions(payload, fork_message_id, version_ids)
                 current[0]["content"] = json.dumps(payload, ensure_ascii=False)
-            extra_steps = self.journal.granted_steps(turn.id)
             previous_decision = self.db.execute("""
                 SELECT json_extract(payload, '$.discarded'), json_extract(payload, '$.refocused'),
                        json_extract(payload, '$.archived_repeats') FROM events
                 WHERE turn_id = ? AND type = 'model.completed' ORDER BY seq DESC LIMIT 1
             """, (turn.id,)).fetchone()
             overflowed = bool(previous_decision and previous_decision[0])
-            kind = stage(payload) if scheduled and not candidate and not fork_message_id else None
-            focus = focus_at(self, turn.id) if kind else None
-            newly_focused = bool(kind and not focus and turn.generation > 1
-                                 and self.recovery.consecutive_failures(turn.id))
-            focus_step = step if newly_focused else (focus[0] if focus else None)
-            # A successful small step must not reintroduce the same oversized
-            # exchange on the very next decision or after a process restart.
-            compact_window = focus_step is not None or bool(kind and self.db.execute("""
+            scope = delivery_scope(payload) if scheduled and not candidate and not fork_message_id else None
+            formal = self.recovery.formal_work(turn.id, scope)
+            refocus = formal and turn.generation > 1 and self.recovery.consecutive_failures(turn.id)
+            # Keep the smaller context after recovery. The one-call restriction
+            # lasts for just the next decision, irrespective of the tool result.
+            compact_window = refocus or bool(formal and self.db.execute("""
                 SELECT 1 FROM events WHERE turn_id=? AND type='model.context_compacted'
                 AND json_extract(payload,'$.reason')='consecutive_failures' LIMIT 1""", (turn.id,)).fetchone())
-            scope = delivery_scope(payload) if scheduled and not candidate and not fork_message_id else None
-            limit = decision_step_limit(self.max_steps, kind, scope)
             restricted = bool(previous_decision and previous_decision[1])
             repeats = json.loads(previous_decision[2]) if previous_decision and previous_decision[2] else []
-            step_budget = min(self.max_steps, CANDIDATE_STEPS) if candidate else min(limit, self.max_steps + extra_steps)
-            # A crash after persisting the reminder must not consume its one response.
-            if (current and current[-1].get("role") == "user" and self.db.execute(
-                    "SELECT 1 FROM events WHERE turn_id=? AND type='review.reminded'", (turn.id,),
-            ).fetchone()):
-                try:
-                    reminder_pending = json.loads(current[-1]["content"]).get("type") == "review_decision_required"
-                except (ValueError, TypeError, AttributeError):
-                    reminder_pending = False
-                if reminder_pending:
-                    step_budget = min(limit, max(step_budget, step + 1))
+            nudge = False
+            if formal:
+                # Complete an interrupted batch before yielding at its boundary.
+                start = max(0, step - int(phase == "tools"))
+                step_budget = (start // self.max_steps + 1) * self.max_steps
+                latest = self.db.execute("""
+                    SELECT type FROM events WHERE turn_id=?
+                      AND type IN ('work.nudged','review.reminded','model.completed','turn.input_applied')
+                    ORDER BY seq DESC LIMIT 1
+                """, (turn.id,)).fetchone()
+                nudge = bool(latest and latest["type"] in ("work.nudged", "review.reminded"))
+            else:
+                limit = decision_step_limit(self.max_steps, scope)
+                step_budget = (min(self.max_steps, CANDIDATE_STEPS) if candidate else
+                               min(limit, self.max_steps + self.journal.granted_steps(turn.id)))
             while phase == "tools" or step < step_budget:
                 self._check_generation(turn)
                 check_scope()
@@ -1066,7 +1075,6 @@ class Runtime:
                     allowed = CANDIDATE_TOOLS | {_candidate_submission(candidate)}
                     tools = [tool for tool in tools if tool["function"]["name"] in allowed]
                 all_tool_count = len(tools)
-                refocus = focus_step is not None and self.progress.last(turn.id) <= focus_step
                 if scope:
                     restricted = refocus
                     tools = scope_tools(tools, refocus=restricted, **scope)
@@ -1093,15 +1101,10 @@ class Runtime:
                             self._event(turn.id, "turn.input_applied", text=new_text)
                         current.append({"role": "user", "content": new_text})
                     self._advance(turn, step, phase, current)
-                    if kind and step - self.progress.last(turn.id) >= 12:
-                        self._event(turn.id, "work.stalled", step=step, generation=turn.generation)
-                        self._write_finish(turn.id, "failed", error="No new evidence after refocusing", history=current)
-                        return
-                    hints = self.progress.guidance(turn.id, step, step_budget, kind)
+                    hints = GOAL_NUDGE if nudge else ""
+                    if nudge and payload.get("review_request"):
+                        hints += " Record the outstanding review using review_result for the current submission."
                     if refocus:
-                        if newly_focused:
-                            record_focus(self, turn.id, step)
-                            newly_focused = False
                         hints += (" Resume from the latest receipt. "
                                   "Choose one unfinished check or a minimal patch. Avoid regenerating whole files. "
                                   "Retrieve missing evidence by ID before making a decision. "
@@ -1137,6 +1140,7 @@ class Runtime:
                 check_scope()
                 if not is_fork and fork_message_id is None and workspace_id is not None:
                     self.workspace_tools.actor(role)
+                refocus = nudge = False
                 count = len(assistant.get("tool_calls") or [])
                 if count > call_limit:
                     step += 1
@@ -1169,12 +1173,8 @@ class Runtime:
                                     "SELECT 1 FROM events WHERE turn_id=? AND type='review.reminded'", (turn.id,),
                                 ).fetchone()
                                 if not reminded:
-                                    reminder = {"type": "review_decision_required", "task_id": request["submission"]["task_id"],
-                                                "submission_id": original, "instruction": request["instruction"]}
-                                    current.append({"role": "user", "content": json.dumps(reminder, ensure_ascii=False)})
                                     self._event(turn.id, "review.reminded", submission_id=original)
-                                    self._advance(turn, step, "model", current)
-                                    step_budget = min(limit, max(step_budget, step + 1))
+                                    nudge = True
                                     continue
                                 error = REVIEW_INCOMPLETE_ERROR
                                 self._event(turn.id, "review.incomplete", generation=turn.generation, submission_id=original)
@@ -1188,57 +1188,20 @@ class Runtime:
                 if self.journal.current(turn.id, turn.generation):
                     payload = json.loads(current[0]["content"]) if scheduled else {}
                     purpose = payload.get("delivery", {}).get("purpose", "")
-                    critical = (purpose.startswith(("task.", "delegation.", "clarification.")) or
-                                payload.get("message", {}).get("kind") == "assignment")
                     unresolved = self.db.execute("SELECT 1 FROM execution_receipts WHERE turn_id=? AND state='started'",
                                                  (turn.id,)).fetchone()
                     if unresolved:
                         self._write_finish(turn.id, "needs_reconciliation", error="Prior tool outcome needs verification")
                         return
-                    if (scheduled and purpose in ("message", "clarification.resume")
-                            and not payload.get("work_purpose") and (source_id := self.recovery.assignment_source(payload))):
-                        # A last-step registration can create a goal after the model
-                        # boundary. A queued goal has its own activation delivery.
-                        registered = self.db.execute(
-                            "SELECT id,status FROM team_goals WHERE source_message_id=?", (source_id,)).fetchone()
-                        if registered:
-                            goal_id = registered["id"]
-                            if registered["status"] == "queued":
-                                self._write_finish(turn.id, "completed", history=current)
-                                return
-                    can_continue = (scheduled and not candidate and not fork_message_id and critical and goal_id and phase == "model"
-                                    and self.collaboration.goal_lifecycle.scope_is_open(goal_id))
-                    grant = min(self.max_steps, limit - step_budget)
-                    progressed = self.progress.last(turn.id) > max(0, step_budget - self.max_steps)
-                    auto = bool(can_continue and grant > 0 and progressed)
-                    # A formal delivery that displaced a same-session ordinary turn gets
-                    # one bounded additional continuation before that older turn resumes.
-                    second_auto = bool(
-                        can_continue and grant > 0 and extra_steps == self.max_steps and self.db.execute("""
-                            SELECT 1 FROM scheduled_turns target
-                            JOIN turns older ON older.role = ? AND older.status = 'yielded'
-                            JOIN events e ON e.turn_id = older.id AND e.type = 'turn.delivery_yielded'
-                            WHERE target.turn_id = ? AND json_extract(e.payload, '$.event_id') = target.event_id
-                              AND EXISTS (
-                                  SELECT 1 FROM events retry WHERE retry.turn_id = target.turn_id
-                                  AND retry.type = 'model.retry_requested'
-                                  AND json_extract(retry.payload, '$.source') = 'automatic')
-                            LIMIT 1
-                        """, (role, turn.id)).fetchone()
-                    )
-                    auto = auto or second_auto
-                    if auto:
-                        self._event(turn.id, "model.retry_requested", extra_steps=grant,
-                                    source="automatic_displaced" if second_auto else "automatic")
-                    automatic = self.db.execute("""SELECT count(*) FROM events WHERE turn_id=? AND type='model.retry_requested'
-                                                AND json_extract(payload,'$.source') IN ('automatic', 'automatic_displaced')""", (turn.id,)).fetchone()[0]
+                    if formal:
+                        self.recovery.checkpoint_window(turn, payload, step, current)
+                        return
                     self._event(turn.id, "model.step_limit", generation=turn.generation, step=step, goal_id=goal_id,
                                 task_id=payload.get("task", {}).get("id"), proposal_id=payload.get("proposal", {}).get("id"),
-                                purpose=purpose, automatic_extensions=automatic,
-                                granted_steps=step_budget + (grant if auto else 0), limit=limit, progressed=progressed)
+                                purpose=purpose, automatic_extensions=0, granted_steps=step_budget, limit=limit)
                     error = ("Send-for-review request ended before submission. Check the draft and validation evidence."
                              if candidate else STEP_LIMIT_ERROR)
-                    self._write_finish(turn.id, "recoverable" if auto else "failed", error=error)
+                    self._write_finish(turn.id, "failed", error=error)
         except StaleTurn:
             return
         except UnknownToolOutcome as exc:
