@@ -19,11 +19,13 @@ from .decision_scope import (decision_call_limit, decision_profile, decision_ste
 from .delegation_tools import TOOLS as DELEGATION_TOOLS
 from .environment import EnvironmentWaits
 from .experience import ExperienceTools
+from .focus import FIELDS as FOCUS_FIELDS, focus_at, record_focus
 from .journal import ExecutionJournal, GOAL_CONFIRMATION_PHASE
 from .local_auth import OPERATOR_ID, Principal
 from .model import ContextOverflow, ModelError, ModelPaused, ModelUnavailable, complete_model, model_request_context
 from .progress import OWNER_DELIVERIES, Progress, stage
 from .recovery import READY_TO_SUBMIT, REVIEW_INCOMPLETE_ERROR, STEP_LIMIT_ERROR, Recovery
+from .resource_limits import GoalModelLimits
 from .sandbox import SandboxError, container_call
 from .teams import TeamNotFound
 from .backpressure import ProviderPressure, decision_budget
@@ -77,7 +79,8 @@ RESUME_WORK_TOOL = _tool(
     "resume_work",
     "As Lead, queue one narrower next step for the stalled owner or reviewer. Keeps existing terms, "
     "permissions and checkpoint. To change the assignee or terms, propose a revision instead.",
-    {"next_step": {"type": "string", "minLength": 1, "maxLength": 500}},
+    {field: {"type": "string", "minLength": 1, "maxLength": 500, "description": description}
+     for field, description in FOCUS_FIELDS.items()},
 )
 
 TOOLS = [
@@ -167,6 +170,7 @@ class ActiveTurn:
     id: str
     generation: int
     task: asyncio.Task | None = None
+    model_activity: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -179,7 +183,9 @@ class CloseGoalCall:
 
 class Runtime:
     def __init__(self, model, sandbox, database: Path, max_steps: int = DEFAULT_MAX_STEPS, *,
-                 context_window_tokens=None, output_reserve_tokens=None):
+                 context_window_tokens=None, output_reserve_tokens=None, max_goal_model_decisions=None,
+                 max_goal_reported_tokens=None):
+        self.model_limits = GoalModelLimits(max_goal_model_decisions, max_goal_reported_tokens)
         self.model = model
         self._model_session_scope = str(Path(database).resolve())
         self.sandbox = sandbox
@@ -484,7 +490,17 @@ class Runtime:
         return state
 
     async def _complete_model(self, role, turn_id, goal_id, messages, tools, *, profile=None, meter=None):
+        active = self.active.get(role)
+        if self.collaboration and not self.model_limits.admit(self, turn_id, asyncio.current_task()):
+            raise StaleTurn
+
+        def record_activity(signal):
+            # This object belongs to one generation. Never write a database event per token.
+            if active and active.id == turn_id and self.active.get(role) is active:
+                active.model_activity = signal
+
         def record_attempt(record):
+            record_activity(None)
             attempt = safe_attempt(record)
             if meter and attempt["outcome"] == "success":
                 meter.observe(attempt["usage"].get("prompt_tokens"), messages, tools)
@@ -495,7 +511,8 @@ class Runtime:
         budget = decision_budget(deadline, profile)
         token = model_request_context.set({"turn_id": turn_id, "goal_id": goal_id, "decision_budget": budget,
                                            "output_reserve_tokens": self.context_policy.output,
-                                           "profile": profile, "record_attempt": record_attempt})
+                                           "profile": profile, "record_attempt": record_attempt,
+                                           "record_activity": record_activity})
         started = monotonic()
         outcome = "error"
         try:
@@ -516,6 +533,7 @@ class Runtime:
             outcome = "model_error"
             raise
         finally:
+            record_activity(None)
             model_request_context.reset(token)
             self._timing_event(turn_id, "model.timing", outcome=outcome, profile=profile,
                                duration_ms=round((monotonic() - started) * 1000, 2))
@@ -871,8 +889,6 @@ class Runtime:
             else:
                 prior_history, trimmed_history = self._history(
                     role, history_scope, budget=self.context_policy.limit * 4)
-            instructions += (f"\n\nReturn at most {MAX_TOOL_CALLS_PER_DECISION} tool calls in any single decision. "
-                             "Split larger batches across decisions.")
             prior = [{"role": "system", "content": instructions}, *prior_history]
             current, step, phase = (checkpoint[key] for key in ("history", "step", "phase"))
             if version_ids is not None:
@@ -887,10 +903,13 @@ class Runtime:
             """, (turn.id,)).fetchone()
             overflowed = bool(previous_decision and previous_decision[0])
             kind = stage(payload) if scheduled and not candidate and not fork_message_id else None
-            refocus = bool(kind and turn.generation > 1 and self.recovery.consecutive_failures(turn.id))
+            focus = focus_at(self, turn.id) if kind else None
+            newly_focused = bool(kind and not focus and turn.generation > 1
+                                 and self.recovery.consecutive_failures(turn.id))
+            focus_step = step if newly_focused else (focus[0] if focus else None)
             # A successful small step must not reintroduce the same oversized
             # exchange on the very next decision or after a process restart.
-            compact_window = refocus or bool(kind and self.db.execute("""
+            compact_window = focus_step is not None or bool(kind and self.db.execute("""
                 SELECT 1 FROM events WHERE turn_id=? AND type='model.context_compacted'
                 AND json_extract(payload,'$.reason')='consecutive_failures' LIMIT 1""", (turn.id,)).fetchone())
             scope = delivery_scope(payload) if scheduled and not candidate and not fork_message_id else None
@@ -1047,6 +1066,7 @@ class Runtime:
                     allowed = CANDIDATE_TOOLS | {_candidate_submission(candidate)}
                     tools = [tool for tool in tools if tool["function"]["name"] in allowed]
                 all_tool_count = len(tools)
+                refocus = focus_step is not None and self.progress.last(turn.id) <= focus_step
                 if scope:
                     restricted = refocus
                     tools = scope_tools(tools, refocus=restricted, **scope)
@@ -1079,10 +1099,16 @@ class Runtime:
                         return
                     hints = self.progress.guidance(turn.id, step, step_budget, kind)
                     if refocus:
-                        hints += (" Two consecutive requests failed. Resume from the latest receipt. "
+                        if newly_focused:
+                            record_focus(self, turn.id, step)
+                            newly_focused = False
+                        hints += (" Resume from the latest receipt. "
                                   "Choose one unfinished check or a minimal patch. Avoid regenerating whole files. "
                                   "Retrieve missing evidence by ID before making a decision. "
                                   "For this decision return at most ONE tool call.")
+                    else:
+                        hints += (f"\n\nReturn at most {call_limit} tool calls in any single decision. "
+                                  "Split larger batches across decisions.")
                     prior[0] = {"role": "system", "content": instructions + hints}
                     self._event(turn.id, "model.started", step=step + 1, generation=turn.generation, **model_identity)
                 if scheduled and goal_id is None:
@@ -1091,7 +1117,7 @@ class Runtime:
                 if overflowed:
                     decision_input = [*current, {"role": "user", "content": (
                         f"The previous decision was discarded without execution because it exceeded the host limit "
-                        f"of {MAX_TOOL_CALLS_PER_DECISION} tool calls. Replan within that limit."
+                        f"of {call_limit} tool calls. Replan within that limit."
                     )}]
 
                 def snapshot():
@@ -1107,7 +1133,6 @@ class Runtime:
                     role, turn, goal_id, step + 1, window, prior, decision_input, tools,
                     snapshot=snapshot, check_scope=check_scope, profile=profile, trimmed=trimmed_history,
                     refocus=refocus, compact_window=compact_window, all_tool_count=all_tool_count, call_limit=call_limit)
-                refocus = False
                 self._check_generation(turn)
                 check_scope()
                 if not is_fork and fork_message_id is None and workspace_id is not None:
@@ -1398,6 +1423,8 @@ class Runtime:
                                               close_call=close_call, prior_effect=effect,
                                               on_task_result=record_result)
             outcome = "success" if result.get("ok") else "error"
+            if name in ("create_file", "update_file", "apply_patch") and file_changed(name, result):
+                command_status["workspace_changed"] = True
             if scheduled and name == "read_artifact" and result.get("ok"):
                 value = result["result"]
                 command_status["read_fingerprint"] = self.collaboration._digest(

@@ -194,7 +194,8 @@ def test_summary_is_bounded_untrusted_and_never_runs_tools(tmp_path, outcome):
                 reply = tool("list_participants", "roster", {})
             else:
                 reply = {"role": "assistant", "content": "Done"}
-        return httpx.Response(200, json={"choices": [{"message": reply}]})
+        end = "tool_calls" if reply.get("tool_calls") else "stop"
+        return httpx.Response(200, json={"choices": [{"message": reply, "finish_reason": end}]})
 
     model = http_model(respond)
     with TestClient(service(tmp_path, model, MemorySandbox())) as client:
@@ -269,7 +270,8 @@ def test_confirmed_overflow_retries_only_smaller_decision_then_hands_off(tmp_pat
         if purpose == "task.replan":
             replans.append(delivery["blocker"])
             reply = tool("resume_work", "focus", {"next_step": "Use the recorded check and submit."})
-        return httpx.Response(200, json={"choices": [{"message": reply}]})
+        end = "tool_calls" if reply.get("tool_calls") else "stop"
+        return httpx.Response(200, json={"choices": [{"message": reply, "finish_reason": end}]})
 
     model, sandbox = http_model(respond), MemorySandbox()
     with TestClient(service(tmp_path, model, sandbox)) as client:
@@ -445,18 +447,23 @@ def test_repeated_archived_writes_are_declined_and_changed_workspace_can_be_rete
             if attempt == 2 or handoff and attempt == 3:
                 raise ContextOverflow("model context length exceeded")
             retry = 3 + int(handoff)
-            if attempt in (1, retry):
+            # A Lead refocus now enforces one call until new checked progress.
+            # Keep exercising the archived-receipt guard for all three effects.
+            last_retry = retry + (2 if handoff else 0)
+            if attempt == 1 or retry <= attempt <= last_retry:
                 calls = [tool("create_file", f"create-{attempt}", {"path": "a.py", "content": "draft"}),
                          tool("update_file", f"update-{attempt}", {"path": "a.py", "content": "checked"}),
                          tool("run_command", f"run-{attempt}", {"command": "verify"})]
-                if attempt == retry:
+                if attempt >= retry:
                     assert "archived_tool_exchanges" in str(messages)
                     calls[-1]["tool_calls"][0]["function"]["arguments"] = '{"artifact_version_ids":[],"command":"verify"}'
+                    if handoff:
+                        return calls[attempt - retry]
                 return {"role": "assistant", "content": None, "reasoning_content": "r" * 25000,
                         "tool_calls": [c["tool_calls"][0] for c in calls]}
-            if attempt == retry + 1:
+            if attempt == last_retry + 1:
                 return tool("update_file", "edit", {"path": "a.py", "content": "new work"})
-            if attempt == retry + 2:
+            if attempt == last_retry + 2:
                 return tool("run_command", "retest", {"command": "verify"})
             return tool("submit_result", "submit", {**submission(self.version), "task_id": self.task})
 

@@ -1182,7 +1182,7 @@ class GoalLifecycle:
         return receipt
 
     def _host_terminal(self, team_id, goal_id, expected_revision, outcome, event_key,
-                       reason, evidence, *, guard=None, unregistered_source=None):
+                       reason, evidence, *, guard=None, unregistered_source=None, originating_task=None):
         if outcome not in {"failed", "timed_out"}:
             raise CollaborationInvalid("Host terminal outcome must be failed or timed_out")
         team = self.collaboration.teams.get(team_id)
@@ -1236,7 +1236,7 @@ class GoalLifecycle:
                                     host_event_key=event_key)
             self.collaboration._save_receipt(key, digest, receipt)
         for active in active_tasks:
-            if active is not None:
+            if active is not None and active is not originating_task:
                 active.cancel()
         return receipt
 

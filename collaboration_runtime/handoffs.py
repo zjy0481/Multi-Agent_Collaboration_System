@@ -4,6 +4,7 @@ import json
 import time
 
 from .collaboration import CollaborationForbidden, CollaborationInvalid
+from .focus import FIELDS, fingerprint, focus_at, parse_plan, record_focus
 from .progress import hard_limit, stage
 from .teams import TeamConflict, TeamNotFound
 
@@ -116,8 +117,11 @@ class Handoffs:
 
     def describe(self, row):
         checkpoint = self._checkpoint(row)
-        return {"stage": row["stage"], "cause": row["failure"],
+        info = {"stage": row["stage"], "cause": row["failure"],
                 "can_resume": bool(checkpoint and self.can_resume(row, checkpoint))}
+        if info["can_resume"] and focus_at(self.recovery.runtime, row["turn_id"], lead_only=True):
+            info["requires_narrower_step"] = True
+        return info
 
     def resume(self, role, turn, arguments, record):
         """Only the authenticated replan can narrow its exact failed obligation."""
@@ -126,9 +130,9 @@ class Handoffs:
             args = json.loads(arguments)
         except (TypeError, ValueError):
             args = None
-        if (not isinstance(args, dict) or set(args) != {"next_step"} or not isinstance(args["next_step"], str)
-                or not 1 <= len(args["next_step"].strip()) <= 500):
-            return {"ok": False, "error": "Provide just next_step, one concrete step of at most 500 characters."}
+        plan = parse_plan(args)
+        if not plan:
+            return {"ok": False, "error": "Provide " + ", ".join(FIELDS) + " (each 1-500 characters)."}
         runtime = self.recovery.runtime
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -144,10 +148,18 @@ class Handoffs:
             if not self.can_resume(row, checkpoint):
                 return {"ok": False, "error": "Step budget exhausted. Propose a task revision instead."}
             origin = row["turn_id"]
+            previous = focus_at(runtime, origin, lead_only=True)
+            if previous:
+                if plan.keys() != FIELDS.keys():
+                    return {"ok": False, "error": "No new evidence. Narrow the prior plan using " + ", ".join(FIELDS)}
+                if fingerprint(plan["next_step"]) == previous[1]:
+                    return {"ok": False, "error": "This repeats the previous step. Choose a smaller different "
+                            "operation on one file, assertion or criterion, or formally revise the task."}
             checkpoint["history"].append({"role": "user", "content": json.dumps({
-                "type": "lead_next_step", "next_step": args["next_step"].strip(),
-                "constraint": "One step within existing terms and permissions. Reuse completed receipts.",
+                "type": "lead_next_step", **plan,
+                "constraint": "One operation at a time within existing terms and permissions. Reuse completed receipts.",
             }, ensure_ascii=False)})
+            record_focus(runtime, origin, checkpoint["step"], plan["next_step"])
             runtime.journal.advance(origin, row["generation"], checkpoint["step"], "model", checkpoint["history"])
             self.db.execute("UPDATE work_handoffs SET outcome='resumed' WHERE notice_id=?", (row["notice_id"],))
             self.recovery.continue_checkpoint(origin, "refocused")
@@ -292,7 +304,7 @@ class Handoffs:
                 lifecycle._host_terminal(
                     row["team_id"], row["goal_id"], row["revision"], "failed",
                     f"exhausted:{row['turn_id']}:{row['generation']}",
-                    "可用的自动恢复次数已耗尽，复检后仍无法继续，已保存现有成果",
+                    "可用的自动恢复次数已耗尽，复检后仍无法继续。运行记录和已有成果可在工作台查看。",
                     [f"执行记录 {row['turn_id']}，检查点代次 {row['generation']}，已无可执行的后续安排。"],
                     guard=lambda: self._still_exhausted(row),
                     unregistered_source=row["source_id"] if row["goal_id"] is None else None)

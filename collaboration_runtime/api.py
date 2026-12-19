@@ -188,8 +188,10 @@ def create_app(model=None, sandbox=None, *, state_dir: Path | None = None, boots
         config = read_llm_config()
         runtime_config = config.get("runtime", {})
         if not isinstance(runtime_config, dict) or runtime_config.keys() - {
-                "max_steps", "context_window_tokens", "output_reserve_tokens"}:
-            raise ValueError("llm.toml [runtime] supports max_steps, context_window_tokens and output_reserve_tokens")
+                "max_steps", "context_window_tokens", "output_reserve_tokens",
+                "max_goal_model_decisions", "max_goal_reported_tokens"}:
+            raise ValueError("llm.toml [runtime] supports max_steps, context_window_tokens, output_reserve_tokens, "
+                             "max_goal_model_decisions and max_goal_reported_tokens")
         max_steps = runtime_config.get("max_steps", DEFAULT_MAX_STEPS)
         if type(max_steps) is not int or max_steps < 1:
             raise ValueError("llm.toml runtime.max_steps must be a positive integer")
