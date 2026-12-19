@@ -11,3 +11,16 @@ max_steps = 20
 # 可选。仅当服务商实际窗口与默认值不同时填写，切换模型时一并核对。
 # context_window_tokens = 131072
 # output_reserve_tokens = 32768
+# 可选。整个正式目标共享的模型决策次数及已报告 token 上限。默认均不限制。
+# max_goal_model_decisions = 200
+# max_goal_reported_tokens = 5000000
+
+[stream]
+# OpenCode Go 的 deepseek-v4.1-flash 工作请求默认流式，其他路由按需启用。
+# enabled = false
+# connect_seconds = 15
+# write_seconds = 30
+# first_output_seconds = 180
+# idle_seconds = 180
+# 可选。限制单次请求的输出，推理也占用输出额度。
+# max_output_tokens = 32768

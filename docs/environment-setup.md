@@ -240,7 +240,7 @@ Remove-Item Env:RUN_LIVE_COURSE_SEARCH_TESTS
 
 模型工具可按需查询 `list_delegation` 的 `compact` 视图。搜索结果的 `result_id` 可用于读取本次搜索命中的原文，也可沿用精确 URL。文本读取工具支持用 `start_char` 和 `max_chars` 指定片段。排查沙箱延迟时，可在 `run_command` 中启用 `measure_timings`，回执会报告总用时和 Docker CLI 进程用时。
 
-一次模型决策最多可发出 8 个工具调用。超出的批次整体丢弃并占用一个普通回合步骤，运行时在剩余预算内给模型一次缩小批次的机会。沙箱默认镜像中的 Python 可用 `urllib.request` 测试容器内运行的本地服务。公网检索使用 `search_web` 和 `read_source`。
+一次模型决策通常最多可发出 8 个工具调用。连续失败或负责人接手后，暂时限制为一次 1 个，取得新进展后恢复。超出的批次整体丢弃并占用一个普通回合步骤，运行时在剩余预算内给模型一次缩小批次的机会。沙箱默认镜像中的 Python 可用 `urllib.request` 测试容器内运行的本地服务。公网检索使用 `search_web` 和 `read_source`。
 
 ## 已知问题与验收状态
 
