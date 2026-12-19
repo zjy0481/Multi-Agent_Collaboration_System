@@ -27,6 +27,7 @@ const state = {
   unread: new Map(),
   assignments: {},
   promotable: [], promotions: {}, workflow: {}, environmentRequests: [], openRecords: new Set(),
+  budgetRequests: [], budgetDecisions: new Map(), budgetStopConfirm: new Set(),
   activityVersion: 0,
   activityFetch: 0,
   sending: false,
@@ -50,6 +51,26 @@ const statusLabel = { idle: "空闲", queued: "待处理", running: "工作中",
   waiting_environment: "等待环境", replanning: "重新规划",
   waiting_approval: "等待审批", retrying: "正在恢复", blocked: "暂时受阻", paused: "已暂停" };
 const goalLabel = {active: "活动中", queued: "排队中", completed: "已完成", failed: "未完成", cancelled: "已取消", timed_out: "已超时"};
+function safeBudgetRequests(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set(), result = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    if (typeof item.pause_id !== "string" || !item.pause_id.trim() ||
+        typeof item.source_message_id !== "string" || !item.source_message_id.trim() ||
+        typeof item.reason !== "string") continue;
+    const reason = item.reason.replace(/\s+/g, " ").trim();
+    if (!reason || seen.has(item.pause_id)) continue;
+    seen.add(item.pause_id);
+    const chars = Array.from(reason);
+    result.push({
+      pause_id: item.pause_id,
+      source_message_id: item.source_message_id,
+      reason: chars.length > 240 ? chars.slice(0, 240).join("") + "…" : reason,
+    });
+  }
+  return result;
+}
 
 function element(tag, text, cls) {
   const node = document.createElement(tag);
@@ -161,14 +182,18 @@ function resetTeam() {
   state.drafts.clear();
   state.unread.clear();
   state.approvalRequests.clear();
+  state.budgetDecisions.clear();
+  state.budgetStopConfirm.clear();
   Object.assign(state, {team: null, actor: null, lead: null, participants: [], messages: [],
-    goals: [], questions: [], approvals: [], assignments: {}, promotable: [], promotions: {}, workflow: {}, environmentRequests: [], openRecords: new Set(), questionsDirty: false, activityVersion: 0, view: "chat", peer: null});
+    goals: [], questions: [], approvals: [], assignments: {}, promotable: [], promotions: {}, workflow: {}, environmentRequests: [], budgetRequests: [], openRecords: new Set(), questionsDirty: false, activityVersion: 0, view: "chat", peer: null});
   clearDraft();
   resetTaskResults();
   resetDeliveries();
   for (const id of ["messages", "goals", "questions", "approvals", "conversations", "facepile"]) $(id).replaceChildren();
   $("identity").textContent = "本机用户";
   $("approval-section").hidden = true;
+  $("budget-section").hidden = true;
+  $("budget-requests").replaceChildren();
   $("subtitle").textContent = "";
   $("conversation-title").textContent = "团队空间";
   $("connection").textContent = "未连接";
@@ -334,11 +359,11 @@ async function refreshQuestions() {
 }
 
 async function refreshActivity() {
-  if (!operator() || !state.team) return;
+  if (!operator() || !state.team) return false;
   const generation = state.generation, request = ++state.activityFetch;
   try {
     const data = await api(teamPath() + "/activity");
-    if (generation !== state.generation || request !== state.activityFetch) return;
+    if (generation !== state.generation || request !== state.activityFetch) return false;
     if (state.questionsDirty) {
       state.questionsDirty = false;
       refreshQuestions();
@@ -353,15 +378,26 @@ async function refreshActivity() {
     const promotionChanged = JSON.stringify([state.promotable, state.promotions]) !== JSON.stringify([data.promotable || [], data.promotions || {}]);
     const rosterChanged = data.version !== state.activityVersion;
     const statusChanged = JSON.stringify(agents()) !== JSON.stringify(data.members);
+    const previousBudgetRequests = state.budgetRequests || [];
+    const nextBudgetRequests = safeBudgetRequests(data.budget_requests);
+    const budgetChanged = JSON.stringify(previousBudgetRequests) !== JSON.stringify(nextBudgetRequests);
     state.participants = [{id: "local-operator", name: "用户"}, ...data.members];
     state.activityVersion = data.version;
     state.assignments = data.assignments || {};
     state.promotable = data.promotable || [];
     state.promotions = data.promotions || {};
     state.workflow = nextWorkflow;
+    state.budgetRequests = nextBudgetRequests;
+    const budgetReconciled = reconcileBudgetState();
     if (JSON.stringify(state.environmentRequests) !== JSON.stringify(data.environment_requests || [])) {
       state.environmentRequests = data.environment_requests || [];
       renderAttention();
+    }
+    if (budgetChanged) {
+      renderBudgetRequests();
+      renderAttention();
+    } else if (budgetReconciled) {
+      renderBudgetRequests();
     }
     // A waiting question can stay first in the goal summary while a different role streams.
     // Check visible task labels on the existing poll, even if the summary has not changed.
@@ -375,16 +411,21 @@ async function refreshActivity() {
       renderNavigation();
       if (state.view === "observe") renderObservation();
     }
-    if (assignmentsChanged || rosterChanged || promotionChanged || workflowStructureChanged) {
+    if (assignmentsChanged || rosterChanged || promotionChanged || workflowStructureChanged || budgetChanged) {
       renderMessages();
       renderGoals();
     } else if (workflowChanged) {
       syncWorkflowRuntimeViews();
     }
+    return true;
   } catch (err) {
-    if (generation !== state.generation || request !== state.activityFetch) return;
-    if (err.status === 403 || err.status === 404) return forgetMissingTeam(state.team);
+    if (generation !== state.generation || request !== state.activityFetch) return false;
+    if (err.status === 403 || err.status === 404) {
+      forgetMissingTeam(state.team);
+      return false;
+    }
     notice(err.message);
+    return false;
   }
 }
 
@@ -406,6 +447,7 @@ function render() {
   renderMessages();
   renderGoals();
   renderQuestions();
+  renderBudgetRequests();
   renderAttention();
 }
 

@@ -168,6 +168,64 @@ const runLabels = {
   running: "正在处理", retrying: "正在恢复", blocked: "暂时受阻", waiting_dependencies: "等待依赖",
   waiting_human: "等待答复", waiting_approval: "等待审批", reviewing: "审核中", queued: "排队中",
 };
+const BUDGET_WAIT_LABEL = "等待额度决定";
+function budgetForSource(source) {
+  if (!operator() || typeof source !== "string" || !source) return null;
+  return (state.budgetRequests || []).find(request => request.source_message_id === source) || null;
+}
+function budgetKeyForSource(source) {
+  const request = budgetForSource(source);
+  return request ? `${request.pause_id}\u0001${request.reason}` : "";
+}
+function budgetSourceLabel(source) {
+  const message = (state.messages || []).find(item => item.id === source);
+  const raw = typeof message?.text === "string" ? message.text.replace(/\s+/g, " ").trim() : "";
+  if (raw) {
+    const chars = Array.from(raw);
+    return chars.length > 72 ? chars.slice(0, 72).join("") + "…" : raw;
+  }
+  const goal = (state.goals || []).find(item => item.source_message_id === source && item.id);
+  if (goal) return `目标 ${String(goal.id).slice(0, 8)}`;
+  return `来源 ${String(source).slice(0, 12)}`;
+}
+function budgetControlsLocked(pending) {
+  return !!(pending && (pending.busy || pending.resolved || pending.stale || pending.uncertain));
+}
+function budgetDecisionStatus(pending) {
+  if (!pending) return "";
+  if (pending.busy) return "正在提交决定。";
+  if (pending.resolved) return "决定已提交，正在刷新状态。";
+  if (pending.stale) return "决定未生效，正在核对最新状态。";
+  if (pending.uncertain) return "提交结果暂未确认，正在核对，不会自动重复提交。";
+  return "";
+}
+function reconcileBudgetState() {
+  if (!state.budgetDecisions) state.budgetDecisions = new Map();
+  if (!state.budgetStopConfirm) state.budgetStopConfirm = new Set();
+  const active = new Set((state.budgetRequests || []).map(item => item.pause_id));
+  let changed = false;
+  for (const [pauseId, pending] of [...state.budgetDecisions]) {
+    if (!active.has(pauseId)) {
+      if (!pending.busy) {
+        state.budgetDecisions.delete(pauseId);
+        state.budgetStopConfirm.delete(pauseId);
+        changed = true;
+      }
+    } else if ((pending.uncertain || pending.stale) && !pending.busy) {
+      // A revision conflict can roll back a stop. The fresh activity snapshot
+      // still owns this request, so allow a new choice without replaying it.
+      state.budgetDecisions.delete(pauseId);
+      changed = true;
+    }
+  }
+  for (const pauseId of [...state.budgetStopConfirm]) {
+    if (!active.has(pauseId)) {
+      state.budgetStopConfirm.delete(pauseId);
+      changed = true;
+    }
+  }
+  return changed;
+}
 const goalEnded = goal => ["completed", "failed", "cancelled", "timed_out"].includes(goal?.status);
 const assignmentEnded = id => ["cancelled", "registration_failed"].includes(state.assignments[id]);
 
@@ -449,7 +507,9 @@ function renderExecution(node, task, work) {
   node.replaceChildren(element("p", `任务 · ${stage}　交付 · ${result[task.status] || stage}`));
   if (!work || task.goal_status !== "active") return;
   const card = element("section", null, "workflow " + work.status);
-  card.append(element("strong", `执行 · ${runLabels[work.status] || "处理中"}`));
+  const goal = (state.goals || []).find(item => item.id === task.goal_id);
+  const budget = budgetForSource(goal?.source_message_id);
+  card.append(element("strong", `执行 · ${budget ? BUDGET_WAIT_LABEL : runLabels[work.status] || "处理中"}`));
   if (work.detail) card.append(element("p", work.detail));
   appendModelRuntime(card, work);
   if (work.expires_at) card.append(element("small", `接手截止 · ${formatTime(work.expires_at)}`));
@@ -493,12 +553,14 @@ function appendRunStatus(parent, source, goal) {
   const historical = goalEnded(goal) || (!goal && assignmentEnded(source));
   if (historical && !work.records?.length) return;
   const section = element("section", null, "workflow " + work.status);
+  const budget = historical ? null : budgetForSource(source);
   const title = element("div", null, "workflow-heading");
   const current = work.role_id && state.participants.find(p => p.role_id === work.role_id);
-  const status = runLabels[work.status] || "运行状态";
+  const status = budget ? BUDGET_WAIT_LABEL : runLabels[work.status] || "运行状态";
   title.append(element("span", "", "workflow-dot"), element("strong", current ? `${current.name} · ${status}` : status));
   if (!historical) section.append(title);
-  if (!historical && work.detail) section.append(element("p", work.detail));
+  const detail = budget && !work.detail ? `额度暂停，${budget.reason}` : work.detail;
+  if (!historical && detail) section.append(element("p", detail));
   if (!historical && work.status === "waiting_environment" && work.next_attempt_at)
     section.append(element("small", `下次复检 · ${formatTime(work.next_attempt_at)}`));
   if (!historical && work.status === "replanning" && work.expires_at)
@@ -804,6 +866,142 @@ function renderQuestions() {
   }
 }
 
+function openBudgetStopConfirm(pauseId) {
+  if (!operator()) return;
+  if (!(state.budgetRequests || []).some(request => request.pause_id === pauseId)) return;
+  const pending = state.budgetDecisions?.get(pauseId);
+  if (budgetControlsLocked(pending)) return;
+  if (!state.budgetStopConfirm) state.budgetStopConfirm = new Set();
+  state.budgetStopConfirm.add(pauseId);
+  renderBudgetRequests();
+}
+
+function renderBudgetRequests() {
+  const section = $("budget-section"), list = $("budget-requests");
+  const requests = operator() ? state.budgetRequests || [] : [];
+  section.hidden = !requests.length;
+  list.replaceChildren();
+  if (!requests.length) return;
+  const decisions = state.budgetDecisions || new Map();
+  const confirmations = state.budgetStopConfirm || new Set();
+  for (const request of requests) {
+    const pending = decisions.get(request.pause_id);
+    const locked = budgetControlsLocked(pending);
+    const card = element("article", null, "budget-request" + (locked ? " locked" : ""));
+    card.setAttribute("data-budget-pause-id", request.pause_id);
+    card.append(
+      element("strong", "模型资源额度已用完", "budget-title"),
+      element("p", `关联目标 ${budgetSourceLabel(request.source_message_id)}`, "budget-source"),
+      element("p", request.reason, "budget-reason"),
+      element("p", "已暂停新的模型请求。原定截止时间仍然有效。", "budget-explanation"),
+    );
+    const impacts = element("ul", null, "budget-impact");
+    impacts.append(
+      element("li", "继续会按当前配置追加一轮额度，不更改模型配置。再次用尽会再次询问。"),
+      element("li", "停止会结束本目标，已保存的记录和成果仍可查看，其他目标不受影响。"),
+    );
+    card.append(impacts);
+    const actions = element("div", null, "budget-actions");
+    const proceed = element("button", pending?.busy ? "正在提交…" : "追加一轮并继续", "primary budget-continue");
+    proceed.type = "button";
+    proceed.disabled = locked;
+    proceed.onclick = () => decideBudget(request, "continue");
+    const stop = element("button", "停止本目标", "danger budget-stop");
+    stop.type = "button";
+    stop.disabled = locked;
+    stop.onclick = () => openBudgetStopConfirm(request.pause_id);
+    actions.append(proceed, stop);
+    card.append(actions);
+    const statusText = budgetDecisionStatus(pending);
+    if (statusText) {
+      const status = element("p", statusText, "budget-status");
+      status.setAttribute("role", "status");
+      card.append(status);
+    }
+    if (!locked && confirmations.has(request.pause_id)) {
+      const confirm = element("div", null, "budget-confirm");
+      confirm.setAttribute("role", "group");
+      confirm.setAttribute("aria-label", "确认停止本目标");
+      confirm.append(element("p", "确认停止本目标？停止会结束本目标，已保存的记录和成果仍可查看，其他目标不受影响。"));
+      const confirmStop = element("button", pending?.busy ? "正在提交…" : "确认停止", "danger budget-confirm-stop");
+      confirmStop.type = "button";
+      confirmStop.disabled = locked;
+      confirmStop.onclick = () => decideBudget(request, "stop");
+      const cancel = element("button", "取消", "secondary budget-cancel-stop");
+      cancel.type = "button";
+      cancel.disabled = !!pending?.busy;
+      cancel.onclick = () => {
+        if (pending?.busy) return;
+        state.budgetStopConfirm.delete(request.pause_id);
+        renderBudgetRequests();
+      };
+      confirm.append(confirmStop, cancel);
+      card.append(confirm);
+    }
+    list.append(card);
+  }
+}
+
+async function decideBudget(request, decision) {
+  if (!operator() || !["continue", "stop"].includes(decision)) return;
+  const team = state.team, generation = state.generation, pauseId = request?.pause_id;
+  if (!team || typeof pauseId !== "string" ||
+      !(state.budgetRequests || []).some(item => item.pause_id === pauseId)) {
+    notice("该额度请求已更新，请刷新后重试。");
+    renderBudgetRequests();
+    return;
+  }
+  if (!state.budgetDecisions) state.budgetDecisions = new Map();
+  if (budgetControlsLocked(state.budgetDecisions.get(pauseId))) return;
+  const pending = {decision, busy: true, resolved: false, stale: false, uncertain: false};
+  state.budgetDecisions.set(pauseId, pending);
+  state.budgetStopConfirm?.delete(pauseId);
+  renderBudgetRequests();
+  try {
+    await api(`/v1/teams/${encodeURIComponent(team)}/budget-requests/${encodeURIComponent(pauseId)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({decision}),
+    });
+    if (generation !== state.generation || team !== state.team) return;
+    pending.busy = false;
+    pending.resolved = true;
+    renderBudgetRequests();
+    const refreshed = await refreshActivity();
+    if (generation !== state.generation || team !== state.team) return;
+    const stillWaiting = (state.budgetRequests || []).some(item => item.pause_id === pauseId);
+    if (refreshed && !stillWaiting) {
+      notice(decision === "continue"
+        ? "已提交继续决定，将按当前配置追加一轮额度。"
+        : "已提交停止决定，本目标将结束。");
+    } else if (refreshed) {
+      notice("决定已提交，状态尚未更新，后续刷新会核对。");
+    } else {
+      notice("决定已提交，但状态暂未刷新，后续会核对。");
+    }
+  } catch (error) {
+    if (generation !== state.generation || team !== state.team) return;
+    pending.busy = false;
+    const stale = [404, 409, 422].includes(error?.status);
+    pending.stale = stale;
+    pending.uncertain = !stale;
+    renderBudgetRequests();
+    notice(stale
+      ? "该额度决定未生效，正在核对最新状态。"
+      : "额度决定结果暂未确认，正在刷新核对，不会自动重复提交。");
+    const refreshed = await refreshActivity();
+    if (generation !== state.generation || team !== state.team) return;
+    if (refreshed && !state.budgetDecisions.has(pauseId) &&
+        (state.budgetRequests || []).some(item => item.pause_id === pauseId)) {
+      notice("核对后请求仍待决定，可重新选择。");
+    }
+  } finally {
+    if (generation === state.generation && team === state.team && pending.busy) {
+      pending.busy = false;
+      renderBudgetRequests();
+    }
+  }
+}
+
 function renderAttention() {
   const incidents = operator() ? state.environmentRequests || [] : [];
   const list = $("environment-list");
@@ -815,10 +1013,18 @@ function renderAttention() {
     card.append(element("small", `下次复检 · ${formatTime(request.next_check_at)}　等待至 ${formatTime(request.expires_at)}`));
     list.append(card);
   }
-  const count = state.questions.filter(q => !q.answer_message_id && !q.closed_at).length + state.approvals.length + incidents.length;
+  const approvals = operator() ? state.approvals || [] : [];
+  const budgets = operator() ? state.budgetRequests || [] : [];
+  const questionCount = state.questions.filter(q => !q.answer_message_id && !q.closed_at).length;
+  const count = questionCount + approvals.length + incidents.length + budgets.length;
   const label = count ? String(count) : "";
   $("attention").hidden = !count;
   $("attention").textContent = label;
   $("inbox").hidden = !count || !operator();
-  $("inbox").textContent = count ? `有 ${count} 项${incidents.length ? "待办，含环境协助" : "提问或审批待处理"}　查看 →` : "";
+  const parts = [];
+  if (questionCount) parts.push(`${questionCount} 项待答问题`);
+  if (approvals.length) parts.push(`${approvals.length} 项待审批`);
+  if (incidents.length) parts.push(`${incidents.length} 项环境协助`);
+  if (budgets.length) parts.push(`${budgets.length} 项额度决定`);
+  $("inbox").textContent = count ? `有 ${count} 项待办（${parts.join("、")}）　查看 →` : "";
 }

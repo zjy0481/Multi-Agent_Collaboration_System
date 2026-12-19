@@ -268,6 +268,7 @@ function renderComposer() {
 function assignmentStatus(message) {
   const goal = state.goals.find(g => g.source_message_id === message.id);
   const work = state.workflow?.[message.id];
+  if (!goalEnded(goal) && budgetForSource(message.id)) return BUDGET_WAIT_LABEL;
   if (work && !goalEnded(goal) && runLabels[work.status]) return runLabels[work.status];
   if (goal) return goalLabel[goal.status] || goal.status;
   const label = {pending: "待处理", running: "处理中", blocked: "等待答复", waiting_approval: "等待审批",
@@ -402,7 +403,7 @@ function renderMessages() {
     const status = m.kind === "assignment" ? assignmentStatus(m) :
       m.kind === "question" ? JSON.stringify(state.questions.find(q => q.question_id === m.id)) :
       JSON.stringify(m.active_input);
-    writer.row(`${roster}:${m.id}:${status}:${(state.promotable || []).includes(m.id)}:${(state.promotions || {})[m.id] || ""}:${JSON.stringify((state.workflow || {})[m.id])}:${JSON.stringify(state.goals.find(g => g.source_message_id === m.id)?.terminal)}`, () => renderMessage(m));
+    writer.row(`${roster}:${m.id}:${status}:${(state.promotable || []).includes(m.id)}:${(state.promotions || {})[m.id] || ""}:${budgetKeyForSource(m.id)}:${JSON.stringify((state.workflow || {})[m.id])}:${JSON.stringify(state.goals.find(g => g.source_message_id === m.id)?.terminal)}`, () => renderMessage(m));
   }
   if (visible.length) writer.finish();
   const latest = visible.at(-1);

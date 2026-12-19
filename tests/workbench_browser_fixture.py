@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from collaboration_runtime.api import create_app
+from collaboration_runtime.model import model_request_context
 from collaboration_runtime.teams import LeadDecision
 from offline_runtime import isolate_configuration
 from test_collaboration import OPERATOR
@@ -35,6 +36,17 @@ class BrowserModel:
         if tools:
             p = current_delivery(messages)
             team = self.app.state.teams.get(p["delivery"]["team_id"])
+            if team["name"] == "额度续跑联测" and p["message"].get("kind") == "assignment":
+                # Each call crosses several budget increments at once. The second
+                # request must only run after the operator presses Continue.
+                model_request_context.get()["record_attempt"](
+                    {"status": "success", "usage": {"total_tokens": 350}})
+                if messages[-1]["role"] == "tool":
+                    return {"role": "assistant", "content": "Waiting to deliver."}
+                return {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "register", "type": "function", "function": {
+                        "name": "register_goal", "arguments": json.dumps({
+                            "request_id": "register", "source_message_id": p["message"]["id"]})}}]}
             if team["name"] == "四角色回放":
                 flow = self.pipeline
                 flow.lead = next(m for m in team['members'] if m['member_id'] == team['lead_member_id'])
@@ -75,6 +87,7 @@ if __name__ == "__main__":
     root.mkdir(exist_ok=True)
     directory = Path(mkdtemp(prefix="browser-", dir=root))
     isolate_configuration(directory, MonkeyPatch())
+    (directory / "llm.toml").write_text("[runtime]\nmax_goal_reported_tokens = 100\n", encoding="utf-8")
     model = BrowserModel()
     application = create_app(model=model, sandbox=MemorySandbox(), state_dir=directory,
                              bootstrap=first_member, operator_token=OPERATOR)

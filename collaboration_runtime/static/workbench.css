@@ -366,6 +366,29 @@ time { color: var(--quiet); font-weight: 400; font-size: 12px; white-space: nowr
 .goal strong { font-size: 13px; color: var(--deep); }
 .goal > div:nth-child(3) { font-size: 12px; color: var(--muted); }
 #task-results button { max-width: 100%; overflow-wrap: anywhere; }
+.budget-request {
+  border: 1px solid #f0dfbf; border-left: 4px solid #c47a12; border-radius: 10px;
+  background: #fff9ee; padding: 14px; overflow-wrap: anywhere;
+}
+.budget-request + .budget-request { margin-top: 12px; }
+.budget-request .budget-title { color: #8a5309; font-size: 14px; }
+.budget-request .budget-source, .budget-request .budget-explanation {
+  color: var(--body); font-size: 12px; line-height: 1.6;
+}
+.budget-request .budget-reason { color: #8a5309; font-size: 13px; font-weight: 600; line-height: 1.6; }
+.budget-request .budget-impact {
+  list-style: disc; margin: 8px 0 0; padding-left: 20px; color: var(--body); font-size: 12px; line-height: 1.6;
+}
+.budget-request .budget-impact li { margin-bottom: 4px; }
+.budget-actions, .budget-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 11px; }
+.budget-actions button, .budget-confirm button { margin-right: 0; }
+.block .budget-continue { background: var(--blue); color: #fff; font-weight: 600; }
+.block .budget-continue:enabled:hover { background: var(--deep); }
+.block .budget-stop, .block .budget-confirm-stop { color: var(--danger); background: #fff1f2; }
+.block .budget-stop:enabled:hover, .block .budget-confirm-stop:enabled:hover { background: #ffe4e6; }
+.budget-confirm { padding: 10px 12px; border: 1px solid #f1cdd3; border-radius: 8px; background: #fff7f8; }
+.budget-confirm p { flex: 1 1 220px; margin: 0; color: #92253a; font-size: 12px; line-height: 1.55; }
+.budget-status { margin: 8px 0 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
 
 /* Team editor */
 dialog {
@@ -469,6 +492,8 @@ dialog header, dialog footer { flex-shrink: 0; }
   #editor-fields .role-fields small { margin-bottom: 10px; }
   #editor-error:not(:empty) { margin-inline: 16px; }
   #member-list summary { flex-wrap: wrap; }
+  .budget-actions button, .budget-confirm button { flex: 1 1 140px; }
+  .budget-actions, .budget-confirm { align-items: stretch; }
 }
 @media (max-width: 390px) {
   .segments button, #observe-settings { padding-inline: 6px; }

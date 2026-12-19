@@ -170,6 +170,218 @@ async function main() {
     assert.equal(await page.locator("#role-prompt").inputValue(), "汇总进度与风险");
     await page.close();
   });
+  await check("budget pause requests preserve drafts, deduplicate decisions and stay operator-only", async () => {
+    const budgetTeam = await request("/v1/teams", {
+      name: "额度暂停验证",
+      request_id: id(),
+      roles,
+    });
+    const budgetBase = "/v1/teams/" + budgetTeam.team_id;
+    const [budgetLead, budgetAuthor, budgetReviewer] = budgetTeam.members.map(member => member.member_id);
+    const budgetLeadKey = (await request(`${budgetBase}/members/${budgetLead}/credential`, {})).token;
+    const activityMembers = budgetTeam.members.map(member => ({
+      id: member.member_id,
+      name: member.name,
+      role_id: member.role_id,
+      status: "blocked",
+    }));
+    const at = seconds => new Date(Date.now() - seconds * 1000).toISOString();
+    let budgetRequests = [
+      { pause_id: "pause-a", source_message_id: "source-a", reason: "模型决策次数已达到上限（2 次）。" },
+      { pause_id: "pause-b", source_message_id: "source-b", reason: "服务商已报告的模型用量达到上限（1000 token）。" },
+    ];
+    let workflow = {
+      "source-a": { status: "blocked", detail: "模型额度已用完，等待决定。" },
+      "source-b": { status: "blocked", detail: "模型额度已用完，等待决定。" },
+    };
+    const environmentRequests = [{
+      action: "请启动 Docker Desktop",
+      affected: 1,
+      condition: "系统复检后继续",
+      next_check_at: at(-120),
+      expires_at: at(-1800),
+    }];
+    const approval = {
+      approval_id: "approval-budget-1",
+      status: "awaiting_approval",
+      repository: "https://example.test/repo.git",
+      ref: "refs/heads/main",
+      sha: "abc123",
+      digest: "digest-1",
+      member_id: budgetAuthor,
+    };
+    const deliveryTask = {
+      id: "budget-task-1",
+      goal_id: "budget-goal-1",
+      goal_status: "active",
+      owner_id: budgetLead,
+      reviewer_id: budgetReviewer,
+      revision: 2,
+      status: "ready",
+      request: null,
+      execution: { status: "blocked", detail: "模型额度已用完，等待决定。" },
+    };
+    const decisionBodies = [];
+    let releaseFirstDecision;
+    const page = await pageFor();
+    try {
+      await page.route(`**/v1/teams/${budgetTeam.team_id}/activity`, async route => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            version: 1,
+            members: activityMembers,
+            assignments: {},
+            workflow,
+            environment_requests: environmentRequests,
+            budget_requests: budgetRequests,
+          }),
+        });
+      });
+      await page.route(`**/v1/teams/${budgetTeam.team_id}/approvals`, async route => {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([approval]) });
+      });
+      await page.route(`**/v1/teams/${budgetTeam.team_id}/delivery-requests`, async route => {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ tasks: [deliveryTask] }) });
+      });
+      await page.route(`**/v1/teams/${budgetTeam.team_id}/budget-requests/*/decision`, async route => {
+        const pathname = new URL(route.request().url()).pathname;
+        const pauseId = decodeURIComponent(pathname.split("/").at(-2));
+        const body = JSON.parse(route.request().postData() || "{}");
+        decisionBodies.push({ pauseId, body });
+        if (pauseId === "pause-a") {
+          await new Promise(resolve => { releaseFirstDecision = resolve; });
+          if (body.decision === "continue") {
+            budgetRequests = budgetRequests.filter(item => item.pause_id !== pauseId);
+            workflow = {
+              ...workflow,
+              "source-a": { status: "running", detail: "已按当前配置继续处理。" },
+            };
+          }
+        } else if (pauseId === "pause-b" && body.decision === "stop") {
+          if (decisionBodies.length === 2) {
+            return route.fulfill({ status: 409, json: { detail: "Goal revision changed" } });
+          }
+          budgetRequests = budgetRequests.filter(item => item.pause_id !== pauseId);
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ pause_id: pauseId, decision: body.decision }),
+        });
+      });
+      await page.locator("#teams").selectOption(budgetTeam.team_id);
+      await page.locator("#conversations").getByText("内容编辑", { exact: true }).waitFor();
+      const composerDraft = "保留中的答复草稿";
+      const deliveryDraft = "out/preserve.txt";
+      await page.locator("#text").fill(composerDraft);
+      await page.locator("#tasks-tab").click();
+      await page.locator("#budget-section").waitFor({ state: "visible", timeout: 8000 });
+      await page.locator("#budget-section .budget-request").nth(1).waitFor();
+      await page.locator("#environment-section").waitFor({ state: "visible" });
+      await page.locator("#approval-section .approval").waitFor();
+      assert.equal(await page.locator("#attention").textContent(), "4");
+      const manual = page.locator("#delivery-list .manual-delivery");
+      await manual.waitFor();
+      await manual.locator("summary").click();
+      await manual.locator("textarea").fill(deliveryDraft);
+      const budgetText = await page.locator("#budget-requests").innerText();
+      assert.match(budgetText, /已暂停新的模型请求。原定截止时间仍然有效。/);
+      assert.match(budgetText, /停止会结束本目标/);
+      assert.match(budgetText, /其他目标不受影响/);
+      assert.doesNotMatch(budgetText, /不会继续消耗额度|决定前会保持暂停|暂停原因：|继续：|停止：|[；;]/);
+      await new Promise(resolve => setTimeout(resolve, 250));
+      assert.equal(decisionBodies.length, 0, "仅展示额度请求不得替用户提交决定");
+      await page.evaluate(() => {
+        const button = document.querySelector('[data-budget-pause-id="pause-a"] .budget-continue');
+        button.click();
+        button.click();
+      });
+      for (let attempt = 0; attempt < 60 && !releaseFirstDecision; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert(releaseFirstDecision, "继续决定应到达接口");
+      assert.equal(decisionBodies.length, 1, "快速重复点击只能提交一次");
+      assert.deepEqual(decisionBodies[0], { pauseId: "pause-a", body: { decision: "continue" } });
+      await page.waitForFunction(() =>
+        document.querySelector('[data-budget-pause-id="pause-a"] .budget-continue')?.disabled === true);
+      assert(await page.locator('[data-budget-pause-id="pause-a"] .budget-stop').isDisabled());
+      assert.match(await page.locator('[data-budget-pause-id="pause-a"] .budget-status').innerText(), /正在提交决定/);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(decisionBodies.length, 1);
+      releaseFirstDecision();
+      await page.locator('[data-budget-pause-id="pause-a"]').waitFor({ state: "detached", timeout: 8000 });
+      assert.equal(decisionBodies.length, 1);
+      await page.locator('[data-budget-pause-id="pause-b"]').waitFor();
+      assert.equal(await page.locator("#text").inputValue(), composerDraft);
+      assert.equal(await manual.locator("textarea").inputValue(), deliveryDraft);
+      assert.match(await page.locator("#notice").innerText(), /追加一轮额度/);
+      await page.setViewportSize({ width: 360, height: 740 });
+      await page.locator("#budget-section").scrollIntoViewIfNeeded();
+      assert(await page.locator("#budget-section .budget-request").first().evaluate(node =>
+        node.scrollWidth <= node.clientWidth + 1));
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      const pauseB = page.locator('[data-budget-pause-id="pause-b"]');
+      await pauseB.locator(".budget-stop").click();
+      assert.equal(decisionBodies.length, 1, "首次点击停止不得直接提交");
+      const confirm = pauseB.locator(".budget-confirm");
+      await confirm.waitFor();
+      assert.match(await confirm.innerText(), /确认停止本目标/);
+      assert.match(await confirm.innerText(), /停止会结束本目标/);
+      assert.match(await confirm.innerText(), /其他目标不受影响/);
+      await confirm.locator(".budget-cancel-stop").click();
+      await confirm.waitFor({ state: "detached" });
+      assert.equal(decisionBodies.length, 1);
+      await pauseB.locator(".budget-stop").click();
+      await pauseB.locator(".budget-confirm-stop").click();
+      await pauseB.locator(".budget-stop:enabled").waitFor({ timeout: 8000 });
+      assert.equal(decisionBodies.length, 2, "刷新不能自动重试刚刚冲突的操作");
+      assert.deepEqual(decisionBodies[1], { pauseId: "pause-b", body: { decision: "stop" } });
+      await pauseB.locator(".budget-stop").click();
+      await pauseB.locator(".budget-confirm-stop").click();
+      await page.locator("#budget-section").waitFor({ state: "hidden", timeout: 8000 });
+      assert.equal(decisionBodies.length, 3);
+      assert.deepEqual(decisionBodies[2], decisionBodies[1]);
+      assert.equal(await page.locator("#text").inputValue(), composerDraft);
+      assert.equal(await manual.locator("textarea").inputValue(), deliveryDraft);
+    } finally {
+      releaseFirstDecision?.();
+      await page.close();
+    }
+    const memberPage = await pageFor(budgetLeadKey);
+    let memberActivityCalls = 0;
+    try {
+      await memberPage.route(`**/v1/teams/${budgetTeam.team_id}/activity`, async route => {
+        memberActivityCalls++;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            version: 1,
+            members: activityMembers,
+            assignments: {},
+            workflow,
+            environment_requests: environmentRequests,
+            budget_requests: [{
+              pause_id: "pause-member",
+              source_message_id: "source-member",
+              reason: "不应向成员展示。",
+            }],
+          }),
+        });
+      });
+      await memberPage.locator("#teams").selectOption(budgetTeam.team_id);
+      await memberPage.locator("#conversations").getByText("内容编辑", { exact: true }).waitFor();
+      await memberPage.locator("#tasks-tab").click();
+      await memberPage.locator("#results").waitFor({ state: "visible" });
+      assert(await memberPage.locator("#budget-section").isHidden());
+      assert.equal(await memberPage.locator("#budget-requests .budget-request").count(), 0);
+      assert.equal(memberActivityCalls, 0, "成员界面不得请求操作者活动接口");
+    } finally {
+      await memberPage.close();
+    }
+  });
   await check("group assignment, mentions, supplement, private chat, unread and mobile", async () => {
     const page = await openTeam();
     await capture(page, "group");
@@ -682,6 +894,36 @@ async function main() {
       const data = await request("/v1/teams/" + group.team_id + "/snapshot");
       assert.equal(data.goals.length, 1);
       assert.equal(data.goals[0].status, "completed");
+    } finally { await page.close(); }
+  });
+  await check("real budget decisions resume the same goal and cancel it once", async () => {
+    const team = await request("/v1/teams", { name: "额度续跑联测", request_id: id(), roles });
+    const base = "/v1/teams/" + team.team_id;
+    const page = await pageFor();
+    try {
+      await page.locator("#teams").selectOption(team.team_id);
+      await page.locator("#conversations").getByText("内容编辑", {exact: true}).waitFor();
+      const source = await request(base + "/messages", {request_id: id(), kind: "assignment", text: "整理报告"});
+      await page.locator("#tasks-tab").click();
+      const card = page.locator("#budget-requests .budget-request");
+      await card.waitFor({timeout: 10000});
+      const first = await card.getAttribute("data-budget-pause-id");
+      assert(first);
+      const [goal] = (await request(base + "/snapshot")).goals;
+      assert.equal(goal.status, "active");
+      assert.equal(goal.source_message_id, source.message_id);
+      await card.locator(".budget-continue").click();
+      await page.waitForFunction(id => {
+        const item = document.querySelector("#budget-requests .budget-request");
+        return item && item.dataset.budgetPauseId !== id;
+      }, first, {timeout: 15000});
+      assert.match(await card.innerText(), /450 token/);
+      await card.locator(".budget-stop").click();
+      await card.locator(".budget-confirm-stop").click();
+      await card.waitFor({state: "detached", timeout: 10000});
+      const result = await request(base + "/snapshot");
+      assert.deepEqual(result.goals.map(g => [g.id, g.status]), [[goal.id, "cancelled"]]);
+      assert(!(await request(base + "/activity")).budget_requests);
     } finally { await page.close(); }
   });
   assert.deepEqual(errors, []);
