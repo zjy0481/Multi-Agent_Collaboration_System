@@ -78,8 +78,9 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
         return {'recheck': {
             'return_submission': 'Check get_current_work. Upstream inputs changed. Use review_result to return '
                                  'the current submission with findings and recheck items. Approval is unavailable.',
-            'replace_result': 'Use get_current_work and update the returned draft against current inputs. '
-                              'Verify the replacement, then use prepare_delivery and submit_with_evidence.',
+            'replace_result': (_execution_environment(sandbox) +
+                               'Use get_current_work and update the returned draft against current inputs. '
+                               'Verify the replacement, then use prepare_delivery and submit_with_evidence.' + browser),
             'revise_task': 'Use check_task_handoff to inspect the change. Propose a revision against the '
                            'current terms. Wait for the required confirmations before updating the task.',
         }[payload['recheck']['action']]}

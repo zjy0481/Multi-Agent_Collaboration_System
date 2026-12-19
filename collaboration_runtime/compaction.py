@@ -179,7 +179,7 @@ def _prune_groups(groups):
 def _compact_index(original, active):
     """Shrink only host-generated archives. User messages can contain arbitrary JSON."""
     for source, group in zip(original, active):
-        if source[0].get("tool_calls") and group[0]["role"] == "user":
+        if group and source[0].get("tool_calls") and group[0]["role"] == "user":
             data = json.loads(group[0]["content"])
             for exchange in data["archived_tool_exchanges"]:
                 exchange.pop("note", None)
@@ -271,7 +271,9 @@ class ContextWindow:
                 if i == latest:
                     # A snapshot or a soft cost target must never displace a
                     # decision that fits alongside the actual user instructions.
-                    if self.meter.estimate([system, *_flatten(active)]) <= available:
+                    pinned = [g for j, g in enumerate(active)
+                              if not self.scheduled or j == latest or groups[j][0]["role"] != "assistant"]
+                    if self.meter.estimate([system, *_flatten(pinned)]) <= available:
                         break
                 elif chars <= target and tokens <= trigger:
                     break
@@ -315,6 +317,26 @@ class ContextWindow:
             tail.append(turn)
         return _flatten(reversed(tail))
 
+    def _recent_active(self, system, groups, pruned, archived, available, target):
+        """Keep host/user inputs in place and fill the remaining space newest first."""
+        latest = next((i for i in reversed(range(len(groups))) if groups[i][0].get("tool_calls")), None)
+        keep = [archived[i] if i == latest or group[0]["role"] != "assistant" else []
+                for i, group in enumerate(groups)]
+        # A provider-requested archive boundary must never be undone on retry.
+        source = archived if self.archive_until else pruned
+        required = [system, *_flatten(keep)]
+        chars = target - size(required)
+        tokens = available - self.meter.estimate(required)
+        for i in reversed(range(len(source))):
+            if keep[i]:
+                continue
+            chars -= size(source[i])
+            tokens -= self.meter.estimate(source[i])
+            if chars < 0 or tokens < 0:
+                break
+            keep[i] = source[i]
+        return keep
+
     def project(self, system, history, current, tools, state, *, trimmed=False, refocus=False):
         """All inputs are already scoped to this actor and delivery."""
         original = [system, *history, *current]
@@ -351,7 +373,9 @@ class ContextWindow:
             except ModelError:
                 pass
             else:
-                if current[0] in result and self.meter.estimate(result) <= available:
+                latest = next((m for m in reversed(current) if m.get("tool_calls")), None)
+                if (current[0] in result and self.meter.estimate(result) <= available
+                        and (not self.scheduled or latest is None or any(m is latest for m in result))):
                     return finish(result, "refocus", fallback=used != target)
 
         older = _prune_groups(prior)
@@ -360,8 +384,13 @@ class ContextWindow:
         if not (trimmed or self.archive_until) and size(pruned) <= target and self.meter.estimate(pruned) <= trigger:
             return finish(pruned, "prune")
 
+        pruned_active = active.copy()
         strategy = self._archive_active(system, groups, active, available, trigger, target)
         required = [system, *_flatten(active)]
+        if self.scheduled and (size(required) > target or self.meter.estimate(required) > available):
+            active = self._recent_active(system, groups, pruned_active, active, available, target)
+            required = [system, *_flatten(active)]
+            strategy = "archive"
         if self.archive_until or self.meter.estimate(required) > available:
             if self.meter.estimate(required) > available:
                 _compact_index(groups, active)
@@ -374,7 +403,8 @@ class ContextWindow:
 
         if trimmed or history or strategy != "history":
             index = {"role": "user", "content": json.dumps(snapshot or state(), ensure_ascii=False)}
-            if self.meter.estimate([*required, index]) <= available:
+            if (not self.scheduled or size(required) + size([index]) <= target) and (
+                    self.meter.estimate([*required, index]) <= available):
                 required.insert(1, index)
         recent = self._recent_history(older, required, trigger, target)
         result = [system, *recent, *required[1:]]

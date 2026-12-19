@@ -80,7 +80,7 @@ class WorkTools:
             return "reviewer"
         return None
 
-    def current_work(self, actor, args):
+    def current_work(self, actor, args, *, return_budget=0):
         service = self.delegation
         team_id = actor.team_id
         service.collaboration.team(team_id, actor)
@@ -89,7 +89,7 @@ class WorkTools:
             if not self._role(actor, task) or (args.goal_id is not None and task["goal_id"] != args.goal_id):
                 raise TeamNotFound("Task not found")
             goal, _ = service._goal(team_id, actor, task["goal_id"])
-            return {"tasks": [self._work_item(actor, task, goal)], "truncated": False}
+            return {"tasks": [self._work_item(actor, task, goal, return_budget=return_budget)], "truncated": False}
 
         if args.goal_id is not None:
             service._goal(team_id, actor, args.goal_id)
@@ -131,7 +131,7 @@ class WorkTools:
             inputs.append(item)
         return inputs
 
-    def _work_item(self, actor, task, goal):
+    def _work_item(self, actor, task, goal, *, return_budget=0):
         terms = task["terms"]
         role = self._role(actor, task)
         latest = self.results._latest(task["id"], task["revision"])
@@ -153,9 +153,14 @@ class WorkTools:
             item["review_packet"] = self.results.review_packet(actor, task, latest)
         if readable_submission and latest["review"] and latest["review"]["decision"] == "returned":
             review = latest["review"]
+            # Keep the ordinary tool's short preview. A pinned decision can
+            # include the full instructions when their combined size fits.
+            expected = review["expected"] or ""
+            checks = review["recheck_items"]
+            fits = len(expected) + sum(map(len, checks)) <= return_budget
             item["return_instructions"] = {
-                "review_id": review["id"], "expected": _excerpt(review["expected"] or ""),
-                "recheck_items": [_excerpt(value) for value in review["recheck_items"]],
+                "review_id": review["id"], "expected": expected if fits else _excerpt(expected),
+                "recheck_items": checks if fits else [_excerpt(value) for value in checks],
                 "unmet_criteria": [f["criterion"] for f in review["findings"] if not f["met"]],
             }
         if goal["status"] != "active":

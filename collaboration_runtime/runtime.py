@@ -28,7 +28,9 @@ from .recovery import READY_TO_SUBMIT, REVIEW_BLOCKED_ERROR, REVIEW_INCOMPLETE_E
 from .review_window import DECISION_TOOLS, NOTE, PROGRESS_TOOL, ReviewWindow
 from .resource_limits import GoalModelLimits
 from .sandbox import SandboxError, container_call
+from .scheduler import _delivery_guidance
 from .teams import TeamNotFound
+from .work_tools import CurrentWorkInput, WorkTools
 from .backpressure import ProviderPressure, decision_budget
 from .telemetry import command_timing, safe_attempt
 from .workspace import WorkspaceNotFound
@@ -928,6 +930,9 @@ class Runtime:
                 # Complete an interrupted batch before yielding at its boundary.
                 start = max(0, step - int(phase == "tools"))
                 step_budget = (start // self.max_steps + 1) * self.max_steps
+                limit, direction = self.recovery.work_window(turn.id, payload)
+                if limit is not None:
+                    step_budget = min(step_budget, limit)
                 latest = self.db.execute("""
                     SELECT type FROM events WHERE turn_id=?
                       AND type IN ('work.nudged','review.reminded','model.completed','turn.input_applied')
@@ -1137,10 +1142,25 @@ class Runtime:
                 if scheduled and goal_id is None:
                     goal_id = self.collaboration.goal_for_message(actor.team_id, message["id"])
                 decision_input = current
-                if review:
-                    # Project the latest receipts without persisting a second copy in history.
-                    view = json.dumps({**payload, "review_state": review.state()}, ensure_ascii=False)
-                    decision_input = [{"role": "user", "content": view}, *current[1:]]
+                if formal and member and (review or delivery_task or payload.get("recheck")):
+                    # Only the model view changes. Renew the environment guidance even
+                    # when restoring a delivery created before a sandbox restart.
+                    view = dict(payload)
+                    if direction:
+                        view["lead_direction"] = direction
+                    guidance = _delivery_guidance(payload, member.id, self.sandbox)
+                    if guidance is not None:
+                        view["platform_guidance"] = guidance
+                    if review:
+                        view["review_state"] = review.state()
+                    elif delivery_task:
+                        query = CurrentWorkInput(task_id=delivery_task["id"], goal_id=delivery_task["goal_id"])
+                        item, = WorkTools(self.collaboration.delegation).current_work(
+                            member, query, return_budget=self.context_chars // 4)["tasks"]
+                        view["current_work"] = {key: item[key] for key in (
+                            "task_id", "revision", "status", "submission_id", "return_instructions",
+                            "guidance", "next_actions") if key in item}
+                    decision_input = [{"role": "user", "content": json.dumps(view, ensure_ascii=False)}, *current[1:]]
                 if overflowed:
                     decision_input = [*decision_input, {"role": "user", "content": (
                         f"The previous decision was discarded without execution because it exceeded the host limit "
@@ -1186,6 +1206,8 @@ class Runtime:
                     self._event(turn.id, "model.completed", step=step, generation=turn.generation,
                                 tool_count=count, refocused=restricted, archived_repeats=repeats)
                     self._advance(turn, step, phase, current)
+                    if not count and formal and limit is not None and step >= limit:
+                        break  # Use the same completion and handoff checks as a final tool batch.
                     if not count and review and review.checkpoint:
                         continue
                     if not count and not self.journal.checkpoint(turn.id)["pending"]:
@@ -1222,7 +1244,7 @@ class Runtime:
                         self._write_finish(turn.id, "needs_reconciliation", error="Prior tool outcome needs verification")
                         return
                     if formal:
-                        self.recovery.checkpoint_window(turn, payload, step, current)
+                        self.recovery.checkpoint_window(turn, payload, step, current, limit)
                         return
                     self._event(turn.id, "model.step_limit", generation=turn.generation, step=step, goal_id=goal_id,
                                 task_id=payload.get("task", {}).get("id"), proposal_id=payload.get("proposal", {}).get("id"),

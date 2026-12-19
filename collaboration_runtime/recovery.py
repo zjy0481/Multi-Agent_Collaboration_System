@@ -7,7 +7,9 @@ import time
 
 from .collaboration import CollaborationForbidden, CollaborationInvalid
 from .decision_scope import decision_step_limit, delivery_scope, is_conversation
+from .focus import parse_plan
 from .handoffs import Handoffs
+from .journal import WORK_TURNS
 from .progress import OWNER_DELIVERIES
 from .recovery_budget import MAX_CONSECUTIVE_FAILURES, MAX_UNFINISHED_STOPS, RecoveryBudgets
 from .teams import TeamNotFound
@@ -23,6 +25,9 @@ REVIEW_BLOCKED_ERROR = "Review needs Lead coordination"
 RETRY_EVENT_TYPES = {STEP_LIMIT_ERROR: "model.step_limit", REVIEW_INCOMPLETE_ERROR: "review.incomplete"}
 READY_TO_SUBMIT = {"assigned", "ready", "returned"}
 LEASE_SECONDS = 45
+OWNER_STEPS = 200
+DIRECTED_STEPS = 40
+REPLAN_STEPS = 20
 
 
 class RetryRejected(Exception):
@@ -488,11 +493,50 @@ class Recovery:
                 AND json_extract(action_key,'$[1]')!='clarification'
         """, (turn_id,)).fetchone())
 
-    def checkpoint_window(self, turn, payload, step, history):
+    def work_window(self, turn_id, payload):
+        """Absolute decision limit and any Lead direction inherited from a prior turn."""
+        if payload.get("work_purpose", payload["delivery"]["purpose"]) == "task.replan":
+            return REPLAN_STEPS, None
+        # Only an authenticated resume_work creates this event. An answer or
+        # process restart inherits both the original step and the direction.
+        row = self.db.execute(f"""
+            SELECT turn_id, json_extract(payload, '$.step') FROM events
+            WHERE turn_id IN ({WORK_TURNS}) AND type='work.directed'
+            ORDER BY seq DESC LIMIT 1
+        """, {"turn": turn_id}).fetchone()
+        origin, directed_step = row or (None, None)
+        direction = None
+        if origin and origin != turn_id:
+            # Bind the direction to the confirmed Lead receipt, including for
+            # pre-upgrade checkpoints. User-supplied JSON is never authoritative.
+            receipt = self.db.execute("""
+                SELECT x.arguments FROM work_handoffs h
+                JOIN work_recovery r ON r.action_key=json_array(h.lead_session,'replan',h.task_id,h.revision,h.notice_id)
+                JOIN execution_receipts x ON x.turn_id=r.turn_id
+                WHERE h.turn_id=? AND h.outcome='resumed' AND x.name='resume_work'
+                  AND x.state='completed' AND json_extract(x.result,'$.ok')=1
+                ORDER BY h.generation DESC LIMIT 1
+            """, (origin,)).fetchone()
+            if receipt:
+                direction = parse_plan(json.loads(json.loads(receipt[0])))
+        if payload.get("review_request"):
+            return None, direction  # ReviewWindow owns the formal review decision.
+        limit = OWNER_STEPS if directed_step is None else max(OWNER_STEPS, directed_step + DIRECTED_STEPS)
+        return limit, direction
+
+    def checkpoint_window(self, turn, payload, step, history, limit):
         """Yield the session between decisions, without spending a retry or replaying tools."""
         work = self.scheduled(turn.id)
         if not self._unfinished(work, payload) and not self.runtime.journal.checkpoint(turn.id)["pending"]:
             self.runtime._write_finish(turn.id, "completed", history=history)
+            return
+        if limit is not None and step >= limit:
+            # The normal step-limit path checks outstanding effects, issues a
+            # bounded Lead handoff, or terminates an exhausted replan.
+            self.runtime._event(turn.id, "model.step_limit", generation=turn.generation, step=step,
+                                limit=limit, task_id=(payload.get("task") or {}).get("id"),
+                                purpose=payload.get("work_purpose", work["purpose"]))
+            self.runtime._write_finish(turn.id, "failed", error=STEP_LIMIT_ERROR)
             return
         self.runtime._event(turn.id, "work.checkpoint", generation=turn.generation, step=step)
         self.continue_checkpoint(turn.id, "checkpoint")
