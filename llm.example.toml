@@ -7,11 +7,14 @@ model = "deepseek-flash"
 model = "deepseek-v4.1-flash"
 
 [runtime]
+# 正式工作每个执行窗口的步数。到达边界后让出执行名额，未交付的工作可从检查点继续。
 max_steps = 20
 # 可选。仅当服务商实际窗口与默认值不同时填写，切换模型时一并核对。
 # context_window_tokens = 131072
 # output_reserve_tokens = 32768
-# 可选。整个正式目标共享的模型决策次数及已报告 token 上限。默认均不限制。
+# 可选。同一目标下所有成员共享，每项默认不限制。达到任一额度后暂停，等操作者决定。
+# 模型用时按已记录的请求时长累加，不计算排队和等待用户的时间。
+# max_goal_model_seconds = 3600
 # max_goal_model_decisions = 200
 # max_goal_reported_tokens = 5000000
 
