@@ -42,7 +42,8 @@ class ProviderPressure:
         code = attempt.get("http_status")
         if code == 429 or (code == 503 and attempt.get("retry_after_seconds")):
             self.resume_at = max(self.resume_at, now + (attempt.get("retry_after_seconds") or 2))
-        elif code in (408, 500, 502, 503, 504) or attempt["outcome"] in ("timeout", "decision_timeout"):
+        elif (code in (408, 500, 502, 503, 504) or attempt["outcome"] in ("timeout", "decision_timeout")
+              or attempt.get("stream_failure") in ("disconnected", "unexpected_eof")):
             previous, self.last_failure = self.last_failure, now
             if now - previous > 30:
                 return

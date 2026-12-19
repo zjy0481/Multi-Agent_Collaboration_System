@@ -19,6 +19,7 @@ import httpx
 from dotenv import dotenv_values
 
 from .backpressure import retry_after
+from .streaming import StreamAttempt, StreamError, StreamOptions
 
 
 PROJECT_ENV = Path(__file__).resolve().parents[1] / ".env"
@@ -144,8 +145,8 @@ def read_llm_config(env_file: Path | None = None) -> dict:
 
 
 def _provider_config(config: dict) -> tuple[str, dict]:
-    if config.keys() - {"provider", "runtime", *PROVIDER_SETTINGS}:
-        raise ModelError("llm.toml supports only provider, [deepseek], [opencode] and [runtime]; put API keys in .env")
+    if config.keys() - {"provider", "runtime", "stream", *PROVIDER_SETTINGS}:
+        raise ModelError("llm.toml supports provider, [deepseek], [opencode], [stream] and [runtime]; put API keys in .env")
     provider = config.get("provider", "hkgai")
     if not isinstance(provider, str) or (provider != "hkgai" and provider not in PROVIDER_SETTINGS):
         raise ModelError("llm.toml provider must be hkgai, deepseek or opencode")
@@ -162,10 +163,22 @@ def _provider_config(config: dict) -> tuple[str, dict]:
     return provider, models
 
 
+def _usage(raw):
+    if not isinstance(raw, dict):
+        return {}
+    values = {k: raw.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
+    for parent, name in (("prompt_tokens_details", "cached_tokens"),
+                         ("completion_tokens_details", "reasoning_tokens")):
+        if isinstance(raw.get(parent), dict):
+            values[name] = raw[parent].get(name)
+    return {key: value for key, value in values.items() if type(value) is int and 0 <= value < 2**63}
+
+
 class ChatCompletionsModel:
     supports_compaction = True
 
-    def __init__(self, base_url: str, model: str, api_key: str, *, mode: str, timeout: float | None = None, decision_timeout: float | None = None):
+    def __init__(self, base_url: str, model: str, api_key: str, *, mode: str, timeout: float | None = None,
+                 decision_timeout: float | None = None, stream: StreamOptions | None = None):
         self._label = PROVIDER_LABELS[mode]
         self._url = _endpoint(base_url)
         if not isinstance(model, str) or not model.strip():
@@ -187,6 +200,9 @@ class ChatCompletionsModel:
         self._decision_timeout = decision_timeout
         self._mode = mode
         self._model = model.strip()
+        self._stream = stream or StreamOptions()
+        self._stream_work = (self._stream.enabled if self._stream.enabled is not None
+                             else mode == "opencode" and self._model == OPENCODE_DEEPSEEK_FLASH_MODEL)
         self.paused_reason: str | None = None
         parts = urlsplit(self._url)
         self.identity = {"mode": mode, "endpoint": urlunsplit((parts.scheme, parts.netloc, "", "", "")), "model": self._model}
@@ -208,16 +224,23 @@ class ChatCompletionsModel:
         profile = context.get("profile")
         summarizing = profile == "compaction"
         profiled = profile in ("coordination", "work", "compaction")
+        streaming = profile == "work" and self._stream_work
         request_timeout = self._request_timeout if self._explicit_timeout or not profiled else (45 if profile == "coordination" else 180)
         decision_timeout = self._decision_timeout if self._explicit_decision_timeout or not profiled else (90 if profile == "coordination" else 240)
         if summarizing:
             request_timeout = min(30, request_timeout)
             decision_timeout = min(30, decision_timeout)
+        if streaming and not self._explicit_decision_timeout:
+            decision_timeout = None
         budget = context.get("decision_budget")
         if budget is not None:
-            decision_timeout = min(decision_timeout, budget)
+            decision_timeout = budget if decision_timeout is None else min(decision_timeout, budget)
             request_timeout = min(request_timeout, decision_timeout)
         payload = {"model": self._model, "messages": messages}
+        if streaming:
+            payload.update(stream=True, stream_options={"include_usage": True})
+            if self._stream.max_output_tokens:
+                payload["max_tokens"] = self._stream.max_output_tokens
         if summarizing:
             payload["max_tokens"] = min(2048, context.get("output_reserve_tokens", 2048))
         if tools:
@@ -233,44 +256,44 @@ class ChatCompletionsModel:
             payload["reasoning_effort"] = "max"
         elif self._mode == "deepseek" or (self._mode == "opencode" and self._model.startswith("deepseek-")):
             payload["thinking"] = {"type": "disabled"}
-        deadline = time.monotonic() + decision_timeout
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + decision_timeout if decision_timeout is not None else None
         for attempt in range(3):
             if self.paused_reason is not None:
                 raise ModelPaused(self.paused_reason)
-            started = time.monotonic()
+            started = clock()
             timestamp = time.time()
+            stream = StreamAttempt(self._stream, started, timestamp, context.get("record_activity"),
+                                   self._request_timeout if self._explicit_timeout else None) if streaming else None
             status = "request_error"
             http_status = None
             provider_wait = None
             usage = {}
             response_received = None
             try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if deadline is not None and deadline <= clock():
                     raise asyncio.TimeoutError
-                request_options = {"timeout": httpx.Timeout(request_timeout)} if profiled or budget is not None else {}
-                response = await asyncio.wait_for(
-                    self._client.post(self._url, json=payload, headers=headers, **request_options), timeout=remaining)
-                response_received = time.monotonic()
+                async with asyncio.timeout_at(deadline):
+                    if stream:
+                        response, data = await stream.request(self._client, self._url, payload, headers, deadline)
+                    else:
+                        options = {"timeout": httpx.Timeout(request_timeout)} if profiled or budget is not None else {}
+                        response = await self._client.post(self._url, json=payload, headers=headers, **options)
+                        data = None
+                response_received = clock()
                 http_status = response.status_code
                 status = "http_error"
                 if 200 <= response.status_code < 300:
+                    status = "request_error"
+                    if not stream:
+                        try:
+                            data = response.json()
+                        except (ValueError, RecursionError):
+                            raise ModelError(f"{self._label} returned an invalid Chat Completions response") from None
+                    message = self._message(data)
+                    usage = _usage(data.get("usage"))
                     status = "success"
-                    try:
-                        raw_usage = response.json().get("usage", {})
-                        if isinstance(raw_usage, dict):
-                            usage = {key: raw_usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-                                     if isinstance(raw_usage.get(key), int) and not isinstance(raw_usage[key], bool) and raw_usage[key] >= 0}
-                            for parent, child, label in (("prompt_tokens_details", "cached_tokens", "cached_tokens"),
-                                                         ("completion_tokens_details", "reasoning_tokens", "reasoning_tokens")):
-                                details = raw_usage.get(parent)
-                                if isinstance(details, dict):
-                                    value = details.get(child)
-                                    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                                        usage[label] = value
-                    except (ValueError, TypeError, AttributeError):
-                        pass
-                    break
+                    return message
                 error = f"{self._label} returned HTTP {response.status_code}"
                 if _context_rejected(response):
                     raise ContextOverflow(f"{self._label} rejected the request as exceeding its context window")
@@ -286,15 +309,28 @@ class ChatCompletionsModel:
             except asyncio.CancelledError:
                 status = "cancelled"
                 raise
+            except StreamError:
+                status = "stream_error"
+                stream.metrics.setdefault("stream_failure", "invalid_response")
+                raise ModelUnavailable(f"{self._label} stream was interrupted or incomplete") from None
             except asyncio.TimeoutError:
                 status = "decision_timeout"
                 error = f"{self._label} model decision timed out"
                 retryable = True
             except httpx.TimeoutException as exc:
                 status = "timeout"
+                if stream:
+                    stream.metrics["timeout_phase"] = (
+                        "connect" if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout)) else
+                        "write" if isinstance(exc, httpx.WriteTimeout) else
+                        "first_output" if stream.last is None else "idle")
                 error = f"{self._label} request timed out"
                 retryable = not (profiled and isinstance(exc, httpx.ReadTimeout))
             except httpx.RequestError:
+                if stream and stream.http_status is not None:
+                    status = "stream_error"
+                    stream.metrics["stream_failure"] = "disconnected"
+                    raise ModelUnavailable(f"{self._label} stream was interrupted or incomplete") from None
                 error = f"{self._label} request failed"
                 retryable = True
             except (ValueError, TypeError):
@@ -302,13 +338,18 @@ class ChatCompletionsModel:
             finally:
                 record = {
                     "goal_id": context.get("goal_id"), "turn_id": context.get("turn_id"),
-                    "attempt": attempt + 1, "duration_ms": round((time.monotonic() - started) * 1000, 2),
-                    "status": status, "http_status": http_status, "usage": usage,
-                    "decision_timeout_ms": round(decision_timeout * 1000, 2),
-                    "decision_remaining_ms": round(max(0, deadline - time.monotonic()) * 1000, 2),
+                    "attempt": attempt + 1, "duration_ms": round((clock() - started) * 1000, 2),
+                    "status": status, "http_status": stream.http_status if stream else http_status, "usage": usage,
                     "timestamp": timestamp,
                 }
-                recorded_at = time.monotonic()
+                recorded_at = clock()
+                if deadline is not None:
+                    record["decision_timeout_ms"] = round(decision_timeout * 1000, 2)
+                    record["decision_remaining_ms"] = round(max(0, deadline - recorded_at) * 1000, 2)
+                if stream:
+                    if not usage:
+                        record["usage"] = usage = _usage(stream.usage)
+                    record.update(stream.metrics)
                 record["request_wait_ms"] = round(((response_received or recorded_at) - started) * 1000, 2)
                 if response_received is not None:
                     record["response_handling_ms"] = round((recorded_at - response_received) * 1000, 2)
@@ -324,7 +365,7 @@ class ChatCompletionsModel:
             if summarizing or not retryable or attempt == 2 or status == "decision_timeout":
                 raise (ModelUnavailable(error) if retryable or status == "timeout" else ModelError(error)) from None
             delay = max(0.5 * (2 ** attempt), provider_wait or 0)
-            if deadline - time.monotonic() <= delay:
+            if deadline is not None and deadline - clock() <= delay:
                 logger.info("Course model decision budget exhausted before retry", extra={
                     "goal_id": model_request_context.get().get("goal_id"),
                     "turn_id": model_request_context.get().get("turn_id"),
@@ -333,8 +374,9 @@ class ChatCompletionsModel:
                 raise ModelUnavailable(f"{self._label} model decision timed out") from None
             logger.warning("Course model request retry %s after %s; waiting %.1f seconds", attempt + 1, error, delay)
             await asyncio.sleep(delay)
+
+    def _message(self, data):
         try:
-            data = response.json()
             message = data["choices"][0]["message"]
             if not isinstance(message, dict) or message.get("role") != "assistant":
                 raise ValueError
@@ -366,8 +408,10 @@ class ChatCompletionsModel:
 
 
 class CourseModel(ChatCompletionsModel):
-    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float | None = None, decision_timeout: float | None = None):
-        super().__init__(base_url, model, api_key, mode="course", timeout=timeout, decision_timeout=decision_timeout)
+    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float | None = None,
+                 decision_timeout: float | None = None, stream: StreamOptions | None = None):
+        super().__init__(base_url, model, api_key, mode="course", timeout=timeout,
+                         decision_timeout=decision_timeout, stream=stream)
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> CourseModel:
@@ -376,8 +420,10 @@ class CourseModel(ChatCompletionsModel):
 
 
 class OpenCodeModel(ChatCompletionsModel):
-    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float | None = None, decision_timeout: float | None = None):
-        super().__init__(base_url, model, api_key, mode="opencode", timeout=timeout, decision_timeout=decision_timeout)
+    def __init__(self, base_url: str, model: str, api_key: str, *, timeout: float | None = None,
+                 decision_timeout: float | None = None, stream: StreamOptions | None = None):
+        super().__init__(base_url, model, api_key, mode="opencode", timeout=timeout,
+                         decision_timeout=decision_timeout, stream=stream)
         self._standalone_session = uuid4().hex
 
     async def complete(self, messages: list[dict], tools: list[dict]) -> dict:
@@ -427,8 +473,13 @@ def load_model(env_file: Path | None = None, *, config: dict | None = None) -> C
         return MockModel()
     if mode != "course":
         raise ModelError("COLLABORATION_MODEL_MODE must be course or mock")
-    provider, models = _provider_config(read_llm_config(env_file) if config is None else config)
+    config = read_llm_config(env_file) if config is None else config
+    provider, models = _provider_config(config)
     timeout = _timeout_options(values)
+    try:
+        timeout["stream"] = StreamOptions.parse(config.get("stream", {}))
+    except ValueError as exc:
+        raise ModelError(str(exc)) from None
     if provider == "hkgai":
         return CourseModel(*_required_settings(COURSE_SETTINGS, values), **timeout)
     base_url, default_model, key_name = PROVIDER_SETTINGS[provider]

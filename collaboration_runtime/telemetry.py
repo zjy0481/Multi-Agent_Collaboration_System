@@ -21,18 +21,37 @@ def request_profile(payload):
     return None
 
 
+STREAM_TIMINGS = ("headers_ms", "first_output_ms", "first_reasoning_ms", "first_answer_ms", "first_tool_ms",
+                  "max_silence_ms", "last_output_ms", "done_ms")
+
+
 def safe_attempt(record):
     """Never log prompts, response bodies, headers or arbitrary provider fields."""
-    allowed = {"http_error", "success", "cancelled", "timeout", "decision_timeout", "request_error"}
+    allowed = {"http_error", "success", "cancelled", "timeout", "decision_timeout", "request_error", "stream_error"}
     usage = record["usage"] if isinstance(record.get("usage"), dict) else {}
     result = {"usage": {key: usage[key] for key in (
         "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens"
     ) if type(usage.get(key)) is int and 0 <= usage[key] < 2**63}}
     result["outcome"] = record["status"] if isinstance(record.get("status"), str) and record["status"] in allowed else "unknown"
-    for key in ("attempt", "duration_ms", "decision_timeout_ms", "decision_remaining_ms", "http_status", "retry_after_seconds", "request_wait_ms", "response_handling_ms"):
+    for key in ("attempt", "duration_ms", "decision_timeout_ms", "decision_remaining_ms", "http_status",
+                "retry_after_seconds", "request_wait_ms", "response_handling_ms"):
         value = record.get(key)
         if type(value) in (int, float) and 0 <= value < 2**63 and math.isfinite(value):
             result[key] = value
+    result.update(safe_stream_metrics(record))
+    return result
+
+
+def safe_stream_metrics(record):
+    result = {key: record[key] for key in STREAM_TIMINGS
+              if type(record.get(key)) in (int, float) and 0 <= record[key] < 2**63}
+    for key in ("streamed", "repetitive"):
+        if type(record.get(key)) is bool:
+            result[key] = record[key]
+    if record.get("timeout_phase") in ("connect", "write", "first_output", "idle"):
+        result["timeout_phase"] = record["timeout_phase"]
+    if record.get("stream_failure") in ("length", "unexpected_eof", "invalid_response", "disconnected"):
+        result["stream_failure"] = record["stream_failure"]
     return result
 
 
