@@ -9,7 +9,9 @@ from .collaboration import CollaborationForbidden, CollaborationInvalid
 from .decision_scope import decision_step_limit, delivery_scope
 from .handoffs import Handoffs
 from .progress import OWNER_DELIVERIES, stage
+from .recovery_budget import RecoveryBudgets
 from .teams import TeamNotFound
+from .telemetry import request_profile
 from .waits import repair_waits
 from .workflow import iso
 from .work_scan import repair_task_deliveries
@@ -24,9 +26,10 @@ LEASE_SECONDS = 45
 
 
 class RetryRejected(Exception):
-    def __init__(self, detail, status=409):
+    def __init__(self, detail, status=409, *, budget_exhausted=False):
         super().__init__(detail)
         self.status = status
+        self.budget_exhausted = budget_exhausted
 
 
 class Recovery:
@@ -63,6 +66,7 @@ class Recovery:
             CREATE INDEX IF NOT EXISTS recovery_due ON work_recovery(state, next_at);
             CREATE INDEX IF NOT EXISTS recovery_source ON work_recovery(source_id, updated_at);
         """)
+        self.budgets = RecoveryBudgets(self)
         self.handoffs = Handoffs(self)
 
     @property
@@ -471,6 +475,7 @@ class Recovery:
                 attempts=MAX(work_recovery.attempts,excluded.attempts), generation=excluded.generation,
                 lease_until=excluded.lease_until, updated_at=excluded.updated_at""",
             (turn_id, source, work['role'], generation, attempts, now, key, now + LEASE_SECONDS))
+        self.budgets.on_claim(key)
         if work["purpose"] == "task.replan":
             # Once claimed, the coordinator has a separate bounded execution budget.
             self.db.execute("""UPDATE work_recovery SET next_at=NULL WHERE reason='handoff'
@@ -545,6 +550,9 @@ class Recovery:
                 ('clarification.resume','clarification.correction','message.correction')""", (turn_id,)).fetchone():
             self.next_sweep = 0
         prior = self.db.execute("SELECT * FROM work_recovery WHERE turn_id=?", (turn_id,)).fetchone()
+        budget_row = None
+        if prior and prior['action_key']:
+            budget_row = self.budgets.observe(turn_id, prior['action_key'])
         if prior and prior['state'] == 'waiting_environment':
             self.runtime.environment.end(turn_id, 'superseded')
         if not prior and status != 'failed':
@@ -605,8 +613,17 @@ class Recovery:
             except RetryRejected:
                 kind = 'context_overflow' if self.context_blocked(turn_id) else None
         attempts = prior['attempts'] if prior else 0
+        action_key = prior['action_key'] if prior else None
+        budgeted = bool(
+            action_key and kind == 'model.failed' and request_profile(payload) == 'work'
+        )
+        exhausted = (
+            not self.budgets.can_schedule(action_key)
+            if budgeted
+            else attempts >= 2
+        )
         reasons = {'model.failed': 'transient', 'review.incomplete': 'incomplete', 'work.unfinished': 'unfinished'}
-        if attempts >= 2 or kind not in reasons or (replan and kind == 'work.unfinished'):
+        if exhausted or kind not in reasons or (replan and kind == 'work.unfinished'):
             if replan:
                 self.handoffs.fail(turn_id, self.handoffs.origin(payload))
             elif (kind in (*reasons, 'model.step_limit', 'context_overflow')
@@ -622,7 +639,8 @@ class Recovery:
             else:
                 self._set(turn_id, 'blocked', 'blocked')
             return
-        delay = (2 ** (1 + attempts)) * random.uniform(0.9, 1.1)
+        streak = budget_row['failure_count'] if budgeted and budget_row else attempts + 1
+        delay = (2 ** max(1, streak)) * random.uniform(0.9, 1.1)
         delay = max(delay, self.runtime.pressure.wait_seconds())
         if payload.get('goal_close_confirmation') and not self.current(work, payload):
             self._set(turn_id, 'waiting_human', 'waiting_human', next_at=time.time() + delay)
@@ -687,9 +705,16 @@ class Recovery:
         plan = self.db.execute("SELECT * FROM work_recovery WHERE turn_id=?", (turn_id,)).fetchone()
         if plan and plan["state"] == "blocked" and plan["reason"] in ("handoff", "revision"):
             raise RetryRejected("The Lead is already coordinating this work")
-        if automatic and (not plan or plan['state'] != 'retrying' or plan['attempts'] >= 2
+        budgeted = bool(
+            plan and plan['action_key'] and kind == 'model.failed'
+            and request_profile(payload) == 'work'
+        )
+        old_attempt_limit = not budgeted and plan is not None and plan['attempts'] >= 2
+        if automatic and (not plan or plan['state'] != 'retrying' or old_attempt_limit
                           or plan['generation'] != checkpoint['generation'] or plan['next_at'] > time.time()):
             raise RetryRejected("Recovery is no longer scheduled")
+        if budgeted and not self.budgets.reserve_recovery(plan['action_key'], turn_id):
+            raise RetryRejected("Recovery budget exhausted", budget_exhausted=True)
         self.db.execute("UPDATE turns SET status='recoverable', error=NULL WHERE id=?", (turn_id,))
         self.db.execute("""UPDATE message_deliveries SET status='running'
                            WHERE event_id=? AND session_id=? AND purpose=?""",
@@ -816,7 +841,10 @@ class Recovery:
                 continue
             try:
                 self.request(role, turn_id, automatic=True)
-            except RetryRejected:
-                self._refresh_plan(plan, rejected=True)
+            except RetryRejected as exc:
+                if exc.budget_exhausted:
+                    self.finished(turn_id, 'failed')
+                else:
+                    self._refresh_plan(plan, rejected=True)
             else:
                 break

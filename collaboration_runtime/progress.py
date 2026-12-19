@@ -7,6 +7,7 @@ import json
 import re
 
 from .journal import WORK_TURNS
+from .recovery_budget import PROGRESS_EVIDENCE_KINDS
 
 OWNER_DELIVERIES = ("task.assigned", "task.updated", "task.ready", "task.returned")
 
@@ -122,6 +123,8 @@ class Progress:
                     AND kind=:kind AND fingerprint=:fingerprint)""",
             {"turn": turn_id, "step": step, "kind": kind, "fingerprint": _digest(value), "now": now})
         if row.rowcount and kind != "edit":
+            if kind in PROGRESS_EVIDENCE_KINDS:
+                self.runtime.recovery.budgets.note_evidence(turn_id, kind)
             self.runtime._event(turn_id, "work.progress", step=step, kind=kind, occurred_at=now)
 
     def last(self, turn_id):

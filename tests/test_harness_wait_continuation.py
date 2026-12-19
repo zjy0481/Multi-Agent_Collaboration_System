@@ -206,11 +206,18 @@ def test_automatic_failure_budget_is_shared_across_answers(tmp_path):
         for _ in range(5):
             due(client, queue, sweep=True)
             run_until_idle(client, queue)
-        assert model.attempts == 4
-        state = client.portal.call(lambda: queue.db.execute(
-            "SELECT state, attempts FROM work_recovery WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
-            (owner["session_id"],)).fetchone())
-        assert tuple(state) == ("blocked", 2)
+        # Asking a question is a completed model decision. It breaks the failure streak,
+        # but neither asking nor answering earns evidence or refunds the first recovery.
+        assert model.attempts == 5
+        history = client.portal.call(lambda: queue.db.execute("""
+            SELECT state, attempts, action_key, failure_count, recovery_count
+            FROM work_recovery r JOIN work_recovery_budget USING(action_key)
+            WHERE r.session_id=? ORDER BY r.rowid
+        """, (owner["session_id"],)).fetchall())
+        first, resumed = history
+        assert first["action_key"] == resumed["action_key"] and first["attempts"] == 1
+        assert (resumed["state"], resumed["attempts"]) == ("blocked", 3)
+        assert (resumed["failure_count"], resumed["recovery_count"]) == (3, 3)
 
 
 def test_answered_question_replay_does_not_pause_the_followup(tmp_path):
