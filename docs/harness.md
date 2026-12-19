@@ -90,6 +90,8 @@ Lead 可调用 `resume_work`，必填项只有 `next_step`。已完成内容、�
 
 [压缩流程](../collaboration_runtime/compaction.py)借鉴 DeepSeek 官方 [compaction-basic](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/compaction/compaction-basic/README.md) 和 [tool-result-pruner](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/compaction/compaction-tool-result-pruner/README.md) 的策略，在本项目用 Python 实现，无需安装额外客户端。模型规格和推理字段规则见 [DeepSeek 模型说明](https://api-docs.deepseek.com/quick_start/pricing/) 和 [思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。
 
+[No.6 循环调查](validation/test1-part1-no6-loop-investigation-2026-12-19.md)分析了长回合中复查要求为何会消失，以及调度器为何会让反复读文件的成员一直运行。[长任务设计对照](validation/harness-long-task-design-comparison-2026-12-19.md)比较七种 Harness 的做法，并列出后续建议和离线实验。下文描述当前已实现的行为。
+
 1. 日常消息以 96,000 字符为成本目标，允许当前指令和最新决策超过该目标。接近模型窗口的 80% 或可用输入上限时也会整理上下文，取两者较小值。先合并重复读取，再裁剪过长的日志和文件正文。保留工具调用与回执的配对、重要验证结果和最近的完整交互。
 2. 当前回合按整组归档已完成的旧操作，保留调用编号、消息去向、文件路径、产物版本、问题和审批编号、失败原因及验证结果。格式错误的参数只有在工具已明确拒绝时才能归档。当前任务和用户补充保留原文。必要时可省去审核辅助包，保留审核对象和固定版本。完整记录留在 SQLite，授权和验收仍由平台核对。
 3. 从旧回合末尾开始，按整轮保留近期历史。移出的历史适合摘要时，每个执行代次最多向当前模型额外请求一次，关闭工具，限制 30 秒和最多 2,048 个输出 token。摘要只作参考。过长、夹带工具调用或请求失败时，继续使用结构化状态。供应商暂停和任务取消仍然生效。
