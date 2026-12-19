@@ -20,6 +20,27 @@ from .local_auth import OPERATOR_ID
 
 logger = logging.getLogger(__name__)
 _RESELECT = object()
+_RESPONSE_PURPOSES = frozenset({
+    'clarification.resume', 'clarification.correction', 'message.correction', 'git.result',
+    'task.replan', 'goal.terminal', 'goal.close_ready', 'task.approved',
+})
+_USER_RESPONSE_KINDS = frozenset({'chat', 'nudge'})
+
+
+def _is_response_delivery(purpose, sender_id=None, kind=None):
+    return purpose in _RESPONSE_PURPOSES or (
+        purpose == 'message' and sender_id == OPERATOR_ID and kind in _USER_RESPONSE_KINDS
+    )
+
+
+def _execution_environment(sandbox):
+    if not isinstance(sandbox, DockerSandbox):
+        return ''
+    image = ('The supplied Dockerfile for the default image uses Python 3.12 slim. '
+             if sandbox.image == 'collaboration-sandbox:local' else
+             'The configured Docker image may have different tools. ')
+    return (image + 'Docker execution has network disabled. Use /workspace for lasting files. '
+            'Check additional tools only when needed and do not repeat successful environment probes. ')
 
 
 def _delivery_guidance(payload, actor_id=None, sandbox=None):
@@ -63,8 +84,10 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                            'current terms. Wait for the required confirmations before updating the task.',
         }[payload['recheck']['action']]}
     if purpose == 'task.replan':
-        return {'replan': ('Check blocker and get_goal. If can_resume, call resume_work with one concrete '
-                           'smaller action for the original member, retaining all criteria. Otherwise propose '
+        return {'replan': ('Check blocker and get_goal. If can_resume, call resume_work. Identify completed work '
+                           'from evidence, a next_step on one file, test or criterion, its expected_result, '
+                           'verification, and deferred work. Preserve all criteria. If requires_narrower_step, '
+                           'choose a different smaller operation. Correct rejected plans in this turn or propose '
                            'a revision of this exact task, with normal confirmations. Do not finish with a '
                            'progress message, authorize on behalf of others or ask for a technical retry.')}
     if payload.get('acceptance_needed'):
@@ -90,14 +113,7 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                          'Call review_result with one evidenced finding per criterion before optional work.' + browser),
         }}
     if purpose == 'message' and payload.get('message', {}).get('kind') == 'assignment':
-        environment = ''
-        if isinstance(sandbox, DockerSandbox):
-            if sandbox.image == 'collaboration-sandbox:local':
-                environment = ('The supplied Dockerfile for the default image uses Python 3.12 slim; '
-                               'Docker execution has network disabled. Verify needed tools in the actual image. ')
-            else:
-                environment = ('The configured Docker image may have different tools; verify their availability. '
-                               'Docker execution has network disabled. ')
+        environment = _execution_environment(sandbox)
         return {'assignment': ('Register the goal and map the original request, required deliverables and source '
                                'restrictions into task terms. If a time budget or stage target is supplied in the '
                                'request or assignment_guidance, carry it into relevant task terms as a soft target, '
@@ -117,7 +133,10 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
     if purpose in ('task.assigned', 'task.ready', 'task.updated', 'task.returned'):
         task = payload.get('task', {})
         if actor_id is not None and task.get('terms', {}).get('owner_id') == actor_id:
-            return {'delivery': ('Use get_current_work for the active revision, authorized inputs and next action. '
+            return {'delivery': (_execution_environment(sandbox) +
+                                 'Use get_current_work for the active revision, authorized inputs and next action. '
+                                 'For code, start with one verifiable change and a focused test. '
+                                 'Reuse existing receipts and extend the result incrementally. '
                                  'For verification=tests run nonempty assertions against the exact approved '
                                  'dependencies and use submit_with_evidence with receipts and evidence_versions. '
                                  'Use apply_patch for small edits. Choose a representative acceptance check for the '
@@ -189,11 +208,51 @@ class DeliveryScheduler:
             pass
         return claim
 
+    @staticmethod
+    def _admitted(*, response, capacity, active_total, active_responses):
+        if capacity <= 0 or active_total >= capacity:
+            return False
+        if capacity == 1:
+            return True
+        if response:
+            return active_responses < capacity - 1
+        return active_total - active_responses < capacity - 1
+
+    def _active_workload(self):
+        active_ids = tuple(turn.id for turn in self.runtime.active.values())
+        if not active_ids:
+            return 0, 0
+        placeholders = ','.join('?' for _ in active_ids)
+        rows = self.db.execute(f'''
+            SELECT s.turn_id, d.purpose, m.sender_id, m.kind
+            FROM scheduled_turns s
+            JOIN message_deliveries d USING(event_id, session_id, purpose)
+            JOIN team_messages m ON m.id = d.message_id
+            WHERE s.turn_id IN ({placeholders})
+        ''', active_ids).fetchall()
+        responses = {
+            row['turn_id'] for row in rows
+            if _is_response_delivery(row['purpose'], row['sender_id'], row['kind'])
+        }
+        return len(active_ids), len(responses)
+
+    def _can_claim(self, *, response):
+        capacity = self.runtime.pressure.capacity(self.max_parallel)
+        active_total, active_responses = self._active_workload()
+        return self._admitted(
+            response=response,
+            capacity=capacity,
+            active_total=active_total,
+            active_responses=active_responses,
+        )
+
     def _select_one(self):
         self.runtime.recovery.check_exhaustion()
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             self.runtime.recovery.pump()
+            capacity = self.runtime.pressure.capacity(self.max_parallel)
+            active_total, active_responses = self._active_workload()
             candidates = self.db.execute('''
                 WITH waiting AS (
                     SELECT t.role, json_extract(e.payload, '$.queued_through') AS queued_through,
@@ -205,7 +264,7 @@ class DeliveryScheduler:
                     WHERE t.status = 'yielded' AND e.type = 'turn.delivery_yielded'
                 )
                 SELECT d.event_id, d.message_id, d.session_id, d.purpose, d.status,
-                       m.team_id, s.turn_id
+                       m.team_id, m.sender_id, m.kind, s.turn_id
                 FROM message_deliveries d
                 JOIN team_messages m ON m.id = d.message_id
                 LEFT JOIN scheduled_turns s ON s.event_id = d.event_id
@@ -241,6 +300,16 @@ class DeliveryScheduler:
                 delivery = dict(row)
                 session = delivery['session_id']
                 if session in self.runtime.active:
+                    continue
+                response = _is_response_delivery(
+                    delivery['purpose'], delivery['sender_id'], delivery['kind'],
+                )
+                if not self._admitted(
+                    response=response,
+                    capacity=capacity,
+                    active_total=active_total,
+                    active_responses=active_responses,
+                ):
                     continue
                 fork_message_id = None
                 principal = None
@@ -330,6 +399,8 @@ class DeliveryScheduler:
             return None
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if not self._can_claim(response=False):
+                return None
             rows = self.db.execute("""
                 SELECT j.*, t.status AS turn_status FROM assistant_jobs j LEFT JOIN turns t ON t.id = j.turn_id
                 WHERE (j.status = 'pending' OR (j.status = 'running' AND t.status = 'recoverable'))

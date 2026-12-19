@@ -263,3 +263,23 @@ def test_harness_paths_reflect_the_real_delivery_and_browser_availability(tmp_pa
         "submission": {"id": "s", "task_id": "t", "task_revision": 1}}}
     advice = _delivery_guidance(review, "reviewer", browser)["review"]["guidance"]
     assert "browser=true" in advice and "run_validation" in advice and "review_result" in advice
+
+
+def test_owner_gets_scoped_environment_and_first_change_guidance(tmp_path):
+    payload = {"delivery": {"purpose": "task.assigned"}, "task": {"terms": {"owner_id": "builder"}}}
+    default = _delivery_guidance(payload, "builder", DockerSandbox(tmp_path))["delivery"]
+    assert "Python 3.12 slim" in default and "/workspace" in default
+    assert "network disabled" in default and "one verifiable change" in default
+    assert "do not repeat" in default and "test" in default
+    custom = _delivery_guidance(payload, "builder", DockerSandbox(tmp_path, image="different"))["delivery"]
+    assert "Python 3.12 slim" not in custom and "configured Docker image" in custom
+    assert "Docker image" not in _delivery_guidance(payload, "builder")["delivery"]
+    assert _delivery_guidance(payload, "observer", DockerSandbox(tmp_path)) is None
+
+
+def test_lead_receives_replanning_constraints():
+    payload = {"delivery": {"purpose": "task.replan"}, "blocker": {"requires_narrower_step": True}}
+    guidance = _delivery_guidance(payload)["replan"]
+    for field in ("completed", "next_step", "expected_result", "verification", "deferred"):
+        assert field in guidance
+    assert "one file" in guidance and "revision" in guidance
