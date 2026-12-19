@@ -11,7 +11,7 @@ from collaboration_runtime.model import ModelUnavailable
 from collaboration_runtime.scheduler import DeliveryScheduler
 from test_clarifications import ask
 from test_collaboration import OPERATOR, auth, bootstrap, send, setup_team
-from test_delegation import context, create, key, ok, terms
+from test_delegation import action, context, create, key, ok, terms
 from test_scheduler import Sandbox, current_delivery, tool
 from test_task_results import register
 
@@ -391,8 +391,14 @@ def test_response_deliveries_run_in_parallel_and_leave_a_normal_slot(tmp_path):
                 "WHERE message_id = ? AND session_id = ? AND purpose = 'message' AND status = 'pending'",
                 (extra["message_id"], lead["session_id"]),
             )
-            register(client, base, lead["member_id"], tokens, goal,
-                     terms(lead["member_id"], others[0]["member_id"]))
+            # Confirm as proposer last. Otherwise the scheduler can pick up a
+            # proposal notification and HeldModel will keep the fourth slot busy.
+            proposer, reviewer = lead["member_id"], others[0]["member_id"]
+            proposal = create(client, base, tokens[proposer], goal,
+                              terms(proposer, reviewer))["proposal_id"]
+            for member in (reviewer, proposer):
+                ok(action(client, proposal, tokens[member], "confirm"))
+            ok(action(client, proposal, tokens[proposer], "assign"))
             wait_for(
                 lambda: model.matching(purpose="task.assigned", session=lead["session_id"]),
                 timeout=2.5, message="normal work in the reserved slot", worker=worker,
