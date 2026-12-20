@@ -15,6 +15,20 @@ $env:COLLABORATION_BROWSER_IMAGE = 'collaboration-browser:harness-test'
 - 浏览器档单独允许 96 个进程和线程。普通执行与常规验收仍为 64。浏览器运行时的临时文件放在 `/scratch`，需要生成文件的测试可以在该目录复制工作副本。`/tmp` 不可执行。测试服务仅监听容器内的 `127.0.0.1`，使用动态端口。
 - Chromium 使用 `--no-sandbox --single-process --no-zygote`，安全边界依赖 Docker 隔离。镜像构建时未锁定 Debian 系统包的具体版本，换机器或重建后应先运行下方自测。
 
+## 保存验收截图
+
+在 `run_validation` 中声明 `"exports": ["qa/flow.png"]`，并在 Playwright 脚本里创建目录、保存图片。
+
+```python
+from pathlib import Path
+
+target = Path("/scratch/qa/flow.png")
+target.parent.mkdir(parents=True, exist_ok=True)
+page.screenshot(path=str(target))
+```
+
+检查 `passed` 和 `exports_complete`。文件保存成功后，用 `publish_artifact` 发布私有工作区的 `qa/flow.png`。图片无需写入标准输出。路径限制、重试和读者授权见 [Harness 验收说明](../../docs/harness.md)。
+
 ## 本地自测
 
 从仓库根目录在独立的 PowerShell 会话执行。

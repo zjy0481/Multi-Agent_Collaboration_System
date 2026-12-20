@@ -35,6 +35,28 @@ def test_browser_smoke_in_isolated_sandbox(tmp_path):
 
 
 
+@pytest.mark.parametrize("cleaned", [True, False])
+def test_invalid_export_transport_or_unclean_volume_never_writes_workspace(tmp_path, monkeypatch, cleaned):
+    sandbox = DockerSandbox(tmp_path, browser_image=IMAGE)
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    transfer = {"data": png, "path": "../outside.png"} if cleaned else {"data": png}
+    phases = iter([
+        {"execution_status": "not_requested", "inputs_verified": True, "inputs_unchanged": True},
+        {"execution_status": "exited", "process_started": True, "timed_out": False, "exit_code": 0,
+         "inputs_verified": True, "inputs_unchanged": True, "stdout": "", "stderr": "", "_export_data": [transfer]},
+    ])
+    monkeypatch.setattr(sandbox, "_validation_image_id", lambda image: "sha256:" + "e" * 64)
+    monkeypatch.setattr(sandbox, "_execute", lambda *args, **kwargs: next(phases))
+    monkeypatch.setattr(sandbox, "_validation_phase_result", lambda result: result)
+    monkeypatch.setattr(sandbox, "_remove_validation_volume", lambda volume: cleaned)
+    monkeypatch.setattr(sandbox, "write_bytes", lambda *args, **kwargs: pytest.fail("unexpected write"))
+    result = sandbox.run_validation("tester", inputs={}, manifest=[], command="true", browser=True,
+                                    mode="probe", assertion_ids=[], expected_exit_codes=[0], exports=["capture.png"])
+    assert result["passed"] is cleaned and not result["exports_complete"]
+    assert result["exports"] == [{"path": "capture.png", "status": "invalid_transfer" if cleaned else "unavailable"}]
+    assert png not in str(result) and "outside.png" not in str(result)
+
+
 def test_browser_profile_requires_opt_in_and_preserves_normal_sandbox(tmp_path):
     default = DockerSandbox(tmp_path / "default")
     with pytest.raises(SandboxError, match="browser image"):

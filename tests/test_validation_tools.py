@@ -1,5 +1,6 @@
 """Validation evidence, version authorization and clean package execution."""
 import asyncio
+import base64
 import hashlib
 import io
 import json
@@ -65,6 +66,84 @@ def unwrap(response):
     return response["result"]
 
 
+def test_missing_mount_guidance_survives_successful_last_command_without_auto_grants(service):
+    _, _, _, publish, call = service
+    version = publish("src.txt", b"available only on request")["version_id"]
+    command = f"cat /inputs/{version}/artifact; echo done"
+    missing = unwrap(call("run_command", command=command))
+    assert missing["exit_code"] == 0 and missing["stdout"].strip() == "done"
+    assert "artifact_version_ids" in missing["next_action"] and "get_current_work" in missing["next_action"]
+    mounted = unwrap(call("run_command", command=command, artifact_version_ids=[version]))
+    assert "next_action" not in mounted and "available only on request" in mounted["stdout"]
+    unrelated = unwrap(call("run_command", command="ls /inputs; cat other.txt; true"))
+    assert "next_action" not in unrelated
+
+
+def test_validation_exports_have_a_separate_four_mib_total_limit(service):
+    _, sandbox, ids, _, call = service
+    command = """python3 - <<'PY'
+import struct, zlib
+from pathlib import Path
+def chunk(name, data):
+    return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
+png = bytes.fromhex('89504e470d0a1a0a') + chunk(b'IHDR', struct.pack('>2I5B', 1, 1, 8, 2, 0, 0, 0))
+end = chunk(b'IDAT', zlib.compress(bytes(4))) + chunk(b'IEND', b'')
+png += chunk(b'tEXt', b'caption\\0' + b'a' * (1048576 - len(png) - len(end) - 20)) + end
+for i in range(5):
+    Path(f'/scratch/{i}.png').write_bytes(png)
+PY"""
+    paths = [f"{i}.png" for i in range(5)]
+    result = unwrap(call("run_validation", inputs=[], exports=paths, mode="probe", command=command))
+    assert result["passed"] and not result["exports_complete"] and len(json.dumps(result)) < 4096
+    assert [item["status"] for item in result["exports"]] == ["saved"] * 4 + ["total_limit"]
+    assert len(sandbox.read_bytes("ws-" + ids["reader"], "3.png")) == 1048576
+    assert unwrap(call("run_command", command="test ! -e 4.png"))["exit_code"] == 0
+
+
+def test_validation_exports_private_png_without_overwriting_or_logging_bytes(service):
+    _, sandbox, ids, _, call = service
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    content = base64.b64decode(png)
+    path = "qa/screens/one.png"
+    workspace = "ws-" + ids["reader"]
+    sandbox.write_bytes(workspace, "different.png", b"keep me", mode="create")
+    command = (f"mkdir -p /scratch/qa/screens; echo '{png}' | base64 -d > /scratch/{path}; "
+               f"cp /scratch/{path} /scratch/different.png; cp /scratch/{path} /scratch/private.png; "
+               + emit(("page", True)))
+    request = dict(inputs=[], command=command, assertion_ids=["page"], exports=[path, "different.png", "missing.png"])
+    result = unwrap(call("run_validation", **request))
+    assert result["passed"] and result["assertions"]["passed"] == 1
+    assert not result["exports_complete"] and png not in json.dumps(result)
+    assert result["exports"] == [
+        {"path": path, "status": "saved", "size": len(content), "sha256": hashlib.sha256(content).hexdigest()},
+        {"path": "different.png", "status": "conflict"},
+        {"path": "missing.png", "status": "missing"},
+    ]
+    assert sandbox.read_bytes(workspace, path) == content
+    assert sandbox.read_bytes(workspace, "different.png") == b"keep me"
+    assert unwrap(call("run_command", command="test ! -e private.png"))["exit_code"] == 0
+    assert unwrap(call("run_command", actor="outsider", command=f"test ! -e {path}"))["exit_code"] == 0
+    retry = unwrap(call("run_validation", **{**request, "exports": [path]}))
+    assert retry["exports_complete"] and retry["exports"] == [{**result["exports"][0], "status": "reused"}]
+    diagnostic = unwrap(call("run_validation", inputs=[], assertion_ids=["page"], exports=["failure.png"],
+        command=f"echo '{png}' | base64 -d > /scratch/failure.png; " + emit(("page", False))))
+    assert not diagnostic["passed"] and diagnostic["exports_complete"]
+    assert sandbox.read_bytes(workspace, "failure.png") == content
+
+
+def test_validation_exports_reject_links_special_files_and_oversized_or_invalid_png(service):
+    _, _, _, _, call = service
+    paths = ["link.png", "dir/link.png", "pipe.png", "large.png", "fake.png", "hard.png"]
+    result = unwrap(call("run_validation", inputs=[], exports=paths, mode="probe", command=(
+        "cd /scratch; ln -s /etc/passwd link.png; ln -s /scratch dir; mkfifo pipe.png; "
+        "truncate -s 1048577 large.png; printf '\\211PNG\\r\\n\\032\\nBAD' > fake.png; "
+        "touch file; ln file hard.png")))
+    assert result["passed"] and not result["exports_complete"]
+    assert [item["status"] for item in result["exports"]] == [
+        "unsafe", "unsafe", "unsafe", "too_large", "invalid_png", "unsafe"]
+    assert unwrap(call("run_command", command="test -z \"$(ls -A)\""))["exit_code"] == 0
+
+
 def test_validation_materializes_exact_versions_and_receipt(service, monkeypatch):
     _, sandbox, ids, publish, call = service
     monkeypatch.setenv("PRIVATE_TEST_CREDENTIAL", "fixture-secret")
@@ -123,9 +202,11 @@ def test_validation_distinguishes_probe_exit_test_exit_and_timeout(service, monk
     assert not failed["passed"] and failed["exit_code"] == 7
     # Only shorten the internal fixed limit in the fixture, never through tool arguments.
     monkeypatch.setattr(sandbox, "VALIDATION_COMMAND_TIMEOUT", 1)
-    timed = unwrap(call("run_validation", inputs=[], command="sleep 20 & wait", mode="probe"))
+    timed = unwrap(call("run_validation", inputs=[], command="touch /scratch/partial.png; sleep 20 & wait",
+                        mode="probe", exports=["partial.png"]))
     assert not timed["passed"] and timed["timed_out"] and timed["process_started"] is True, timed
     assert timed["status"] == "timed_out" and "cleanup_error" not in timed
+    assert not timed["exports_complete"] and timed["exports"] == [{"path": "partial.png", "status": "unavailable"}]
     containers = subprocess.run(["docker", "ps", "-a", "--filter", f"name={sandbox.prefix}-run-",
                                  "--format", "{{.Names}}"], capture_output=True, text=True, check=True, timeout=10)
     assert not containers.stdout.strip(), containers.stdout

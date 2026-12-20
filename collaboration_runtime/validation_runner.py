@@ -1,8 +1,9 @@
 """Trusted entry point copied into a disposable Docker validation container.
 
 All input and archive inspection and command execution happen inside that container.
-Only path validation helpers are also used by the host.
+Path and export validation helpers are also used by the host.
 """
+import base64
 import hashlib
 import io
 import json
@@ -15,12 +16,15 @@ import subprocess
 import sys
 import threading
 import zipfile
+import zlib
 
 
 MAX_MEMBER = 1024 * 1024
 MAX_EXPANDED = 16 * MAX_MEMBER
 MAX_ENTRIES = 256
 MAX_OUTPUT = 64 * 1024
+MAX_EXPORTS = 8
+MAX_EXPORT_BYTES = 4 * MAX_MEMBER
 
 
 def validation_path(path):
@@ -49,6 +53,79 @@ def distinct_paths(entries):
             node = (prefix, directory or index < len(parts))
             if tree.setdefault(prefix.casefold(), node) != node:
                 raise ValueError("conflicting validation paths")
+
+
+def validate_exports(paths):
+    if len(paths) > MAX_EXPORTS:
+        raise ValueError("at most 8 exports per validation")
+    distinct_paths((path, False) for path in paths)
+    if any(not path.lower().endswith(".png") for path in paths):
+        raise ValueError("exports must be relative PNG paths under /scratch")
+    return paths
+
+
+def png_structure_valid(data):
+    """Check PNG framing and chunk checksums without decompressing untrusted image data."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    offset, image = 8, False
+    while offset + 12 <= len(data):
+        length = int.from_bytes(data[offset:offset + 4], "big")
+        kind = data[offset + 4:offset + 8]
+        end = offset + 8 + length
+        if end + 4 > len(data) or zlib.crc32(data[offset + 4:end]) != int.from_bytes(data[end:end + 4], "big"):
+            return False
+        if offset == 8 and (kind != b"IHDR" or length != 13):
+            return False
+        if kind == b"IEND":
+            return image and length == 0 and end + 4 == len(data)
+        if kind == b"IDAT" and length:
+            image = True
+        offset = end + 4
+    return False
+
+
+def scratch_file(path):
+    parts = path.split("/")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/scratch", flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("unsafe")
+            data = stream.read(MAX_MEMBER + 1)
+            if len(data) > MAX_MEMBER:
+                raise ValueError("too_large")
+            if not png_structure_valid(data):
+                raise ValueError("invalid_png")
+            return data
+    finally:
+        os.close(directory)
+
+
+def collect_exports(paths):
+    # Positional payloads only. The host chooses all destination paths from its own request.
+    records, remaining = [], MAX_EXPORT_BYTES
+    for path in validate_exports(paths):
+        try:
+            data = scratch_file(path)
+            if len(data) > remaining:
+                raise ValueError("total_limit")
+            remaining -= len(data)
+            records.append({"data": base64.b64encode(data).decode("ascii")})
+        except FileNotFoundError:
+            records.append({"status": "missing"})
+        except OSError:
+            records.append({"status": "unsafe"})
+        except ValueError as exc:
+            records.append({"status": str(exc)})
+    return records
 
 
 def verify_bytes(data, expected):
@@ -221,6 +298,8 @@ def main():
         if result["inputs_verified"]:
             result.update(run_command(request["command"], request["command_timeout"], request.get("mode", "test")))
             result["inputs_unchanged"] = materialized_inputs_unchanged(request["inputs"])
+            if request.get("exports") and result["inputs_unchanged"] and result["execution_status"] == "exited":
+                result["_export_data"] = collect_exports(request["exports"])
         else:
             result["execution_status"] = "input_invalid"
             result["error"] = "prepared validation inputs could not be verified"

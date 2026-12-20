@@ -6,11 +6,36 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+import pytest
+from pydantic import ValidationError
 
 from collaboration_runtime.sandbox import SandboxError, DockerSandbox
 from collaboration_runtime.search import SearchClient
 from collaboration_runtime.teams import LeadDecision, TeamService
-from collaboration_runtime.workspace import WorkspaceService
+from collaboration_runtime.workspace import RunValidationArgs, WorkspaceService
+
+
+def test_validation_accepts_only_explicit_unambiguous_relative_png_paths():
+    def request(exports):
+        return RunValidationArgs(command="true", mode="probe", inputs=[], exports=exports)
+
+    names = [f"qa/{i}.png" for i in range(8)]
+    assert request(names).exports == names
+    for exports in (names + ["extra.png"], ["not.txt"], ["a/../b.png"], ["/scratch/b.png"],
+                    ["C:\\foo.png"], ["a.png", "A.PNG"], ["a.png", "a.png/b.png"], ["\0.png"]):
+        with pytest.raises(ValidationError):
+            request(exports)
+
+
+@pytest.mark.parametrize("suffix, error", [(".zip", "No such file or directory"), ("", "No such file")])
+def test_masked_shell_path_errors_explain_literal_artifact_filename(tmp_path, monkeypatch, suffix, error):
+    sandbox = DockerSandbox(tmp_path)
+    path = f"/inputs/{uuid4().hex}/artifact{suffix}"
+    receipt = {"exit_code": 0, "stderr": f"cannot open {path}: {error}", "stdout": "", "timed_out": False}
+    monkeypatch.setattr(sandbox, "_execute", lambda *a, **kw: dict(receipt))
+    result = sandbox.run("tester", f"cat {path}; true", inputs={})
+    assert "no extension" in result["next_action"] and "artifact_version_ids" in result["next_action"]
+    assert all(result[k] == v for k, v in receipt.items())
 
 
 class MemorySandbox:
@@ -95,6 +120,18 @@ def test_workspace_acl_assistant_versions_and_search(tmp_path):
         assert (await call(dev, 'update_file', path='report.txt', content='new'))['ok']
         new = (await call(dev, 'publish_artifact', path='report.txt', reader_session_ids=[qa], artifact_id=old['artifact_id']))['result']
         assert (await call(qa, 'read_artifact', version_id=old['version_id']))['result']['content'] == 'old'
+        wrong_tool = await call(qa, 'read_file', path=old['path'])
+        unknown = await call(qa, 'read_file', path=f'/inputs/{uuid4().hex}/artifact')
+        assert wrong_tool == unknown and not wrong_tool['ok']
+        assert 'read_artifact' in wrong_tool['next_action'] and 'artifact_version_ids' in wrong_tool['next_action']
+        bad_export = await call(qa, 'run_validation', mode='probe', inputs=[], command='true',
+                                exports=['/scratch/private-name.png'])
+        assert not bad_export['ok'] and 'private-name' not in json.dumps(bad_export)
+        assert 'relative' in bad_export['next_action'] and '/scratch' in bad_export['next_action']
+        image = service.artifacts.publish(team_id=service.actor(dev).team_id, author_session_id=dev,
+            source_path='page.png', content=b'\x89PNG\r\n\x1a\n', reader_session_ids=[qa])
+        binary = await call(qa, 'read_artifact', version_id=image['version_id'])
+        assert not binary['ok'] and 'artifact_version_ids' in binary['next_action']
         assert (await call(qa, 'read_artifact', version_id=new['version_id']))['result']['content'] == 'new'
         excerpt = (await call(qa, 'read_artifact', version_id=old['version_id'], start_char=1, max_chars=2))['result']
         assert excerpt['content'] == 'ld'
@@ -104,6 +141,8 @@ def test_workspace_acl_assistant_versions_and_search(tmp_path):
             missing = await call(actor, 'read_artifact', version_id=uuid4().hex)
             assert denied == missing and not denied['ok']
             assert 'list_artifacts' in denied['error'] and 'publisher' in denied['error']
+            assert 'get_current_work' in denied['next_action'] and 'check_task_handoff' in denied['next_action']
+            assert 'publisher_action_required' in denied['next_action']
             before = len(sandbox.runs)
             assert not (await call(actor, 'run_command', command='cat', artifact_version_ids=[old['version_id']]))['ok']
             assert len(sandbox.runs) == before
@@ -121,6 +160,12 @@ def test_workspace_acl_assistant_versions_and_search(tmp_path):
         assert (await call(assistant, 'run_command', command='inspect', artifact_version_ids=[old['version_id']]))['ok']
         service.revoke_assistant(assistant)
         assert not (await call(assistant, 'read_artifact', version_id=old['version_id']))['ok']
+
+        restricted = uuid4().hex
+        await service.register_assistant(parent_session_id=qa, session_id=restricted, scope_id='review-2',
+                                         prompt='verify only', version_ids=[], allowed_tools=['run_validation'])
+        denied = await call(restricted, 'run_validation', inputs=[], command='true', mode='probe', exports=['x.png'])
+        assert not denied['ok'] and 'create_file' in denied['error']
 
         found = await call(qa, 'search_web', query='topic', limit=1)
         assert found['ok'] and len(requests) == 1

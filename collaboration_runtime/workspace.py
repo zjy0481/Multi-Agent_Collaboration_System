@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from .artifacts import ArtifactError, ArtifactNotFound, ArtifactStore
 from .sandbox import SandboxError, container_call
-from .validation_runner import MAX_EXPANDED, distinct_paths
+from .validation_runner import MAX_EXPANDED, MAX_EXPORTS, distinct_paths, validate_exports
 from .validation_tools import ASSERTION_FORMAT
 from .validation_feedback import validation_feedback
 from .search import SearchError
@@ -121,6 +121,11 @@ class ValidationCommandArgs(ToolArgs):
 class RunValidationArgs(ValidationCommandArgs):
     command: Text
     inputs: list[ValidationInput] = Field(max_length=16)
+    exports: list[str] = Field(default_factory=list, max_length=MAX_EXPORTS,
+        description="Relative PNG paths under /scratch to save at the same private workspace paths. "
+                    "Up to 8, 1 MiB each, 4 MiB total. No overwrites.")
+
+    _validate_exports = field_validator("exports")(validate_exports)
 
 
 class VerifyPackageArgs(ValidationCommandArgs):
@@ -166,7 +171,7 @@ class SourceRecordArgs(TextWindowArgs):
 
 TOOLS = {
     "read_file": (PathArgs, "Read a UTF-8 file and its current sha256 from your private workspace using a workspace-relative POSIX path "
-                   "without the /workspace/ prefix."),
+                   "without the /workspace/ prefix. For authorized /inputs versions use read_artifact instead."),
     "create_file": (WriteArgs, "Create a new UTF-8 file in your private workspace. It fails if the path exists. "
                     "Use an existing draft when restarting or revising; use read_file and update_file to continue it."),
     "update_file": (WriteArgs, "Replace an existing UTF-8 file in your private workspace."),
@@ -188,6 +193,8 @@ TOOLS = {
                        "at its relative path, defaulting to source_path. No private role files carry over. "
                        "The relative input tree is read-only throughout execution; use /scratch for temporary files and writable copies. "
                        "Set browser=true only for a UI check when the host offers a browser image. "
+                       "For screenshots write /scratch/qa/page.png and set exports=['qa/page.png']. Check exports_complete "
+                       "separately from passed, then publish_artifact from the saved path. Do not print image bytes. "
                        "The total container deadline is 70 seconds and /tmp remains noexec. For a probe, set mode=probe "
                        "and declare expected_exit_codes. For a test declare assertion_ids and use the following report. " + ASSERTION_FORMAT),
     "verify_package": (VerifyPackageArgs, "Verify an authorized ZIP version against a complete manifest of authorized file versions "
@@ -464,20 +471,30 @@ class WorkspaceService:
                 error = "Invalid read_source arguments: copy the full 32-character search_id from your own search, and provide a positive integer result_id or exact URL; an exact URL can also be used alone"
             else:
                 error = "Invalid tool arguments"
-            return {"ok": False, "error": error, "errors": validation_feedback(exc, TOOLS[name][0])}
+            result = {"ok": False, "error": error, "errors": validation_feedback(exc, TOOLS[name][0])}
+            if name == "run_validation" and any(item["path"][:1] == ["exports"] for item in result["errors"]):
+                result["next_action"] = ("Use up to 8 distinct relative PNG paths in exports. For /scratch/qa/page.png "
+                                         "declare qa/page.png, without the /scratch/ prefix.")
+            return result
         except UnicodeError:
-            return {"ok": False, "error": "This tool requires UTF-8 text; use a read-only artifact mount for binary files"}
+            result = {"ok": False, "error": "This tool requires UTF-8 text"}
+            if name == "read_artifact":
+                result["next_action"] = ("For binary files, pass artifact_version_ids to run_command and inspect "
+                                         "/inputs/<version_id>/artifact without printing the binary data.")
+            elif name == "read_file":
+                result["next_action"] = "Use run_command to inspect private binary files or publish_artifact to share them."
+            return result
         except ArtifactNotFound as exc:
             if name == "publish_artifact":
                 return {"ok": False, "error": str(exc),
                         "next_action": "For a first edition, omit artifact_id. For a revision, copy artifact_id "
                                        "from your previous publication receipt or your own entry in list_artifacts."}
             if name in {"read_artifact", "run_command", "run_validation", "verify_package"}:
-                return {"ok": False, "error": (
-                    "Artifact version not found. Check the ID with list_artifacts. Ask an authorized publisher "
-                    "to use publish_artifact with your session in reader_session_ids and send you the new version_id. "
-                    "If you are an assistant, ask your parent to hand the version off to you."
-                )}
+                hint = ("Ask your parent to hand off the exact version." if actor.parent_session_id else
+                        "Use get_current_work on your own task or check_task_handoff for approved input versions. "
+                        "If publisher_action_required, notify the dispatcher or publisher to arrange sharing.")
+                return {"ok": False, "error": "Artifact version not found. Check the ID with list_artifacts "
+                                              "or confirm the version with the publisher.", "next_action": hint}
             return {"ok": False, "error": str(exc)}
         except SourceHTTPError as exc:
             result = {"ok": False, "error": str(exc), "status": exc.status_code, "code": "source_http_status"}
@@ -491,6 +508,9 @@ class WorkspaceService:
             return {"ok": False, "error": str(exc), "code": exc.code, "next_action": exc.next_action}
         except (WorkspaceNotFound, ArtifactError, SearchError, SandboxError) as exc:
             result = {"ok": False, "error": str(exc)}
+            if name == "read_file" and isinstance(exc, SandboxError) and args.path.startswith("/inputs/"):
+                result["next_action"] = ("Use read_artifact with the authorized version_id for text. For commands, "
+                                         "pass artifact_version_ids on every call to mount /inputs/<version_id>/artifact.")
             if name == "create_file" and isinstance(exc, SandboxError) and str(exc) == "workspace file already exists":
                 result["next_action"] = ("Reuse the existing draft. Call read_file if needed and use update_file "
                                          "for a replacement only if changes are required. Keep published versions pinned.")
@@ -531,6 +551,8 @@ class WorkspaceService:
     async def _execute(self, actor: Actor, name: str, args, *, work_message_id=None, prior_version=None):
         workspace = actor.workspace_id
         if name == "read_file":
+            if args.path.startswith("/inputs/"):
+                raise SandboxError("read_file only reads private workspace paths")
             if args.path.startswith("/workspace/"):
                 raise SandboxError("Use a workspace-relative path without the /workspace/ prefix for read_file.")
             content = await self._container_call(actor, name, self.sandbox.read_bytes, workspace, args.path)
@@ -555,7 +577,12 @@ class WorkspaceService:
             return await self._container_call(actor, name, self.sandbox.run, workspace, args.command, inputs=inputs, **timing)
         if name in {"run_validation", "verify_package"}:
             package = None
+            options = {}
             if name == "run_validation":
+                if args.exports:
+                    if not all(self._has_tool(actor, tool) for tool in ("create_file", "read_file")):
+                        raise WorkspaceNotFound("Validation exports require create_file and read_file in this session")
+                    options["exports"] = args.exports
                 manifest, mounts = self._validation_inputs(actor, args.inputs)
             else:
                 metadata, source = self._resolve(actor, args.version_id)
@@ -564,7 +591,7 @@ class WorkspaceService:
                 mounts = {args.version_id: source}
             return await self._container_call(actor, name, self.sandbox.run_validation, workspace, inputs=mounts, manifest=manifest,
                                            package=package, command=args.command, mode=args.mode, browser=args.browser,
-                                           assertion_ids=args.assertion_ids, expected_exit_codes=args.expected_exit_codes)
+                                           assertion_ids=args.assertion_ids, expected_exit_codes=args.expected_exit_codes, **options)
         if name == "list_workspace_readers":
             return self._readers(actor)
         if name == "publish_artifact":

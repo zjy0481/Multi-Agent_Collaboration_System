@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .atomic_move import move_artifact_directory
+from .validation_runner import MAX_EXPORT_BYTES, MAX_EXPORTS, png_structure_valid, validate_exports
 from .validation_tools import VALIDATION_RUNNER, decode_process_receipt, execution_failure, validation_receipt
 
 READ_WORKSPACE_FILE = """\
@@ -534,11 +535,16 @@ class DockerSandbox:
             raise SandboxError("command must be a nonempty string")
         result = self._execute(role, ["/bin/sh", "-c", command], inputs=inputs,
                                measure_timings=measure_timings)
-        if result["exit_code"] != 0:
+        # A later shell command may mask a failed input read with exit code zero.
+        missing_input = any("/inputs/" in line and "no such file" in line.lower()
+                            for stream in ("stderr", "stdout") for line in result[stream].splitlines())
+        if result["exit_code"] != 0 or missing_input:
             guidance = []
-            if "/inputs" in command:
-                guidance.append("Each command mounts only its selected artifact_version_ids at /inputs/<version_id>/artifact. "
-                                "List authorized versions first or use run_validation for relative input paths.")
+            if missing_input or "/inputs" in command:
+                guidance.append("Each run_command mounts only its own artifact_version_ids at /inputs/<version_id>/artifact "
+                                "(literal filename, no extension even for ZIPs). "
+                                "Copy exact IDs from get_current_work or list_artifacts on every call. "
+                                "Use read_artifact for text or run_validation for relative input paths.")
             if "/tmp" in command:
                 guidance.append("Each command has a fresh noexec /tmp. Put files needed by subsequent commands in the private workspace.")
             if "bad substitution" in result["stderr"].lower():
@@ -596,9 +602,12 @@ class DockerSandbox:
 
     def run_validation(self, role: str, *, inputs: dict[str, Path], manifest: list[dict], command: str | None,
                        mode: str, assertion_ids: list[str], expected_exit_codes: list[int],
-                       package: dict | None = None, browser: bool = False) -> dict:
+                       package: dict | None = None, browser: bool = False, exports: list[str] | None = None) -> dict:
         """Prepare exact inputs, then execute against the immutable disposable tree."""
         self._role(role)
+        exports = validate_exports(list(exports or ()))
+        if exports and (package is not None or command is None):
+            raise SandboxError("Only run_validation commands support exports")
         if browser and not self.browser_image:
             raise SandboxError("No browser image is configured. Use an offline HTTP check and disclose any UI gaps.")
         deadline = time.monotonic() + self.VALIDATION_TIMEOUT
@@ -608,9 +617,15 @@ class DockerSandbox:
                    "command_timeout": self.VALIDATION_COMMAND_TIMEOUT}
 
         def phase(operation):
+            # Only the trusted runner's transport grows. Command stdout/stderr keep their 64 KiB limits.
+            payload = {**request, "phase": operation}
+            limit = 1024 * 1024
+            if exports and operation == "execute":
+                payload["exports"] = exports
+                limit += 4 * (MAX_EXPORT_BYTES // 3 + MAX_EXPORTS)
             execution = self._execute(role, ["python3", "-I", "-c", VALIDATION_RUNNER], inputs=inputs,
-                                      stdin_data=json.dumps({**request, "phase": operation}).encode("utf-8"),
-                                      validation=True, browser=browser, image_id=image_id, output_limit=1024 * 1024,
+                                      stdin_data=json.dumps(payload).encode("utf-8"),
+                                      validation=True, browser=browser, image_id=image_id, output_limit=limit,
                                       validation_volume=volume, readonly_workspace=operation == "execute",
                                       deadline=deadline)
             return self._validation_phase_result(execution)
@@ -643,10 +658,64 @@ class DockerSandbox:
             raise SandboxCancelled("sandbox validation cancelled")
         if not cleaned:
             result["cleanup_error"] = "Docker did not confirm removal of the validation volume"
+        transfers = result.pop("_export_data", None)
         result.update(image_id=image_id, browser=browser)
-        return validation_receipt(result, inputs=manifest, package=package, command=command, mode=mode,
-                                  assertion_ids=assertion_ids, expected_exit_codes=expected_exit_codes,
-                                  image=self.browser_image if browser else self.image, timeout=self.VALIDATION_TIMEOUT)
+        receipt = validation_receipt(result, inputs=manifest, package=package, command=command, mode=mode,
+                                     assertion_ids=assertion_ids, expected_exit_codes=expected_exit_codes,
+                                     image=self.browser_image if browser else self.image, timeout=self.VALIDATION_TIMEOUT)
+        if exports:
+            if (result["execution_status"] != "exited" or not result["process_started"] or result["timed_out"]
+                    or not result["inputs_verified"] or not result["inputs_unchanged"] or result.get("cleanup_error")):
+                transfers = None
+            saved = self._save_exports(role, exports, transfers)
+            receipt["exports"] = saved
+            receipt["exports_complete"] = all(item["status"] in ("saved", "reused") for item in saved)
+            if not receipt["exports_complete"]:
+                guidance = ("Check each export status. Write missing PNGs under /scratch at the declared paths, "
+                            "use fresh names for conflicts and publish only saved/reused files.")
+                receipt["next_action"] = " ".join(filter(None, [receipt.get("next_action"), guidance]))
+        return receipt
+
+    def _save_exports(self, role, paths, transfers):
+        """Persist only requested images in the caller's workspace. Never return the binary transport."""
+        if not isinstance(transfers, list) or len(transfers) != len(paths):
+            return [{"path": path, "status": "unavailable"} for path in paths]
+        results, remaining = [], MAX_EXPORT_BYTES
+        for path, item in zip(paths, transfers):
+            record = {"path": path, "status": "invalid_transfer"}
+            results.append(record)
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") in ("missing", "unsafe", "invalid_png", "too_large", "total_limit"):
+                record["status"] = item["status"]
+                continue
+            if item.keys() != {"data"} or not isinstance(item["data"], str):
+                continue
+            try:
+                data = base64.b64decode(item["data"], validate=True)
+            except ValueError:
+                continue
+            if len(data) > min(remaining, self.MAX_FILE) or not png_structure_valid(data):
+                continue
+            remaining -= len(data)
+            try:
+                try:
+                    self.write_bytes(role, path, data, mode="create")
+                    status = "saved"
+                except SandboxError as exc:
+                    if str(exc) != "workspace file already exists":
+                        raise
+                    if self.read_bytes(role, path) != data:
+                        record["status"] = "conflict"
+                        continue
+                    status = "reused"
+            except (SandboxCancelled, SandboxCleanupError):
+                raise
+            except SandboxError:
+                record["status"] = "write_failed"
+                continue
+            record.update(status=status, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        return results
 
     def read_bytes(self, workspace_id: str, path: str) -> bytes:
         relative = self._path(path)
