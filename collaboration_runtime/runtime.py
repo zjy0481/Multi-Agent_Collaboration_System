@@ -31,6 +31,7 @@ from .sandbox import SandboxError, container_call
 from .scheduler import _delivery_guidance
 from .teams import TeamNotFound
 from .work_tools import WorkTools
+from .work_updates import work_updates
 from .work_memory import NOTE as WORK_NOTE, NOTE_TOOL, WorkMemory
 from .backpressure import ProviderPressure, decision_budget
 from .telemetry import command_timing, safe_attempt
@@ -1187,6 +1188,10 @@ class Runtime:
                         version_ids=[item["version_id"] for item in (*inputs, *submitted_versions)])
                     if lessons:
                         view = {**(view or payload), "project_memory": lessons}
+                if formal and member and not fork_message_id:
+                    updates = work_updates(self.collaboration, member, turn.id)
+                    if updates:
+                        view = {**(view or payload), **updates}
                 decision_input = current
                 if view is not None:
                     decision_input = [{"role": "user", "content": json.dumps(view, ensure_ascii=False)}, *current[1:]]

@@ -65,7 +65,8 @@ def _compact_delivery(message, *, packet_budget=None):
     keep = {key: payload[key]
             for key in ("message", "goal_id", "source_message", "fork_message", "next_goal_activation",
                         "assignment_guidance", "platform_guidance", "proposal_action", "goal_close_ready",
-                        "work_purpose", "acceptance_needed", "promoted_from", "prior_clarifications", "recheck")
+                        "work_purpose", "acceptance_needed", "promoted_from", "prior_clarifications", "recheck",
+                        "work_updates", "work_updates_omitted", "plan_action")
             if key in payload}
     keep["delivery"] = {key: value for key, value in payload["delivery"].items()
                         if key in ("purpose", "event_id", "session_id", "message_id")}
