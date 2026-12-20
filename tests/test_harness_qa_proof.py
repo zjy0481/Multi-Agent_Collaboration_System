@@ -1,12 +1,14 @@
 """Host proof scope for dependency changes and independent formal QA."""
 
 from functools import partial
+import hashlib
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
 from collaboration_runtime import api
+from collaboration_runtime.validation_tools import validation_receipt
 from test_collaboration import OPERATOR, app, auth
 from test_delegation import context, ok, terms
 from test_delivery_priority import scheduler
@@ -37,6 +39,79 @@ def publish_path(client, base, author, readers, path, content, artifact_id=None)
                                       team_id=base.rsplit("/", 1)[-1], author_session_id=author["session_id"],
                                       source_path=path, content=content, artifact_id=artifact_id,
                                       reader_session_ids=[reader["session_id"] for reader in readers]))
+
+
+def test_owner_decisions_pin_scoped_proof_and_private_exports_across_checkpoints(tmp_path):
+    path = "qa/flow.png"
+
+    class ValidationSandbox(MemorySandbox):
+        def run_validation(self, workspace, *, manifest, command, exports, assertion_ids, **kwargs):
+            assert exports == [path]
+            self.write_bytes(workspace, path, b"image", mode="create")
+            report = {"total": 1, "passed": 1, "failed": 0, "assertions": [{"id": "flow", "passed": True}]}
+            return validation_receipt({
+                "execution_status": "exited", "process_started": True, "exit_code": 0, "timed_out": False,
+                "stdout": "HARNESS_ASSERTIONS " + json.dumps(report), "stderr": "irrelevant diagnostics",
+                "inputs_verified": True, "inputs_unchanged": True, "browser": True,
+                "exports_complete": True, "exports": [{"path": path, "status": "saved",
+                    "size": 5, "sha256": hashlib.sha256(b"image").hexdigest()}]},
+                inputs=manifest, package=None, command=command, mode="test", assertion_ids=assertion_ids,
+                expected_exit_codes=[0], image="fixture", timeout=70)
+
+    class QA:
+        def __init__(self):
+            self.decisions = []
+
+        async def complete(self, messages, tools):
+            delivery = current_delivery(messages)
+            work = delivery.get("current_work", {})
+            if work.get("task_id") != task:
+                return {"role": "assistant", "content": "No other action"}
+            self.decisions.append(delivery)
+            if len(self.decisions) == 1:
+                return tool("run_validation", "validate", {"command": "python validate.py", "browser": True,
+                    "inputs": [{"version_id": approved["version_id"]}], "assertion_ids": ["flow"], "exports": [path]})
+            if len(self.decisions) == 2:
+                return tool("publish_artifact", "publish", {
+                    "path": path, "reader_session_ids": [reviewer["session_id"], lead["session_id"]]})
+            results = {m["tool_call_id"]: json.loads(m["content"]) for m in messages if m["role"] == "tool"}
+            self.followup = results["publish"]["next_action"]
+            self.proof = results["validate"]["result"]["verification_receipt_id"]
+            self.version = results["publish"]["result"]
+            return tool("submit_with_evidence", "submit", delivery_args(task, self.version,
+                evidence_versions={upstream: [approved["version_id"]]}, verification_receipt_ids=[self.proof]))
+
+    model, sandbox = QA(), ValidationSandbox()
+    with TestClient(service(tmp_path, model, sandbox)) as client:
+        base, lead, others, tokens, goal = context(client)
+        qa, reviewer = others[:2]
+        lid, qid, rid = (m["member_id"] for m in (lead, qa, reviewer))
+        upstream = register(client, base, lid, tokens, goal, terms(lid, rid, output_grants={qid: ["result.txt"]}))
+        approved = publish(client, base, lead, [reviewer, qa], b"actual source")
+        private = publish_path(client, base, lead, [reviewer], "hidden.py", b"private")
+        approve(client, base, tokens, upstream, lead, reviewer, approved, additional=[private])
+        task = register(client, base, lid, tokens, goal, terms(qid, rid, dependency_ids=[upstream], verification="tests"))
+        unrelated = record_validation(client, qa, approved)
+        sandbox.prepare(client.portal.call(client.app.state.workspace.actor, qa["session_id"]).workspace_id)
+        queue = scheduler(client)
+        queue.runtime.max_steps = 1
+        run_until_idle(client, queue)
+        before, verified, published = [item["current_work"] for item in model.decisions]
+        assert before["inputs"] == [{"source_path": "result.txt", "version_id": approved["version_id"]}]
+        assert "test_receipts" not in before and "published_versions" not in verified
+        for work in (before, verified, published):
+            for secret in (private["version_id"], "hidden.py", unrelated, "irrelevant diagnostics"):
+                assert secret not in json.dumps(work)
+        for work in (verified, published):
+            assert work["test_receipts"] == [{"receipt_id": model.proof, "assertions_passed": 1, "browser": True,
+                                             "evidence_versions": {upstream: [approved["version_id"]]}}]
+            assert work["exports"] == [{"path": path, "status": "saved"}]
+        assert published["published_versions"] == [{"path": path, "version_id": model.version["version_id"]}]
+        assert model.followup["tool"] == "submit_with_evidence"
+        assert "verification_receipt_ids" in model.followup["required_fields"]
+        assert "test_receipts" in str(model.decisions[1]["platform_guidance"])
+        assert "submit_result" not in str(model.decisions[1]["platform_guidance"])
+        assert state(client, base, task, qa, tokens)["result"]["submissions"][0]["validation_facts"]
 
 
 @pytest.mark.parametrize("same_artifact, new_path", [(True, "result.txt"), (False, "result.txt"),

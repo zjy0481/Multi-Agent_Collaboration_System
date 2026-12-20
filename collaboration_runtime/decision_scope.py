@@ -14,6 +14,7 @@ NEGOTIATE = {"create_proposal", "counter_proposal", "confirm_proposal", "reject_
              "withdraw_proposal", "assign_task", "update_task"}
 PLAN = STATUS | NEGOTIATE | {"plan_delivery", "update_goal_acceptance", "list_artifacts",
                             "read_artifact", "list_workspace_readers"}
+PROJECT_TOOLS = {"retrieve_lessons", "read_lesson", "publish_project_lesson"}
 
 
 def delivery_scope(payload):
@@ -52,15 +53,15 @@ def scope_tools(tools, *, purpose, kind=None, private=False, refocus=False):
     elif purpose == "message" and kind == "assignment":
         # The Lead can share a draft or propose a push on a configured target.
         # Neither action opens a second implementation session.
-        include = PLAN | GIT_ACTIONS | {"register_goal", "publish_artifact"}
+        include = PLAN | GIT_ACTIONS | PROJECT_TOOLS | {"register_goal", "publish_artifact"}
     elif purpose in {"goal.plan", "goal.active"}:
-        include = PLAN
+        include = PLAN | PROJECT_TOOLS
     elif purpose == "delegation.proposal":
         include = PLAN - {"plan_delivery"}
     elif purpose == "task.replan":
-        include = PLAN | {"resume_work", "get_current_work"}
+        include = PLAN | PROJECT_TOOLS | {"resume_work", "get_current_work"}
     elif purpose in {"goal.close_ready", "task.approved"}:
-        include = PLAN | {"close_goal", "get_current_work"}
+        include = PLAN | PROJECT_TOOLS | {"close_goal", "get_current_work"}
     elif purpose in OWNER_DELIVERIES or purpose == "task.submitted":
         exclude = NEGOTIATE | {"plan_delivery", "update_goal_acceptance", "activate_goal", "close_goal"}
         if purpose == "task.submitted":
@@ -69,6 +70,7 @@ def scope_tools(tools, *, purpose, kind=None, private=False, refocus=False):
         else:
             exclude.add("review_result")
         if refocus:
+            exclude.update(PROJECT_TOOLS)
             exclude.update({"record_lesson", "retrieve_lessons", "read_lesson", "read_handoff",
                             "handoff_lessons", "record_lesson_use", "observe_lesson", "get_experience",
                             "create_fork", "send_fork_message", "decide_fork_result"})

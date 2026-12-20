@@ -10,15 +10,16 @@ from pydantic import Field
 from .artifacts import ArtifactError, ArtifactNotFound
 from .collaboration import CollaborationForbidden, CollaborationInvalid, Command, ObjectId, Text
 from .delegation import DelegationConflict
+from .journal import WORK_TURNS
 from .local_auth import Principal
 from .task_results import EVIDENCE_SOURCE_UNAVAILABLE, Notes, Positive, SubmitResultInput
 from .teams import TeamNotFound
 
 
-HANDOFF_HINT = ("Call get_current_work or list_delegation for your visible tasks. For an authorized "
-                "output handoff, call check_task_handoff with the upstream_task_id and omit member_ids "
-                "to check your own access. Repeating this query will not change permissions. "
-                "Ask the dispatcher or Lead to arrange access.")
+HANDOFF_HINT = ("Output grants can allow files without upstream task details. Call get_current_work on your own task "
+                "for authorized inputs and version_id values, or list_delegation for visible tasks. Call "
+                "check_task_handoff with upstream_task_id and omit member_ids to check yourself. Repeating this "
+                "query will not change permissions. If publisher_action_required, notify the dispatcher or Lead.")
 
 
 class CurrentWorkInput(Command):
@@ -191,6 +192,75 @@ class WorkTools:
             raise CollaborationForbidden("Only the current owner may submit")
         reviewer = next(member for member in team["members"] if member["member_id"] == task["terms"]["reviewer_id"])
         return task, Principal(reviewer["member_id"], actor.team_id, reviewer["session_id"])
+
+    def published_versions(self, actor, reviewer_session, turn_id, completed=None):
+        """Newest publication per path and artifact. Followups use just this turn, decisions the resumed action."""
+        rows = self.db.execute(f"""
+            SELECT v.source_path,v.artifact_id,v.version_id,v.reader_session_ids
+            FROM execution_receipts r JOIN artifact_versions v ON v.version_id=json_extract(r.result,'$.result.version_id')
+            JOIN turns t ON t.id=r.turn_id
+            WHERE r.name='publish_artifact' AND r.state='completed' AND json_extract(r.result,'$.ok')=1
+                AND r.turn_id IN ({WORK_TURNS}) AND t.role=:actor AND v.author_session_id=:actor AND v.team_id=:team
+                AND (:completed IS NOT NULL OR r.turn_id=:turn)
+                AND (:completed IS NULL OR r.turn_id!=:turn OR r.step<=:completed)
+            ORDER BY r.rowid DESC LIMIT 24""",
+            {"turn": turn_id, "completed": completed, "actor": actor.session_id, "team": actor.team_id})
+        versions, paths, artifacts = [], set(), set()
+        for path, artifact, version, readers in rows:
+            if path in paths or artifact in artifacts:
+                continue
+            paths.add(path)
+            artifacts.add(artifact)
+            if reviewer_session in json.loads(readers):
+                versions.append({"path": path, "version_id": version})
+        return versions
+
+    def _export_statuses(self, actor, turn_id, completed):
+        """Last recorded export outcome per path, independent of whether the test passed."""
+        rows = self.db.execute(f"""
+            SELECT json_extract(r.result,'$.result.exports') FROM execution_receipts r
+            JOIN turns t ON t.id=r.turn_id WHERE t.role=:actor AND r.turn_id IN ({WORK_TURNS})
+            AND (r.turn_id!=:turn OR r.step<=:completed) AND r.name='run_validation' AND r.state='completed'
+            AND json_extract(r.result,'$.ok')=1 AND json_type(r.result,'$.result.exports')='array'
+            ORDER BY r.rowid DESC LIMIT 8""", {"turn": turn_id, "completed": completed, "actor": actor.session_id})
+        latest = {}
+        for row in rows:
+            for item in json.loads(row[0]):
+                latest.setdefault(item["path"], item["status"])
+        return [{"path": path, "status": status} for path, status in latest.items()]
+
+    def decision_snapshot(self, actor, delivery, turn_id, completed, context_chars):
+        """Refresh small, permission-filtered facts for the owner without rewriting model history."""
+        task, reviewer = self._owner_task(actor, delivery["id"])
+        if task["goal_id"] != delivery["goal_id"]:
+            raise TeamNotFound("Task not found")
+        goal, _ = self.delegation._goal(actor.team_id, actor, task["goal_id"])
+        item = self._work_item(actor, task, goal, return_budget=context_chars // 4)
+        view = {key: item[key] for key in ("task_id", "revision", "status", "submission_id", "return_instructions",
+                                           "guidance", "next_actions") if key in item}
+        if item["revision"] != delivery["revision"] or goal["status"] != "active":
+            return view
+        inputs = [{"source_path": entry["source_path"], "version_id": entry["version_id"]}
+                  for entry in item["inputs"] if entry["availability"] == "published" and not entry["stale"]]
+        published = self.published_versions(actor, reviewer.session_id, turn_id, completed)
+        checks = []
+        if (task["terms"].get("verification") == "tests" and not item["stale_input_version_ids"]
+                and not item["dependency_blockers"]):
+            checks = self.candidate_test_receipts(actor, task, reviewer, turn_id=turn_id, completed=completed,
+                                                  publications=published)
+        exports = self._export_statuses(actor, turn_id, completed)
+        # Keep whole usable entries only. Full inputs and publications remain available through tools.
+        remaining = min(6000, context_chars // 12)
+        for name, rows in (("test_receipts", checks), ("inputs", inputs), ("exports", exports),
+                           ("published_versions", published)):
+            for row in rows:
+                cost = len(json.dumps(row, ensure_ascii=False)) + 2
+                if cost > remaining:
+                    view["snapshot_truncated"] = True
+                    break
+                view.setdefault(name, []).append(row)
+                remaining -= cost
+        return view
 
     def _delivery_arguments(self, args):
         arguments = args.model_dump()
@@ -426,19 +496,21 @@ class WorkTools:
         return {"receipt_id": receipt_id, "version_ids": sorted(verified.intersection(output_ids | cited_ids)),
                 "assertion_ids": assertion_ids}
 
-    def candidate_test_receipts(self, actor, task, reviewer):
+    def candidate_test_receipts(self, actor, task, reviewer, *, turn_id=None, completed=None, publications=()):
         """Offer recent, passing tests of exact approved dependencies to the draft owner."""
         handoff = self.results.dependency_handoff(task, actor)
         visible = self._evidence_candidates(task, reviewer, handoff)
-        if not visible:
+        if not visible and not publications:
             return []
         dependencies, retired = self.results.validation_dependency_scope(task, actor)
-        arguments = {"version_ids": [], "evidence_versions": visible}
-        rows = self.db.execute("""SELECT r.turn_id, r.step, r.position FROM execution_receipts r
-            JOIN turns t ON t.id=r.turn_id WHERE t.role=? AND r.state='completed'
+        outputs = [entry["version_id"] for entry in publications]
+        arguments = {"version_ids": outputs, "evidence_versions": visible}
+        rows = self.db.execute(f"""SELECT r.turn_id, r.step, r.position FROM execution_receipts r
+            JOIN turns t ON t.id=r.turn_id WHERE t.role=:actor AND r.state='completed'
+            AND (:turn IS NULL OR (r.turn_id IN ({WORK_TURNS}) AND (r.turn_id!=:turn OR r.step<=:completed)))
             AND r.name IN ('run_validation','verify_package')
-            AND json_extract(r.result, '$.result.passed')=1
-            ORDER BY r.rowid DESC LIMIT 32""", (actor.session_id,))
+            AND json_extract(r.result, '$.result.passed')=1 AND json_extract(r.result,'$.result.mode')='test'
+            ORDER BY r.rowid DESC LIMIT 32""", {"actor": actor.session_id, "turn": turn_id, "completed": completed})
         checks = []
         for turn, step, position in rows:
             proof_id = f"{turn}:{step}:{position}"
@@ -448,7 +520,12 @@ class WorkTools:
             covered = set(proof["version_ids"])
             evidence = {source: sorted(covered.intersection(ids)) for source, ids in visible.items()
                         if covered.intersection(ids)}
-            checks.append({"receipt_id": proof_id, "evidence_versions": evidence})
+            check = {"receipt_id": proof_id, "evidence_versions": evidence}
+            if turn_id:
+                check.update(assertions_passed=len(proof["assertion_ids"]), browser=proof["browser"])
+                if covered.intersection(outputs):
+                    check["version_ids"] = sorted(covered.intersection(outputs))
+            checks.append(check)
             if len(checks) == 8:
                 break
         return checks

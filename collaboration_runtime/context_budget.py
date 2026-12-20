@@ -17,9 +17,10 @@ _DEEPSEEK_WINDOWS = {
 class ContextPolicy:
     window: int
     output: int
+    work_context_tokens: int | None = None
 
     @classmethod
-    def for_model(cls, model, context_window_tokens=None, output_reserve_tokens=None):
+    def for_model(cls, model, context_window_tokens=None, output_reserve_tokens=None, work_context_tokens=None):
         route = getattr(model, "identity", {})
         large = route.get("model") in _DEEPSEEK_WINDOWS.get(route.get("mode"), ())
         window = context_window_tokens if context_window_tokens is not None else (1_000_000 if large else 65_536)
@@ -30,7 +31,17 @@ class ContextPolicy:
             output = 393_216 if large and window >= 1_000_000 else min(65_536, max(1, window // 4))
         if type(output) is not int or not 0 < output < window - cls.headroom(window):
             raise ValueError("runtime.output_reserve_tokens must leave room for input and safety headroom")
-        return cls(window, output)
+        if work_context_tokens is not None and (
+                type(work_context_tokens) is not int or not 0 < work_context_tokens <= window):
+            raise ValueError("runtime.work_context_tokens must be a positive integer within the model window")
+        return cls(window, output, work_context_tokens)
+
+    @property
+    def work_target(self):
+        """Working-set cost target including tool schemas. Never relax the model limit."""
+        if self.work_context_tokens is None and self.window < 1_000_000:
+            return None
+        return min(self.trigger, self.work_context_tokens or 256 * 1024)
 
     @staticmethod
     def headroom(window):

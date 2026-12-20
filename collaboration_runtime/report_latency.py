@@ -47,7 +47,7 @@ def _usage(data):
 
 def _context_adjustment(payload):
     item = _measurements(payload, ("step", "generation", "chars", "before_chars", "after_chars", "tool_chars",
-                                   "budget_chars", "before_tokens", "after_tokens"))
+                                   "budget_chars", "work_context_tokens", "before_tokens", "after_tokens"))
     if "before_chars" in item and "after_chars" in item:
         item["reduced"] = item["after_chars"] < item["before_chars"]
     elif type(payload.get("reduced")) is bool:

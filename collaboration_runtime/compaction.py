@@ -167,9 +167,16 @@ def _prune(message):
     return {**message, "content": json.dumps(payload, ensure_ascii=False)}
 
 
-def _prune_groups(groups):
+def _latest_call(groups):
+    return next((i for i in reversed(range(len(groups))) if groups[i][0].get("tool_calls")), None)
+
+
+def _prune_groups(groups, *, keep=None):
     result = []
-    for group in groups:
+    for i, group in enumerate(groups):
+        if i == keep:
+            result.append(group)
+            continue
         if any(len(m["content"]) > 8192 for m in group[1:]):
             group = _compact_artifact_exchange(group) or group
         result.append([_prune(m) for m in group])
@@ -203,10 +210,13 @@ class Projection:
 
 
 class ContextWindow:
-    def __init__(self, meter, target_chars, archive_until=0, *, scheduled=False):
+    def __init__(self, meter, target_chars, archive_until=0, *, scheduled=False, active_work=False):
         self.meter = meter
         self.scheduled = scheduled
         self.target_chars = target_chars
+        # Long work can use the model's input budget. Completed turns still
+        # have their own cost target, independent of the current action.
+        self.work_target = meter.policy.work_target if scheduled and active_work else None
         self.archive_until = archive_until
         self.summary_length = 0
         self.summary = None
@@ -249,8 +259,9 @@ class ContextWindow:
             combined = [projection.messages[0], self.summary, *projection.messages[1:]]
             after = self.meter.estimate(combined) + self.meter.estimate(tools)
             chars = size(combined)
-            if (after < projection.report["before_tokens"] and after <= self.meter.policy.trigger
-                    and chars < projection.report["before_chars"] and chars <= self.target_chars):
+            if (after < projection.report["before_tokens"] and after <= (self.work_target or self.meter.policy.trigger)
+                    and chars < projection.report["before_chars"]
+                    and (projection.report["budget_chars"] is None or chars <= self.target_chars)):
                 projection.messages = combined
                 projection.report.update(summary="used", after_tokens=after, chars=chars, after_chars=chars, reduced=True)
             else:
@@ -258,7 +269,7 @@ class ContextWindow:
 
     def _archive_active(self, system, groups, active, available, trigger, target):
         """Shrink complete exchanges oldest first. No quadratic reserialization."""
-        latest = next((i for i in reversed(range(len(active))) if active[i][0].get("tool_calls")), None)
+        latest = _latest_call(active)
         required = [system, *_flatten(active)]
         chars, tokens = size(required), self.meter.estimate(required)
         strategy = "history"
@@ -319,7 +330,7 @@ class ContextWindow:
 
     def _recent_active(self, system, groups, pruned, archived, available, target):
         """Keep host/user inputs in place and fill the remaining space newest first."""
-        latest = next((i for i in reversed(range(len(groups))) if groups[i][0].get("tool_calls")), None)
+        latest = _latest_call(groups)
         keep = [archived[i] if i == latest or group[0]["role"] != "assistant" else []
                 for i, group in enumerate(groups)]
         # A provider-requested archive boundary must never be undone on retry.
@@ -346,17 +357,21 @@ class ContextWindow:
         prior = _exchanges(history)
         tool_tokens = self.meter.estimate(tools)
         available = self.meter.policy.limit - tool_tokens
-        trigger = self.meter.policy.trigger - tool_tokens
-        target = self.target_chars // 2 if refocus else self.target_chars
+        by_tokens = self.work_target is not None and not refocus
+        trigger = (self.work_target if by_tokens else self.meter.policy.trigger) - tool_tokens
+        target = float("inf") if by_tokens else (self.target_chars // 2 if refocus else self.target_chars)
         before = size(original)
-        if not (trimmed or refocus or self.archive_until) and before <= target and self.meter.estimate(messages) <= trigger:
+        trim_prior = by_tokens and size(history) > self.target_chars
+        if (not (trimmed or refocus or self.archive_until or trim_prior)
+                and before <= target and self.meter.estimate(messages) <= trigger):
             return Projection(messages)
 
         def finish(result, strategy, *, fallback=False):
             after = size(result)
             return Projection(result, {
                 "before_chars": before, "after_chars": after, "chars": after, "tool_chars": size(tools),
-                "budget_chars": target, "reduced": after < before, "strategy": strategy,
+                "budget_chars": None if by_tokens else target, "reduced": after < before, "strategy": strategy,
+                "work_context_tokens": self.work_target if by_tokens else None,
                 "fallback": fallback, "fallback_reason": "half_budget_unavailable" if fallback else None,
                 "before_tokens": self.meter.estimate(original) + tool_tokens,
                 "after_tokens": self.meter.estimate(result) + tool_tokens,
@@ -378,17 +393,31 @@ class ContextWindow:
                         and (not self.scheduled or latest is None or any(m is latest for m in result))):
                     return finish(result, "refocus", fallback=used != target)
 
+        # Excess previous history must not prune the working set. In particular,
+        # a large *completed* turn may be dropped even if it fits the model.
         older = _prune_groups(prior)
-        active = _prune_groups(_exchanges(current))
+        active = _exchanges(current)
+        if by_tokens and not self.archive_until:
+            if self.meter.estimate([system, *current]) > trigger:
+                # Give the model one full look at the latest result before
+                # shortening it. Keep instructions and the entire call batch together.
+                latest = _latest_call(active)
+                pinned = [g for i, g in enumerate(active) if i == latest or g[0]["role"] != "assistant"]
+                keep = latest if self.meter.estimate([system, *_flatten(pinned)]) <= trigger else None
+                active = _prune_groups(active, keep=keep)
+        else:
+            active = _prune_groups(active)
         pruned = [system, *_flatten(older), *_flatten(active)]
-        if not (trimmed or self.archive_until) and size(pruned) <= target and self.meter.estimate(pruned) <= trigger:
+        if (not (trimmed or self.archive_until or trim_prior)
+                and size(pruned) <= target and self.meter.estimate(pruned) <= trigger):
             return finish(pruned, "prune")
 
         pruned_active = active.copy()
         strategy = self._archive_active(system, groups, active, available, trigger, target)
         required = [system, *_flatten(active)]
-        if self.scheduled and (size(required) > target or self.meter.estimate(required) > available):
-            active = self._recent_active(system, groups, pruned_active, active, available, target)
+        recent_budget = trigger if by_tokens else available
+        if self.scheduled and (size(required) > target or self.meter.estimate(required) > recent_budget):
+            active = self._recent_active(system, groups, pruned_active, active, recent_budget, target)
             required = [system, *_flatten(active)]
             strategy = "archive"
         if self.archive_until or self.meter.estimate(required) > available:
@@ -404,9 +433,10 @@ class ContextWindow:
         if trimmed or history or strategy != "history":
             index = {"role": "user", "content": json.dumps(snapshot or state(), ensure_ascii=False)}
             if (not self.scheduled or size(required) + size([index]) <= target) and (
-                    self.meter.estimate([*required, index]) <= available):
+                    self.meter.estimate([*required, index]) <= recent_budget):
                 required.insert(1, index)
-        recent = self._recent_history(older, required, trigger, target)
+        history_target = size(required) + self.target_chars if by_tokens else target
+        recent = self._recent_history(older, required, trigger, history_target)
         result = [system, *recent, *required[1:]]
         if self.meter.estimate(result) > available:
             recent, result = [], required

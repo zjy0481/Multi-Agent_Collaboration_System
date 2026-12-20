@@ -85,11 +85,17 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                            'current terms. Wait for the required confirmations before updating the task.',
         }[payload['recheck']['action']]}
     if purpose == 'task.replan':
+        submission = ''
+        if payload.get('task', {}).get('terms', {}).get('verification') == 'tests':
+            submission = (' For the test owner, reuse passing receipts and direct submission via '
+                          'submit_with_evidence with verification_receipt_ids and evidence_versions for '
+                          'tested dependencies. Reviewers use review_result.')
         return {'replan': ('Check the blocker and current assignment. If can_resume, call resume_work with '
                            'next_step to continue from the checkpoint. Additional guidance is optional: '
                            'completed, expected_result, verification and deferred. Preserve all criteria. '
                            'For changed terms propose a revision of this exact task with normal confirmations. '
-                           'A progress message alone does not resume work. Do not authorize on behalf of others.')}
+                           'A progress message alone does not resume work. Do not authorize on behalf of others.'
+                           + submission)}
     if payload.get('acceptance_needed'):
         return {'acceptance': ('Use get_goal to check all required outputs and update_goal_acceptance for the '
                                'original assignment. Close only when the complete current scope has passed review.')}
@@ -135,7 +141,18 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
     if purpose in ('task.assigned', 'task.ready', 'task.updated', 'task.returned'):
         task = payload.get('task', {})
         if actor_id is not None and task.get('terms', {}).get('owner_id') == actor_id:
-            return {'delivery': (_execution_environment(sandbox) +
+            verification = ''
+            submit = 'submit_with_evidence with verification_receipt_ids or submit_result'
+            if task['terms'].get('verification') == 'tests':
+                verification = ('Start from current_work.inputs and test_receipts. Use run_validation inputs with '
+                                'version_id alone to preserve source paths. Run missing acceptance checks first. '
+                                'Read source for specific gaps or failures. After passing, check exports and '
+                                'published_versions to finish missing deliverables. ')
+                submit = 'submit_with_evidence with verification_receipt_ids and any tested dependency evidence_versions'
+                if browser:
+                    browser += (' For required screenshots, write /scratch/qa/page.png and set run_validation '
+                                'exports=["qa/page.png"]. Publish saved or reused paths, never print image bytes.')
+            return {'delivery': (_execution_environment(sandbox) + verification +
                                  'Use get_current_work for the active revision, authorized inputs and next action. '
                                  'For code, start with one verifiable change and a focused test. '
                                  'Reuse existing receipts and extend the result incrementally. '
@@ -157,8 +174,7 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
                                  'When ready, publish the exact result and evidence to required readers. For executable '
                                  'checks, use run_validation '
                                  'or verify_package on these versions and inspect passed and assertion coverage. '
-                                 'Use prepare_delivery if needed, then submit_with_evidence with verification_receipt_ids '
-                                 'or submit_result for this revision before running optional checks. '
+                                 f'Use prepare_delivery if needed, then {submit} for this revision before running optional checks. '
                                  'When the requester asked for a visible draft, use share_with_operator when publishing '
                                  'or preview_version_ids when submitting. Choose only the files intended for the requester. '
                                  'Disclose any remaining acceptance gaps and yield to the reviewer.' + browser)}

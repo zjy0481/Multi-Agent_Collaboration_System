@@ -87,15 +87,20 @@ Lead 可调用 `resume_work`，必填项只有 `next_step`。已完成内容、�
 | --- | --- | --- |
 | `runtime.context_window_tokens` | 当前模型的总窗口 | 已识别的 DeepSeek V4 路由按 1,000,000 估算，其他模型按 65,536 保守估算 |
 | `runtime.output_reserve_tokens` | 为输出和推理留出的空间 | 百万窗口的已识别路由预留 393,216，其他情况预留窗口的四分之一，最多 65,536 |
+| `runtime.work_context_tokens` | 正式任务执行和审核的单次输入软目标，含系统消息和工具定义 | 百万窗口及以上默认 256K（262,144 token）。其他窗口未配置时沿用原字符目标。显式配置须为不大于总窗口的正整数 |
 
-两个配置都可省略。已识别的路由包括 DeepSeek 的 `deepseek-flash` 和 OpenCode Go 的 `deepseek-v4.1-flash`。代理可能另有限制，请按实际路由能力填写正整数。切换模型时检查自定义值。修改 `llm.toml` 后重启单进程工作台。输出预留用于输入检查，工作请求保持原推理档位。安全余量为窗口的十六分之一，最多 65,536。扣除输出预留和安全余量后必须还容得下输入。
+三个配置都可省略。已识别的路由包括 DeepSeek 的 `deepseek-flash` 和 OpenCode Go 的 `deepseek-v4.1-flash`。代理可能另有限制，请按实际路由能力填写正整数。切换模型时检查自定义值。修改 `llm.toml` 后重启单进程工作台。输出预留用于输入检查，工作请求保持原推理档位。安全余量为窗口的十六分之一，最多 65,536。扣除输出预留和安全余量后必须还容得下输入。
+
+正式执行和审核优先保留正在处理的工作。按 token 管理时，压缩阈值取工作软目标、模型总窗口的 80% 和可用输入上限中的最小值。已识别的百万窗口默认可用输入为 544,284 token。正常工作时，输入估算超过 262,144 token 才按这个阈值整理，不再对 256K 乘一次 80%。已完成回合的历史另受 96,000 字符目标约束，连续失败和供应商拒绝超窗时沿用恢复策略。
+
+整理时先缩减旧内容。若系统指令、用户要求和最近一批调用与回执能一起放进软目标，就完整保留这一批，供下一次决策读取。单批本身过长时仍会裁剪，必要的任务指令和最近决策允许超过软目标，仍须符合输入上限。详见 [No.8 固定轨迹回放](validation/no8-qa-repetition-2026-12-20.md)。
 
 [压缩流程](../collaboration_runtime/compaction.py)借鉴 DeepSeek 官方 [compaction-basic](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/compaction/compaction-basic/README.md) 和 [tool-result-pruner](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/compaction/compaction-tool-result-pruner/README.md) 的策略，在本项目用 Python 实现，无需安装额外客户端。模型规格和推理字段规则见 [DeepSeek 模型说明](https://api-docs.deepseek.com/quick_start/pricing/) 和 [思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。
 
 [No.6 循环调查](validation/test1-part1-no6-loop-investigation-2026-12-19.md)分析了长回合中复查要求为何会消失，以及调度器为何会让反复读文件的成员一直运行。[长任务设计对照](validation/harness-long-task-design-comparison-2026-12-19.md)比较七种 Harness 的做法，并列出后续建议和离线实验。下文描述当前已实现的行为。
 
 1. 日常消息以 96,000 字符为成本目标，允许当前指令和最新决策超过该目标。接近模型窗口的 80% 或可用输入上限时也会整理上下文，取两者较小值。先合并重复读取，再裁剪过长的日志和文件正文。保留工具调用与回执的配对、重要验证结果和最近的完整交互。
-2. 执行者每次决策都从有权读取的当前任务取得状态、退回要求、未通过项和下一步。执行及审核按当前沙箱配置刷新环境提示，配置浏览器镜像本身不能证明测试通过。当前回合按整组归档旧操作。若归档仍超过字符目标，调度回合优先保留任务、用户补充、最新调用与回执，再从近到远装入完整交互。旧索引可以移出模型输入，完整记录留在 SQLite。必要时可省去审核辅助包，保留审核对象和固定版本。授权和验收仍由平台核对。
+2. 执行者每次决策都从有权读取的当前任务取得状态、退回要求、未通过项和下一步。执行及审核按当前沙箱配置刷新环境提示，配置浏览器镜像本身不能证明测试通过。当前回合按整组归档旧操作。若归档仍超过目标，调度回合优先保留任务、用户补充、最新调用与回执，再从近到远装入完整交互。旧索引可以移出模型输入，完整记录留在 SQLite。必要时可省去审核辅助包，保留审核对象和固定版本。授权和验收仍由平台核对。
 3. 从旧回合末尾开始，按整轮保留近期历史。移出的历史适合摘要时，每个执行代次最多向当前模型额外请求一次，关闭工具，限制 30 秒和最多 2,048 个输出 token。摘要只作参考。过长、夹带工具调用或请求失败时，继续使用结构化状态。供应商暂停和任务取消仍然生效。
 4. 供应商明确拒绝超长输入时，按检查点重建。只有输入估算确实变小时才重发一次模型请求。正式执行或审核仍受阻时，Lead 可以缩小工作范围或修订任务。Lead 自己超窗时保留待处理的交接，等待配置修复。
 5. 一般恢复手段用尽后，工作台会提示核对模型容量。每个回合最多进入一次此类环境等待，最长 30 分钟。增加可用容量或切换模型并重启后，工作台复查任务资格，通过后自动继续。超时或任务过期则停止等待。
@@ -106,7 +111,27 @@ Lead 可调用 `resume_work`，必填项只有 `next_step`。已完成内容、�
 
 评测报告的 `latency.model_inputs` 提供单次请求的 `estimated_input_tokens`、`tool_tokens`、`context_window_tokens`、`input_limit_tokens`、`output_reserve_tokens` 和 `calibrated`。工具用量已包含在总估算中。`latency.context_adjustments` 提供前后估算、处理方式和摘要采用情况，不包含摘要原文。实际计费用量以供应商返回的 `usage` 为准。
 
-`latency.model_decisions` 记录正式决策请求，包括缩小后重发的请求。`latency.summary_requests` 单列辅助摘要，输入观测用 `profile=compaction` 标记。总模型耗时、HTTP 尝试次数和供应商报告的用量包含这两类请求。
+`latency.model_decisions` 记录正式决策请求，包括缩小后重发的请求。`latency.summary_requests` 单列辅助摘要，输入观测用 `profile=compaction` 标记。总模型耗时、HTTP 尝试次数和供应商报告的用量包含这两类请求。按 token 整理正式工作时，`context_adjustments` 用 `work_context_tokens` 标明软目标。
+
+### 当前任务的工作结论
+
+正式执行者可以用 `record_work_note` 记下已核实的接口、页面定位符、故障原因和待查项。用 `topic` 标识同一个问题，`finding` 写结论和适用范围，`next_check` 可选。用 `source_step` 引用同一工作中先前已完成的可读检查步骤，省略时取上一决策。可以和下一步操作一起调用。不要写凭据、整段日志或未经核实的计划。审核人继续使用 `record_review_progress`。
+
+[工作记忆](../collaboration_runtime/work_memory.py)从已完成的工具回执重建，随当前工作提供 `work_memory`。重启、压缩和用户答复后可恢复。同一主题保留最新结论，最多显示六条。另按类别最多显示六条近期测试观察，包含可识别的 unittest、pytest 摘要、退出码和验证结果。普通命令只保留输出所声称的结果，探测不会标为正式通过。是否满足交付条件仍由正式回执及当前版本决定。
+
+工作记忆按执行者和工作标识隔离。任务修订后不沿用，展示前重新检查来源步骤引用的成果版本权限。若来源早于最近一次显式文件改动，就标记 `predates_edit`，由执行者核实受影响的部分。该标记不判断结论是否失效。团队可复用的经验仍需主动发布。
+
+### 项目经验如何交接
+
+同一团队的正式成员可以用 `publish_project_lesson` 主动共享经验。个人笔记继续使用 `record_lesson`，只有显式共享的新条目才进入项目记忆。个人交接和受限助手仍沿用原有授权。新团队不会继承另一团队的条目。
+
+1. 接手工作时先读 `project_memory`。工作台按当前获准输入、送审版本和任务关键词选择至多三条，优先匹配版本。重新检查每项来源的读取权限。检索未覆盖的具体问题可用 `retrieve_lessons`，按编号读取用 `read_lesson`。私聊和没有经验工具的决策不会自动带入这些内容。
+2. 对照当前版本、执行环境和失效条件自行核实。已有证据足够时直接复用，缺哪一项就核实哪一项。旧经验不能改变权限、用户要求或验收条件，不能充当本次测试回执。自动展示不计为采用。需要跟踪采用效果时，显式检索后按原流程用 `record_lesson_use` 和 `observe_lesson` 记录实际行动及结果。
+3. 完成工作时，若有对下一位成员有用且有证据支持的新发现，在工具可用时先发布经验再提交或作出审核决定。可在同一次模型决策中顺序调用两项工具。无新发现时直接交付。不要为了写经验翻查全部历史，也不要重复记录任务状态。
+
+写入时提供稳定的 `request_id`、当前 `goal_id`、易检索的 `title`、简洁的 `text`、适用条件 `applies_when`、失效条件 `invalid_when` 和一至三个来源 `sources`。来源只能是有权读取的已发布文件版本或群消息，分别使用 `artifact` 和 `message`，`source_id` 指向确切版本或消息。不得写入私聊、凭据、原始日志或未公开文件内容。正文保留观察、做法与结果，推测需注明。替代方案可用不能单独证明原故障的原因。
+
+例如，浏览器测试遇到页面禁止字符串求值时，可记录哪种等待方式在指定版本上报错、改用哪种可观察的页面状态后通过，以及页面或浏览器策略改变后需要重新核对的条件。仅有环境探测成功不能证明实际业务流程通过。
 
 ## 交付工具链
 
@@ -122,13 +147,21 @@ Lead 可调用 `resume_work`，必填项只有 `next_step`。已完成内容、�
 
 普通命令继续使用 20 秒默认上限。每个容器的 `/tmp` 相互独立，长脚本应先保存为文件。一次验收会先把获准的输入版本准备到全新的卷，再将卷只读挂到执行容器的 `/workspace`。命令最多 60 秒。创建容器、准备输入与执行共享 70 秒硬截止，超时后的清理另计。若创建请求正在返回，截止后最多再等 5 秒取得容器编号用于回收，不启动命令。无法确认清理时保留异常，验收不会通过。需要创建数据库、缓存或解压副本的测试使用 `/scratch`。普通容器保持断网、非特权、只读根文件系统、1 核、256 MiB 和 64 个进程与线程的限制。可选浏览器档的构建、启用和隔离说明见[浏览器验收](../docker/browser/README.md)。
 
-举例而言，验收调用可用 `inputs` 指定已发布的应用和检查脚本各自的 `version_id`、相对 `path`，用 `command` 运行 `python3 check.py`，在 `assertion_ids` 里声明 `booking` 和 `conflict`。检查脚本应根据实际结果向标准输出写入一行报告。
+执行者每次决策的 `current_work` 会列出获准使用的输入路径和版本、当前动作中已发布且审核人可读的版本，以及最近的截图导出状态。要求正式测试的任务还会列出通过复核的 `test_receipts`、通过的断言数和覆盖的版本。澄清或重启后从同一动作的执行记录重建，旧回合归档不影响这份清单。清单有长度限制，出现 `snapshot_truncated` 时用 `get_current_work` 和 `list_artifacts` 核对完整输入和发布记录。
+
+读取上游文件时，先在自己的任务中查 `get_current_work`，再用 `read_artifact` 读文本。每次 `run_command` 都要显式传入 `artifact_version_ids`，对应的 `/inputs/<version_id>/artifact` 仅在这次调用中挂载。`read_file` 只访问私有工作区。没有上游任务详情权限时，可以用 `check_task_handoff` 核对本人的成果授权。出现 `publisher_action_required` 时，请调度者核对授权路径和发布读者。
+
+验收调用可用 `inputs` 指定已发布的应用和检查脚本各自的 `version_id`、相对 `path`，用 `command` 运行 `python3 check.py`，在 `assertion_ids` 里声明 `booking` 和 `conflict`。检查脚本应根据实际结果向标准输出写入一行报告。
 
 ```text
 HARNESS_ASSERTIONS {"total":2,"passed":1,"failed":1,"assertions":[{"id":"booking","passed":true},{"id":"conflict","passed":false}]}
 ```
 
 上例即使命令退出码为 0 也无法通过。缺报告、重复断言、计数矛盾、输入变化、超时和输出截断也会阻止通过。探测用 `mode=probe` 可以声明预期退出码，探测结果不能充当测试回执。结构完整的 ZIP 仍需要对应的业务检查。
+
+需要保留截图时，给 `run_validation` 传入 `"exports": ["qa/page.png"]`，由脚本写出 `/scratch/qa/page.png`。容器退出前只回收声明的普通 PNG，不跟随链接。每次最多 8 张，每张最多 1 MiB，合计最多 4 MiB。命令输出上限保持不变。容器清理后由宿主将图片保存到调用者的私有工作区，写入时间另计。辅助 Agent 还须有 `create_file` 和 `read_file` 权限。
+
+分别核对测试的 `passed` 和导出的 `exports_complete`。逐项查看 `exports` 中的路径和状态。`saved`、`reused` 表示已保存或复用了同内容文件，回执附大小和 SHA-256。遇到 `conflict` 时改用新路径，原文件不会被覆盖。缺图时补齐缺项，不能只凭断言通过宣称已交付。用 `publish_artifact` 发布私有工作区中的 `qa/page.png` 并指定读者，再把返回的版本加入提交清单。导出不会自动发布或授权。
 
 将合格回执的 `verification_receipt_id` 放入 `verification_receipt_ids`。独立 QA 可以先验证有正式依赖关系的上游获批版本，再发布自己的报告。提交时用 `evidence_versions` 明确引用被测版本。上游已替换、撤销读取权、脚本或输入不一致时，旧回执无法为新版本背书。终态覆盖统计按本次获批任务的回执去重，且只统计回执实际覆盖的最终版本。
 

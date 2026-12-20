@@ -67,6 +67,8 @@ def test_get_task_not_found_has_uniform_recovery_guidance():
     assert all(result == results[0] for result in results)
     assert results[0]["status"] == 404
     assert "list_delegation" in results[0]["next_action"]
+    assert "get_current_work" in results[0]["next_action"] and "check_task_handoff" in results[0]["next_action"]
+    assert "task details" in results[0]["next_action"] and "version_id" in results[0]["next_action"]
     assert "Lead" in results[0]["next_action"] and "Repeating" in results[0]["next_action"]
     schema = next(item["function"] for item in tool.tools_for("session") if item["function"]["name"] == "list_delegation")
     assert "automatically" in schema["parameters"]["properties"]["compact"]["description"]

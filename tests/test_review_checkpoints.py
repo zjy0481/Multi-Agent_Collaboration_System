@@ -1,6 +1,7 @@
 """Review decisions run through the real scheduler and execution journal."""
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from test_collaboration import OPERATOR, auth, send, snapshot
@@ -70,6 +71,38 @@ def test_checkpoint_preserves_findings_and_limits_tools_only_until_a_focused_che
         assert not model.lead
         assert ok(client.get(f"{base}/tasks/{model.task}", headers=auth(token)))["status"] == "accepted"
         assert len(rows(client, queue, "SELECT * FROM task_reviews")) == 1
+
+
+@pytest.mark.parametrize("note_first", [False, True])
+def test_mixed_progress_batch_rejects_note_without_aborting_review(tmp_path, note_first):
+    class Mixed(Reviewer):
+        def check(self, n, payload, names):
+            if n == 1:
+                return tool("list_artifacts", "inspect", {})
+            if n == 2:
+                assert payload["review_state"]["checkpoint"]
+                first, second = tool("get_task", "task", {"task_id": self.task}), progress(n)
+                if note_first:
+                    first, second = second, first
+                first["tool_calls"] += second["tool_calls"]
+                return first
+            if n == 3:
+                assert payload["review_state"]["checkpoint"]
+                return progress(n)
+
+    model, sandbox = Mixed(), MemorySandbox()
+    with TestClient(service(tmp_path, model, sandbox)) as client:
+        queue, base, token, _ = setup(client, model, sandbox, window=1)
+        run_until_idle(client, queue)
+        receipts = rows(client, queue, """SELECT name, result FROM execution_receipts
+            WHERE name IN ('record_review_progress', 'get_task') ORDER BY step, position""")
+        assert len(receipts) == 3
+        task = next(r for r in receipts if r["name"] == "get_task")
+        assert json.loads(task["result"])["ok"]
+        rejected, accepted = [json.loads(r["result"]) for r in receipts if r["name"] == "record_review_progress"]
+        assert not rejected["ok"] and "alone" in rejected["error"]
+        assert accepted["ok"]
+        assert ok(client.get(f"{base}/tasks/{model.task}", headers=auth(token)))["status"] == "accepted"
 
 
 def test_no6_uninterrupted_tool_calls_must_yield_to_lead_then_resume(tmp_path):

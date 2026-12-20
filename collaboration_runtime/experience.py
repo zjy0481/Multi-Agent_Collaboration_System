@@ -1,4 +1,4 @@
-"""Owner-scoped lessons, explicit cross-goal handoffs, and adoption evidence.
+"""Personal and explicitly shared project lessons, handoffs and adoption evidence.
 
 This module is deliberately self-contained.  It reads team membership, goals,
 artifact ACLs and assistant forks through the existing services, but owns its
@@ -16,7 +16,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from .artifacts import ArtifactError, ArtifactNotFound
 from .collaboration import (
@@ -29,6 +29,7 @@ from .collaboration import (
     _now,
 )
 from .local_auth import Principal
+from .observation import message_filter
 from .teams import TeamConflict, TeamNotFound
 from .workspace import ASSISTANT_EXPERIENCE_TOOLS, WorkspaceNotFound
 
@@ -53,6 +54,36 @@ class RecordLessonInput(Command):
     sources: SourceList
     applies_when: Text
     invalid_when: Text
+
+
+LessonText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ProjectLessonInput(RecordLessonInput):
+    """An explicit new team publication. Never widen a personal lesson's ACL."""
+
+    title: LessonText = Field(max_length=100, description="Specific topic and searchable task terms.")
+    text: LessonText = Field(max_length=450, description="Observed symptom, tested action and result. Label uncertainty.")
+    sources: list[LessonSource] = Field(min_length=1, max_length=3,
+                                       description="Exact published versions or group messages supporting the lesson.")
+    applies_when: LessonText = Field(max_length=180, description="When the action applies and what to check first.")
+    invalid_when: LessonText = Field(max_length=180, description="Changes or counterexamples that invalidate the advice.")
+
+    @model_validator(mode="after")
+    def safe_for_sharing(self):
+        text = "\n".join((self.title, self.text, self.applies_when, self.invalid_when))
+        if message_filter(None, None)(text) != text:
+            raise ValueError("Omit credentials from shared lessons")
+        return self
+
+
+def _topics(text):
+    """Small bilingual keyword index, including adjacent Han characters without a tokenizer."""
+    words = set(re.findall(r"[a-z][a-z0-9_]{2,}", text.casefold()))
+    words.difference_update("this that when with from then have into your task file work must only "
+                            "the and for are all can not use you how new null".split())
+    words.update(re.findall(r"(?=([\u3400-\u9fff]{2}))", text))
+    return words
 
 
 class RetrieveLessonsInput(Command):
@@ -164,6 +195,9 @@ class ExperienceService:
             );
             CREATE INDEX IF NOT EXISTS experience_lessons_owner
                 ON experience_lessons(team_id, owner_id, goal_id);
+            CREATE TABLE IF NOT EXISTS experience_project_lessons (
+                lesson_id TEXT PRIMARY KEY REFERENCES experience_lessons(id)
+            );
             CREATE TABLE IF NOT EXISTS experience_handoffs (
                 id TEXT PRIMARY KEY,
                 team_id TEXT NOT NULL REFERENCES teams(team_id),
@@ -337,7 +371,9 @@ class ExperienceService:
 
     def _lesson_row(self, team_id, lesson_id):
         row = self.db.execute(
-            "SELECT * FROM experience_lessons WHERE team_id = ? AND id = ?", (team_id, lesson_id),
+            """SELECT l.*, p.lesson_id AS project FROM experience_lessons l
+               LEFT JOIN experience_project_lessons p ON p.lesson_id=l.id
+               WHERE l.team_id=? AND l.id=?""", (team_id, lesson_id),
         ).fetchone()
         if row is None:
             raise TeamNotFound("Lesson not found")
@@ -451,7 +487,7 @@ class ExperienceService:
             "created_at": lesson_row["created_at"],
         }
         if handoff is None:
-            result["access"] = "owner"
+            result["access"] = "project" if lesson_row["project"] else "owner"
             return result
         _, versions = self._handoff_ids(handoff)
         result.update(
@@ -475,10 +511,12 @@ class ExperienceService:
         """Return authorized and source-readable candidates before matching."""
         result = []
         rows = self.db.execute(
-            "SELECT * FROM experience_lessons WHERE team_id = ? ORDER BY rowid", (caller.team_id,),
+            """SELECT l.*, p.lesson_id AS project FROM experience_lessons l
+               LEFT JOIN experience_project_lessons p ON p.lesson_id=l.id
+               WHERE l.team_id=? ORDER BY l.rowid""", (caller.team_id,),
         ).fetchall()
         for lesson_row in rows:
-            if caller.kind == "member" and lesson_row["owner_id"] == caller.member_id:
+            if caller.kind == "member" and (lesson_row["owner_id"] == caller.member_id or lesson_row["project"]):
                 try:
                     for source in self._sources(lesson_row):
                         self._check_source(caller, source)
@@ -497,6 +535,50 @@ class ExperienceService:
                 except (TeamNotFound, ArtifactError):
                     continue
                 result.append((lesson_row, handoff))
+                break
+        return result
+
+    def project_memory(self, session_id, goal_id, task_text, *, version_ids=()):
+        """Read-only model projection. No retrieval/use claim and no durable copy in the turn."""
+        member = self.collaboration.auth.member(session_id)
+        if member is None:
+            return []
+        caller = self._caller(member.team_id, session_id)
+        if goal_id:
+            try:
+                self._goal(member.team_id, goal_id, caller)
+            except TeamNotFound:
+                return []
+        words = _topics(task_text)
+        versions = set(version_ids)
+        ranked = []
+        rows = self.db.execute("""
+            SELECT l.* FROM experience_lessons l JOIN experience_project_lessons p ON l.id=p.lesson_id
+            WHERE l.team_id=? ORDER BY l.rowid DESC
+        """, (member.team_id,))
+        for row in rows:
+            score = len(words & _topics(row["title"] + " " + row["applies_when"]))
+            try:
+                sources = self._sources(row)
+            except ArtifactError:
+                continue
+            pinned = any(src["kind"] == "artifact" and src["source_id"] in versions for src in sources)
+            if sources and (pinned or score):
+                ranked.append(((pinned, score, row["goal_id"] == goal_id), row, sources))
+        result, seen = [], set()
+        for _, row, sources in sorted(ranked, key=lambda entry: entry[0], reverse=True):
+            key = (row["title"], row["text"], row["applies_when"], row["invalid_when"])
+            if key in seen:
+                continue
+            try:
+                for source in sources:
+                    self._check_source(caller, source)
+            except (TeamNotFound, ArtifactError, CollaborationInvalid):
+                continue
+            seen.add(key)
+            item = {k: row[k] for k in ("id", "goal_id", "title", "text", "applies_when", "invalid_when")}
+            result.append({**item, "sources": sources})
+            if len(result) == 3:
                 break
         return result
 
@@ -541,11 +623,18 @@ class ExperienceService:
     def record_lesson(self, team_id, caller_session_id, body: RecordLessonInput):
         if not isinstance(body, RecordLessonInput):
             body = RecordLessonInput.model_validate(body)
+        return self._record(team_id, caller_session_id, body, project=False)
+
+    def publish_project_lesson(self, team_id, caller_session_id, body: ProjectLessonInput):
+        return self._record(team_id, caller_session_id, ProjectLessonInput.model_validate(body), project=True)
+
+    def _record(self, team_id, caller_session_id, body, *, project):
+        operation = "publish_project_lesson" if project else "record_lesson"
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             caller = self._caller(team_id, caller_session_id)
             self._require_member(caller)
-            digest, replay = self._replay(team_id, caller.key, "record_lesson", body)
+            digest, replay = self._replay(team_id, caller.key, operation, body)
             if replay is not None:
                 lesson = self._lesson_row(team_id, replay["lesson_id"])
                 self._lesson_view(caller, lesson)
@@ -553,6 +642,10 @@ class ExperienceService:
             goal = self._goal(team_id, body.goal_id, caller)
             for source in body.sources:
                 self._check_source(caller, source.model_dump())
+                if project and source.kind == "message" and not self.db.execute("""
+                    SELECT 1 FROM team_messages WHERE team_id=? AND id=? AND recipient_id IS NULL
+                """, (team_id, source.source_id)).fetchone():
+                    raise CollaborationInvalid("Project lessons require group messages or published versions")
             lesson_id = uuid4().hex
             title = (body.title or body.text.splitlines()[0])[:120]
             record = {
@@ -584,7 +677,10 @@ class ExperienceService:
                 "owner_id": caller.member_id,
                 "created_at": record["created_at"],
             }
-            self._save_receipt(team_id, caller.key, "record_lesson", body.request_id, digest, receipt)
+            if project:
+                self.db.execute("INSERT INTO experience_project_lessons VALUES (?)", (lesson_id,))
+                receipt["access"] = "project"
+            self._save_receipt(team_id, caller.key, operation, body.request_id, digest, receipt)
             return receipt
 
     def handoff_lessons(self, team_id, caller_session_id, body: HandoffLessonsInput):
@@ -999,14 +1095,17 @@ class ExperienceTools:
     """Model-tool adapter for the same service used by HTTP."""
 
     READ_TOOLS = {
-        "retrieve_lessons": (RetrieveLessonsInput, "Retrieve only lessons owned by you or explicitly handed "
-                                                  "off to this execution identity and target goal."),
-        "read_lesson": (ReadLessonTool, "Read one lesson by ID when it is owned by you or explicitly handed off."),
+        "retrieve_lessons": (RetrieveLessonsInput, "Find authorized personal, shared project or handed-off lessons. "
+                                                   "Assistants require an explicit handoff."),
+        "read_lesson": (ReadLessonTool, "Read an authorized lesson by ID for this goal."),
         "read_handoff": (ReadHandoffTool, "Read one handoff addressed to you or sent by you, including only "
                                          "artifact versions that remain readable."),
     }
     MEMBER_TOOLS = {
         **READ_TOOLS,
+        "publish_project_lesson": (ProjectLessonInput, "Share a reusable, verified lesson with team members who "
+                                   "can read all sources. No private text, credentials, raw logs or task status. "
+                                   "Call before submission or review, in the same batch when possible."),
         "record_lesson": (RecordLessonInput, "Record a personal lesson with evidence references, applicability "
                                             "and invalidation conditions."),
         "handoff_lessons": (HandoffLessonsInput, "Hand off owned lessons and/or authorized artifact versions to "
@@ -1106,6 +1205,8 @@ class ExperienceTools:
                 body = model.model_validate(arguments)
                 if name == "record_lesson":
                     result = self.service.record_lesson(actor.team_id, session_id, body)
+                elif name == "publish_project_lesson":
+                    result = self.service.publish_project_lesson(actor.team_id, session_id, body)
                 elif name == "retrieve_lessons":
                     result = self.service.retrieve_lessons(actor.team_id, session_id, body)
                 elif name == "handoff_lessons":

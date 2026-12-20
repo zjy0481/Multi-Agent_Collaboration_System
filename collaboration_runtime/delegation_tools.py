@@ -92,7 +92,7 @@ TOOLS = {
     "get_proposal": (ReadProposalTool, "Read a proposal and the confirmations for a version you can access."),
     "get_task": (ReadTaskTool, "Read a task and its current or specified revision."),
     "check_task_handoff": (CheckTaskHandoffTool, "Preview an upstream handoff's link and input access and find jointly readable approved evidence. This does not grant access or approve work."),
-    "submit_result": (SubmitResultTool, "As the current task owner, submit exact published version IDs and evidence for the expected revision."),
+    "submit_result": (SubmitResultTool, "As owner, submit exact published version IDs and evidence for the expected revision. For verification=tests use submit_with_evidence instead."),
     "review_result": (ReviewResultTool, "As the designated reviewer, decide an exact pending submission. Provide evidence per 1-based acceptance criterion; a return needs expectations and recheck items."),
     "list_delegation": (ListDelegationTool, "List visible goals, proposals and tasks. Filters select the compact view; no arguments returns the full view."),
 }

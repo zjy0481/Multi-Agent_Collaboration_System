@@ -44,7 +44,7 @@ class AcceptanceUpdateInput(Command):
     expected_revision: Version
     required_deliveries: Annotated[list[RequiredDeliveryInput], Field(
         min_length=1, max_length=100,
-        description="One item per task_id; submit multiple files for a task through submit_result.",
+        description="One item per task_id. Include multiple files in the same task submission.",
     )]
 
     @field_validator("required_deliveries")
@@ -121,7 +121,8 @@ TOOLS = {
     "update_goal_acceptance": (
         UpdateGoalAcceptanceTool,
         "As Lead, publish a new required-delivery revision for an active goal. Use one item per task_id; "
-        "submit multiple files through submit_result.",
+        "As Lead, publish a new required-delivery revision for an active goal. Use one item per task_id "
+        "even when the task submission includes multiple files.",
     ),
     "close_goal": (
         CloseGoalTool,
@@ -1416,7 +1417,8 @@ class GoalLifecycle:
             errors = validation_feedback(exc, TOOLS[name][0])
             if any(item["code"] == "duplicate_required_task" for item in errors):
                 return {"ok": False, "status": 422, "errors": errors,
-                        "error": "Use one required delivery per task_id; submit multiple files through submit_result"}
+                        "error": ("Use one required delivery per task_id. Submit files together via "
+                                  "submit_with_evidence for verification=tests or submit_result for ordinary tasks.")}
             if any(item["code"] == "close_evidence_exclusive" for item in errors):
                 return {"ok": False, "status": 422, "error":
                         "confirmation and final_version_ids are mutually exclusive; use only one"}
