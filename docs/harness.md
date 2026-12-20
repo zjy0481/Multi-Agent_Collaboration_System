@@ -31,6 +31,18 @@
 
 [恢复记录](../collaboration_runtime/recovery.py)和调度状态在同一事务内更新。收到答复或授权结果会创建新投递，同一正式工作继承累计步数、恢复记录和工具回执。已发送消息和已发布版本会核对先前回执。文件、受众、任务修订或明确要求创建新版本发生变化时重新判断。等待已落库、工具回执尚未写完就重启时，平台按问题或授权事实还原等待。正式提交和审核与工具回执在同一事务内持久化。
 
+### 活跃目标没有后续安排时
+
+每轮巡检先恢复已有派工、提案、审核、结案和重试。若目标仍处于活跃状态，[静默检查](../collaboration_runtime/goal_idle.py)会在首次观察到没有安排后计时。相同任务状态保持至少 30 秒后，下一轮巡检给 Lead 投递一次正式的 `goal.plan`，附上可见的任务编号、修订和状态。Lead 可用 `check_task_handoff` 排查依赖，通过正式提案协调修订。平台不会代替成员确认、审核或扩大文件权限。
+
+有在途投递、待答问题、授权、环境等待、预算暂停、计划重试或待核对的外部操作时，不发起协调。领取前再次核对。目标与任务修订、任务状态和提案变更决定是否出现新的协调事项。重复巡检、重启和普通聊天均不重置同一事项的重试额度。重启后尚未发出的提醒重新观察 30 秒，已投递的提醒按原记录恢复。
+
+### 在正式回合接收纠正和补充
+
+[工作消息](../collaboration_runtime/work_updates.py)在每次正式决策前根据消息投递、工作标识和发送回执重建。成员回复某个工作的通知或该工作发出的消息时，平台可以将对应的纠正带回原工作。明确指定同一目标、投递给该成员的群内协调消息，以及回复本目标原始指派的群补充，也可以进入 `work_updates`。已通过实时输入队列接收的补充不会再重复添加。
+
+模型每次最多看到六条，优先保留纠正、用户补充和协调消息中各自最新的一条，余下位置按时间从近到远选取，最终按时间顺序展示。有省略时，`work_updates_omitted` 给出省略条数。每条最多展示 600 字符，可凭消息编号读取全文。恢复重试及压缩上下文时保留这些字段。每次读取都检查接收人和可见性，定向纠正标记为私密。原投递仍按原来的权限处理。聊天不会因此获得确认提案、提交或审核的权限。
+
 ### 等待和预算
 
 | 请求类别 | 单次 HTTP 等待阈值 | 单次模型决策总预算 |
@@ -131,6 +143,8 @@ Lead 可调用 `resume_work`，必填项只有 `next_step`。已完成内容、�
 
 写入时提供稳定的 `request_id`、当前 `goal_id`、易检索的 `title`、简洁的 `text`、适用条件 `applies_when`、失效条件 `invalid_when` 和一至三个来源 `sources`。来源只能是有权读取的已发布文件版本或群消息，分别使用 `artifact` 和 `message`，`source_id` 指向确切版本或消息。不得写入私聊、凭据、原始日志或未公开文件内容。正文保留观察、做法与结果，推测需注明。替代方案可用不能单独证明原故障的原因。
 
+`publish_project_lesson` 的标题、正文分别限 100、450 字符，适用条件和失效条件各限 180 字符。参数校验失败时，工具返回字段位置、错误类型和修改建议。字段或来源列表超长时，另附实际长度及上限，不回显输入原文。
+
 例如，浏览器测试遇到页面禁止字符串求值时，可记录哪种等待方式在指定版本上报错、改用哪种可观察的页面状态后通过，以及页面或浏览器策略改变后需要重新核对的条件。仅有环境探测成功不能证明实际业务流程通过。
 
 ## 交付工具链
@@ -142,6 +156,8 @@ Lead 可调用 `resume_work`，必填项只有 `next_step`。已完成内容、�
 | 发布和检查 | `publish_artifact`、`run_validation`、`verify_package` | 绑定不可变版本、路径、哈希、执行权限、环境和测试命令，核对 ZIP 清单与声明的断言 |
 | 正式提交 | `prepare_delivery`、`submit_with_evidence` | 预检与提交时分别核对角色、修订、可读版本、依赖和验证回执。稳定的请求编号防止重复提交 |
 | 独立审核 | `record_review_progress`、`review_result` | 只有指定审核人可以对相应提交做正式决定。完成提交或审核后，同一批剩余调用会被跳过 |
+
+任务明确声明 `output_grants` 时，每位接收人都需要能读取本次送审中对应路径的文件。目录、同名文件的其他路径和压缩包名不能替代精确路径。例如 `app` 无法匹配 `app.zip`。预检和正式提交都会检查。若约定有误，请 Lead 发起正式修订。若文件缺少读者，由发布者发布可读的新版本。未声明的额外文件不会因此自动共享，已提交的历史版本不会被追溯改写。
 
 ### 验证回执如何使用
 
@@ -202,6 +218,7 @@ $env:RUN_LIVE_DELEGATION_TESTS = '0'
 $env:RUN_LIVE_FORK_TESTS = '0'
 $env:RUN_LIVE_SEARCH_TESTS = '0'
 $env:RUN_LIVE_COURSE_SEARCH_TESTS = '0'
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider --basetemp (Join-Path $run 'coordination') tests/test_output_grant_checks.py tests/test_approved_handoffs.py tests/test_goal_idle.py tests/test_work_updates.py tests/test_project_memory.py
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider --basetemp (Join-Path $run 'context') tests/test_compaction.py tests/test_context_management.py tests/test_context_window.py tests/test_long_work.py
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider --basetemp (Join-Path $run 'tests') tests/test_harness_pipeline.py tests/test_harness_wait_continuation.py tests/test_progress_budget.py tests/test_harness_queue.py
 node tests/test_harness_workbench.js
@@ -212,6 +229,17 @@ node tests/test_stream_workbench.js
 设置 `RUN_DOCKER_TESTS=1` 可加测容器边界。构建浏览器镜像后再设置 `RUN_BROWSER_IMAGE_TEST=1`。测试副本和日志只保留在本地。
 
 ## 本地故障回放记录
+
+### 2026 年 12 月 20 日的 No.9 检查点
+
+源数据库只读打开，每个场景使用独立临时副本。测试按需要移除后续终态、恢复原轮次和提案状态，保留原始调用参数、回执及发布的 ZIP。以下结果仅验证调度与授权行为，未运行真实模型或完整 Task1。
+
+| 历史位置 | 副本中的观察 |
+| --- | --- |
+| 开发第 41、42 步 | 约定路径少了 `.zip`，三个接收人已有读权限。预检返回 `output_grant_path_missing`，带证据的正式提交也被拒绝。仅改用当时修订提案里的文件路径，原版本预检和提交通过。将原 9 条审核意见关联到副本的新提交后，独立 QA 转为就绪并收到一条 `task.ready` |
+| 审核通过、消息 119 之后 | 保留一项已通过和两项等待依赖。两次真实时钟观测中，第 10 秒及第 20 秒均未派工，分别在第 30.25 秒和第 30.23 秒出现一条由 Lead 领取的 `goal.plan`。重复巡检没有多发 |
+| 开发对修订提案的第 7 步结束后 | 第 2 代检查点在第 8 步看到消息 125 和纠正 128。模拟模型选择确认，原回合的正式确认工具成功提交一次。该结果不能预测真实模型会选择什么动作 |
+| 两次开发和一次审核发布经验失败 | 复用原参数，分别提示标题 123/100 与正文 891/450、正文 474/450、标题 106/100 与正文 542/450 |
 
 ### 2026 年 12 月 19 日的流式工作与恢复
 
