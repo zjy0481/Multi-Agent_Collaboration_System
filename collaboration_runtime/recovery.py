@@ -8,6 +8,7 @@ import time
 from .collaboration import CollaborationForbidden, CollaborationInvalid
 from .decision_scope import decision_step_limit, delivery_scope, is_conversation
 from .focus import parse_plan
+from .goal_idle import IdleGoals
 from .handoffs import Handoffs
 from .journal import WORK_TURNS
 from .progress import OWNER_DELIVERIES
@@ -73,6 +74,7 @@ class Recovery:
         """)
         self.budgets = RecoveryBudgets(self)
         self.handoffs = Handoffs(self)
+        self.idle = IdleGoals(self)
 
     @property
     def collaboration(self):
@@ -159,6 +161,8 @@ class Recovery:
             delegation = self.collaboration.delegation
             if prompt := payload.get('plan_action'):
                 goal, _ = delegation._goal(actor.team_id, actor, prompt['goal_id'])
+                if 'idle_tasks' in prompt:
+                    return self.idle.prompt(goal, actor) == prompt
                 return delegation.plan.prompt(goal, actor) == prompt
             if activation := payload.get('next_goal_activation'):
                 lifecycle = self.collaboration.goal_lifecycle
@@ -312,9 +316,21 @@ class Recovery:
         if purpose == 'goal.plan':
             goal = self.db.execute("SELECT * FROM team_goals WHERE source_message_id=? AND team_id=?",
                                    (payload.get('work_message_id', payload['message']['id']), actor.team_id)).fetchone()
-            prompt = self.collaboration.delegation.plan.prompt(goal, actor) if goal else None
-            if not prompt or not self.db.execute("SELECT 1 FROM plan_notices WHERE event_id=? AND signature=?",
-                                               (payload.get("work_event_id", delivery["event_id"]), prompt["signature"])).fetchone():
+            event = payload.get("work_event_id", delivery["event_id"])
+            notice = self.db.execute("SELECT signature FROM plan_notices WHERE event_id=? AND goal_id=?",
+                                     (event, goal["id"])).fetchone() if goal else None
+            if not notice:
+                return False
+            if notice["signature"].startswith("idle:"):
+                if not resuming and "work_event_id" not in payload and not self.idle.quiet(goal, event):
+                    # Another delivery won the race. A later quiet scan may
+                    # issue a replacement since this notice never ran.
+                    self.db.execute("DELETE FROM plan_notices WHERE event_id=?", (event,))
+                    return False
+                prompt = self.idle.prompt(goal, actor)
+            else:
+                prompt = self.collaboration.delegation.plan.prompt(goal, actor)
+            if not prompt or notice["signature"] != prompt["signature"]:
                 return False
             payload['plan_action'] = prompt
             return ['plan', goal['id'], prompt['signature']]
@@ -903,6 +919,7 @@ class Recovery:
                 WHERE state IN ('retrying','blocked')
                    OR (state='waiting_human' AND next_at IS NOT NULL)""").fetchall():
             self._refresh_plan(plan)
+        self.idle.repair()
 
     def pump(self):
         self.maintain()

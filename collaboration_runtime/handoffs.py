@@ -269,8 +269,11 @@ class Handoffs:
                 AND (state NOT IN ('finished','blocked') OR reason IN ('uncertain','handoff','revision'))""",
                 (source,)).fetchone():
             return False
-        scope = self.recovery.collaboration.goal_lifecycle._scope_objects(
-            candidate["team_id"], candidate["goal_id"], source)
+        return self.no_pending_work(candidate["team_id"], candidate["goal_id"], source)
+
+    def no_pending_work(self, team_id, goal_id, source, *, except_event=None):
+        """Shared scope guard for terminal failure and unattended coordination."""
+        scope = self.recovery.collaboration.goal_lifecycle._scope_objects(team_id, goal_id, source)
         if any(not q["closed_at"] and not q["answer_message_id"] for q in scope["questions"]):
             return False
         if scope["assistant_ids"] and self.db.execute("""SELECT 1 FROM assistant_jobs
@@ -284,9 +287,10 @@ class Handoffs:
                 LEFT JOIN scheduled_turns s USING(event_id,session_id,purpose)
                 LEFT JOIN work_recovery r ON r.turn_id=s.turn_id
                 WHERE d.message_id IN (SELECT value FROM json_each(?))
+                AND d.event_id IS NOT ?
                 AND d.status IN ('pending','running','waiting_human','waiting_approval','needs_reconciliation')
                 AND (r.state IS NULL OR r.state!='finished')""",
-                (json.dumps(scope["message_ids"]),)).fetchone():
+                (json.dumps(scope["message_ids"]), except_event)).fetchone():
             return False
         if self.recovery.runtime.git_approvals is not None and self.db.execute("""
                 SELECT 1 FROM git_actions a JOIN work_recovery r USING(turn_id)

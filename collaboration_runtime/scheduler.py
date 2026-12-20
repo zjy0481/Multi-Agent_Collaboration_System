@@ -57,6 +57,11 @@ def _delivery_guidance(payload, actor_id=None, sandbox=None):
     if payload.get("private_chat"):
         return {"reply": "Reply here in this conversation. Check current status first; never relay private details."}
     if purpose == 'goal.plan':
+        if 'idle_tasks' in payload.get('plan_action', {}):
+            return {"plan": ("This active goal has no scheduled work. Inspect get_goal and idle_tasks. "
+                             "For waiting dependencies use check_task_handoff to compare actual paths and access. "
+                             "Coordinate the smallest formal repair with create_proposal or plan_delivery. "
+                             "Preserve acceptance and permissions. Ask the user only for a real blocker.")}
         if payload.get("plan_action", {}).get("needs_handoff"):
             return {"plan": ("No initial offer remains open and no task was registered. Review the earlier "
                              "response and arrange a different scope or owner with create_proposal or plan_delivery. "

@@ -253,12 +253,15 @@ class DeliveryPlan:
             prompt = self.prompt(goal, lead)
             if not prompt:
                 continue
-            key = (goal["id"], prompt["signature"])
-            row = self.db.execute("SELECT event_id FROM plan_notices WHERE goal_id=? AND signature=?", key).fetchone()
-            if not row:
-                event = self.chat._event(goal["team_id"], "goal.plan_attention", goal["id"])
-                self.db.execute("INSERT INTO plan_notices VALUES (?,?,?)", (*key, event))
-            else:
-                event = row["event_id"]
-            self.db.execute("""INSERT OR IGNORE INTO message_deliveries(event_id,message_id,session_id,purpose)
-                VALUES (?,?,?,'goal.plan')""", (event, goal["source_message_id"], lead.session_id))
+            self.notify(goal, lead, prompt)
+
+    def notify(self, goal, lead, prompt):
+        key = (goal["id"], prompt["signature"])
+        row = self.db.execute("SELECT event_id FROM plan_notices WHERE goal_id=? AND signature=?", key).fetchone()
+        if not row:
+            event = self.chat._event(goal["team_id"], "goal.plan_attention", goal["id"])
+            self.db.execute("INSERT INTO plan_notices VALUES (?,?,?)", (*key, event))
+        else:
+            event = row["event_id"]
+        self.db.execute("""INSERT OR IGNORE INTO message_deliveries(event_id,message_id,session_id,purpose)
+            VALUES (?,?,?,'goal.plan')""", (event, goal["source_message_id"], lead.session_id))
