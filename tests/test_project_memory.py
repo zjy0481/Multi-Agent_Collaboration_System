@@ -36,6 +36,30 @@ def snapshot(client, actor, goal, task):
                               actor["session_id"], goal, task)
 
 
+def test_project_lesson_reports_lengths_without_echoing_content(tmp_path):
+    with TestClient(app(tmp_path)) as client:
+        base, _, members, _, goal = context(client)
+        dev = members[0]
+        proof = publish(client, base.rsplit("/", 1)[-1], dev, [dev], b"test")
+        valid = record(goal, proof)
+        for title, text in ((123, 891), (84, 474)):
+            args = dict(valid, title="题" * title, text="文" * text)
+            result = call(client, dev, "publish_project_lesson", **args)
+            assert result["status"] == 422 and not result["ok"]
+            assert result["errors"] == [
+                {"path": [field], "code": "string_too_long", "max_length": limit, "actual_length": size}
+                for field, size, limit in (("title", title, 100), ("text", text, 450)) if size > limit]
+            assert "文" not in str(result) and "题" not in str(result)
+            assert "retry" in result["next_action"]
+        result = call(client, dev, "publish_project_lesson", **dict(valid, sources=valid["sources"] * 4))
+        assert result["errors"] == [
+            {"path": ["sources"], "code": "too_long", "max_items": 3, "actual_items": 4}]
+        result = call(client, dev, "publish_project_lesson", **dict(valid, text="password=do-not-return"))
+        assert result["status"] == 422 and "do-not-return" not in str(result)
+        assert "credentials" in result["next_action"]
+        assert call(client, dev, "publish_project_lesson", **dict(valid, text="文" * 450))["ok"]
+
+
 def test_project_sharing_is_explicit_scoped_and_rechecked(tmp_path):
     with TestClient(app(tmp_path)) as client:
         base, lead, others, tokens, goal = context(client)

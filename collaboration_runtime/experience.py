@@ -31,6 +31,7 @@ from .collaboration import (
 from .local_auth import Principal
 from .observation import message_filter
 from .teams import TeamConflict, TeamNotFound
+from .validation_feedback import validation_feedback
 from .workspace import ASSISTANT_EXPERIENCE_TOOLS, WorkspaceNotFound
 
 
@@ -75,6 +76,23 @@ class ProjectLessonInput(RecordLessonInput):
         if message_filter(None, None)(text) != text:
             raise ValueError("Omit credentials from shared lessons")
         return self
+
+
+def _project_lesson_error(exc, arguments):
+    errors = validation_feedback(exc, ProjectLessonInput)
+    fields = ProjectLessonInput.model_json_schema()["properties"]
+    for error in errors:
+        if error["code"] in ("string_too_long", "too_long") and len(error["path"]) == 1:
+            field = error["path"][0]
+            spec = fields.get(field, {})
+            value = arguments.get(field)
+            if isinstance(value, str) and "maxLength" in spec:
+                error.update(max_length=spec["maxLength"], actual_length=len(value.strip()))
+            elif isinstance(value, list) and "maxItems" in spec:
+                error.update(max_items=spec["maxItems"], actual_items=len(value))
+    return {"ok": False, "error": "Invalid experience tool arguments", "status": 422, "errors": errors,
+            "next_action": "Correct the listed fields, omit credentials and retry publish_project_lesson. "
+                           "String limits count characters. Keep only the essential finding and evidence."}
 
 
 def _topics(text):
@@ -1202,7 +1220,12 @@ class ExperienceTools:
                 )
             else:
                 model = self.MEMBER_TOOLS[name][0]
-                body = model.model_validate(arguments)
+                try:
+                    body = model.model_validate(arguments)
+                except ValidationError as exc:
+                    if name == "publish_project_lesson":
+                        return _project_lesson_error(exc, arguments)
+                    raise
                 if name == "record_lesson":
                     result = self.service.record_lesson(actor.team_id, session_id, body)
                 elif name == "publish_project_lesson":
