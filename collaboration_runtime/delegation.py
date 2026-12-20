@@ -282,13 +282,29 @@ class DelegationService:
             result["missing_approved_output_member_ids"] = missing_approved_outputs
             jointly_visible = sorted(set.intersection(*visible_sets))
             if not jointly_visible:
-                result.update(state="needs_access", guidance="Ask the dispatcher and publisher to arrange matching output grants and artifact access for all intended parties.")
+                result.update(
+                    state="needs_access",
+                    guidance=(
+                        "Ask the dispatcher and publisher to arrange matching output grants and artifact "
+                        "access for all intended parties. Compare exact output_grants file paths with "
+                        "approved source_path values; artifacts are published as files, so a directory or "
+                        "archive base name cannot substitute. Ask the Lead to revise a wrong or unpublishable "
+                        "grant through the formal task-revision workflow, or ask the publisher to share a "
+                        "new version when reader access is missing. The platform will not add readers "
+                        "automatically."
+                    ),
+                )
             else:
                 result.update(state="ready", evidence_versions={upstream_task_id: jointly_visible},
                               guidance="Use the approved versions that support your result in evidence_versions.")
                 if missing_approved_outputs:
-                    result["guidance"] += (" Before adding dependency_ids, confirm that the dependent owner "
-                                           "can receive all required outputs.")
+                    result["guidance"] += (
+                        " Before adding dependency_ids, confirm that the dependent owner can receive all "
+                        "required outputs. Compare exact output_grants file paths with approved source_path "
+                        "values; a directory or archive base name is not a published file. Ask the Lead to "
+                        "revise a wrong or unpublishable grant through the formal task-revision workflow, or "
+                        "ask the publisher to share a new version when reader access is missing."
+                    )
         return result
 
     def snapshot(self, team_id, actor):

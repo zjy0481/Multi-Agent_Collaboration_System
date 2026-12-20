@@ -1,6 +1,7 @@
 """Checked handoffs across author, reviewer, downstream owner and goal Lead."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from uuid import uuid4
 import json
 
 from fastapi.testclient import TestClient
@@ -8,6 +9,24 @@ from fastapi.testclient import TestClient
 from test_collaboration import app, auth
 from test_delegation import context, ok, terms
 from test_task_results import publish, register, review, decision, submit, submission
+
+
+def legacy_submission(client, base, task, owner, reviewer, body):
+    """Seed an immutable pre-upgrade submission. Exercise ordinary review and handoff afterward."""
+    def insert():
+        state = client.app.state
+        versions = state.delegation.results._versions(
+            base.rsplit("/", 1)[-1], state.auth.member(owner["session_id"]),
+            state.auth.member(reviewer["session_id"]), body["version_ids"])
+        submission_id = uuid4().hex
+        record = {"id": submission_id, "task_id": task, "task_revision": 1,
+                  "owner_id": owner["member_id"], "created_at": "legacy", "versions": versions,
+                  "evidence": body["evidence"], "open_issues": [], "previous_return_id": None}
+        with state.runtime.db as db:
+            db.execute("INSERT INTO task_submissions VALUES (?, ?, ?, ?)",
+                       (submission_id, task, 1, json.dumps(record)))
+        return submission_id
+    return client.portal.call(insert)
 
 
 def test_private_upstream_can_grant_only_a_named_output(tmp_path):
@@ -51,8 +70,14 @@ def test_partially_shared_dependency_exposes_only_usable_outputs(tmp_path):
             content=b"private", reader_session_ids=[qa["session_id"]]))
         body = submission(visible)
         body["version_ids"].append(hidden["version_id"])
-        sent = ok(submit(client, f"{base}/tasks/{up}", tokens[did], body))
-        ok(review(client, f"{base}/tasks/{up}", tokens[qid], sent["submission_id"], decision()))
+        rejected = submit(client, f"{base}/tasks/{up}", tokens[did], body)
+        assert rejected.status_code == 409
+        detail = rejected.json()["detail"]
+        assert "private-helper" in detail
+        assert "Lead" in detail and "formal task-revision" in detail
+
+        legacy_id = legacy_submission(client, base, up, dev, qa, body)
+        ok(review(client, f"{base}/tasks/{up}", tokens[qid], legacy_id, decision()))
         view = ok(client.get(f"{base}/tasks/{down}", headers=auth(tokens[rid])))
         assert view["status"] == "waiting_dependencies"
         assert view["dependency_outputs"].get(up) == [visible["version_id"]]
@@ -129,6 +154,7 @@ def test_waiting_dependency_blocks_formal_submission(tmp_path):
 
 def test_grant_requires_exact_path_and_gives_safe_correction(tmp_path):
     from functools import partial
+
     with TestClient(app(tmp_path)) as client:
         base, lead, others, tokens, goal = context(client)
         dev, qa, release = others[:3]
@@ -138,8 +164,16 @@ def test_grant_requires_exact_path_and_gives_safe_correction(tmp_path):
         item = client.portal.call(partial(client.app.state.workspace.artifacts.publish,
             team_id=base.rsplit("/", 1)[-1], author_session_id=dev["session_id"],
             source_path="dist/result.txt", content=b"output", reader_session_ids=[qa["session_id"], release["session_id"]]))
-        sent = ok(submit(client, f"{base}/tasks/{up}", tokens[did], submission(item)))
-        ok(review(client, f"{base}/tasks/{up}", tokens[qid], sent["submission_id"], decision()))
+        body = submission(item)
+        rejected = submit(client, f"{base}/tasks/{up}", tokens[did], body)
+        assert rejected.status_code == 409
+        detail = rejected.json()["detail"]
+        assert "result.txt" in detail
+        assert "Lead" in detail and "formal task-revision" in detail
+        assert "directory" in detail.lower() or "archive" in detail.lower()
+
+        legacy_id = legacy_submission(client, base, up, dev, qa, body)
+        ok(review(client, f"{base}/tasks/{up}", tokens[qid], legacy_id, decision()))
         view = ok(client.get(f"{base}/tasks/{down}", headers=auth(tokens[rid])))
         assert view["dependency_blockers"][up] == "publisher_action_required"
         assert "exact output_grants paths" in view["dependency_guidance"][up]

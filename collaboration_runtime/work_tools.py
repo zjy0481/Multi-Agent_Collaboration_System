@@ -358,6 +358,8 @@ class WorkTools:
         if set(args.version_ids).intersection(row["version_id"] for row in retired):
             issues.append(_issue("superseded_result_version", "A superseded result version cannot become current again."))
         versions = self._result_versions(actor, reviewer, arguments["version_ids"], issues)
+        if versions:
+            issues.extend(self.results.output_grant_readiness(task, versions)["issues"])
         candidates = self._evidence_candidates(task, reviewer, handoff)
         self._check_evidence(task, actor, reviewer, arguments["evidence_versions"], issues)
         self._check_preview(task, actor, arguments, versions, issues)

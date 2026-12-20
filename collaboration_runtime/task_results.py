@@ -170,6 +170,46 @@ class TaskResults:
         return (len(visible) == len(versions) if granted_paths is None
                 else set(granted_paths) <= {version["source_path"] for version in visible})
 
+    def output_grant_readiness(self, task, versions):
+        """Every declared recipient needs a readable submitted version at each exact path."""
+        grants = task["terms"].get("output_grants") or {}
+        if not grants:
+            return {"ready": True, "issues": []}
+        team = self.collaboration.teams.get(task["team_id"])
+        sessions = {m["member_id"]: m["session_id"] for m in team["members"]}
+        readers = {}
+        for version in versions:
+            readers.setdefault(version["source_path"], set()).update(
+                self.artifacts.reference_readers(task["team_id"], version["version_id"]))
+        missing = sorted({path for paths in grants.values() for path in paths if path not in readers})
+        gaps = [{"member_id": member, "path": path}
+                for member in sorted(grants) for path in sorted(set(grants[member]))
+                if path in readers and sessions.get(member) not in readers[path]]
+        issues = []
+        if missing:
+            shown = ", ".join(missing[:8])
+            issues.append({
+                "code": "output_grant_path_missing", "paths": missing,
+                "message": (
+                    f"Missing exact output_grants file paths: {shown}. A directory or archive base name "
+                    "cannot substitute for a published file. If the path is wrong or cannot be published as a file, "
+                    "ask the Lead for a formal task-revision proposal, confirmations and update_task. "
+                    "Otherwise publish the agreed file. "
+                    "Do not rename a ZIP to a directory name."
+                ),
+            })
+        if gaps:
+            shown = ", ".join(f"{g['member_id']} ({g['path']})" for g in gaps[:8])
+            issues.append({
+                "code": "output_grant_reader_missing", "reader_gaps": gaps,
+                "message": (
+                    f"Missing output_grants reader access: {shown}. Use publish_artifact with the "
+                    "recipient's session in reader_session_ids for a new version, or ask the Lead "
+                    "for a formal task-revision proposal. The platform will not add readers automatically."
+                ),
+            })
+        return {"ready": not issues, "issues": issues}
+
     def dependency_handoff(self, task, actor):
         outputs, blockers, guidance = {}, {}, {}
         for dependency in task["terms"]["dependency_ids"]:
@@ -539,6 +579,9 @@ class TaskResults:
             raise TeamConflict("A superseded result version cannot become current again")
         reviewer_id = task["terms"]["reviewer_id"]
         versions = self._versions(task["team_id"], actor, members[reviewer_id], body.version_ids)
+        grants = self.output_grant_readiness(task, versions)
+        if not grants["ready"]:
+            raise TeamConflict(" ".join(issue["message"] for issue in grants["issues"]))
         kind = "task.submitted"
         submission_id = uuid4().hex
         record = {"id": submission_id, "task_id": task["id"], "task_revision": task["revision"],
